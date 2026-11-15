@@ -92,7 +92,10 @@ pub enum Commands {
     /// as a legitimate supersede, and the audit logs an error and counts
     /// `pypiron_audit_hash_changes_total` as it re-commits. Files present in
     /// storage but not yet committed to the chain are fine — the chain lags
-    /// truth by at most one audit.
+    /// truth by at most one audit. The chain lives in the storage it checks:
+    /// record the `head <seq> <sha256>` line each run prints somewhere else and
+    /// pass it back as --expect-head, or a rewrite that also rewrites the chain
+    /// goes unseen.
     VerifyChain(Box<transparency::VerifyChainArgs>),
     /// Probe a running server's `/health` and exit 0 (healthy) or 1
     /// (unreachable / unhealthy).

@@ -171,8 +171,12 @@ fn decode_claim(bytes: &[u8]) -> Result<OriginState> {
 /// the cap only exists so a pathological storm fails closed instead of spinning.
 const CLAIM_ATTEMPTS: usize = 8;
 
+/// The origin claim's name inside `packages/<pkg>/`. Also a fan-out member; see
+/// [`crate::status::PROJECT_STATUS_MARKER`].
+pub const ORIGIN_MARKER: &str = ".origin";
+
 pub fn origin_key(pkg: &str) -> String {
-    format!("{PACKAGES_PREFIX}{pkg}/.origin")
+    format!("{PACKAGES_PREFIX}{pkg}/{ORIGIN_MARKER}")
 }
 
 /// The package's claimed origin, if any. `None` means "no claim holds this
@@ -263,7 +267,7 @@ pub async fn claim_origin<'a>(
     for _ in 0..CLAIM_ATTEMPTS {
         // Fast path: create the claim object if it does not exist yet.
         if let Some(etag) = storage
-            .put_if_none_match(&key, encode_claim(target)?)
+            .put_if_absent(&key, encode_claim(target)?, None)
             .await?
         {
             return Ok(Claim {

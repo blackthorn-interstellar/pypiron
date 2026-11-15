@@ -17,11 +17,12 @@ use tracing::warn;
 
 use crate::app::{
     moved_permanently, not_found, read_error, recheck_settled, require_settled_package_read,
-    unauthorized, AppState, ArtifactDelivery, PACKAGES_PREFIX, SIMPLE_PREFIX, VERSION,
+    unauthorized, AppState, ArtifactDelivery, VERSION,
 };
+use crate::layout::{PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::{
-    advisories, coremeta, counters, html, names, origin, project_cache, provenance, render,
-    sidecar, storage, worker,
+    advisories, coremeta, counters, html, names, origin, project_cache, provenance, records,
+    render, sidecar, storage, views, worker,
 };
 use names::{checked_pkg_name, infer_version_from_filename};
 use sidecar::Yanked;
@@ -289,7 +290,7 @@ async fn render_project(
     // backfill, and it waits out the intent grace so an interrupted upload's
     // retry can still finish its own file.
     let listed =
-        worker::list_artifacts_readonly(storage.as_ref(), &state.sidecar_cache, &pkg).await;
+        records::list_artifacts_readonly(storage.as_ref(), &state.sidecar_cache, &pkg).await;
     let mut files = match listed {
         Ok((files, _raw)) => files,
         Err(e) => return storage_error(e, &pkg),
@@ -354,7 +355,7 @@ async fn render_project(
     // headline the bare page while a clean one exists. Like a quarantine, the
     // versions and the advisory panel stay derived from the real files, so the
     // page still shows — and badges — what is hosted.
-    let unblocked = worker::malware_scrubbed_files(state, storage.as_ref(), &pkg, &files).await;
+    let unblocked = views::malware_scrubbed_files(state, storage.as_ref(), &pkg, &files).await;
     let selected = match &unblocked {
         Some(clean) if !pinned => {
             let clean_versions: Vec<String> = versions

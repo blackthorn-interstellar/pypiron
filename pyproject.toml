@@ -38,8 +38,6 @@ Changelog = "https://github.com/blackthorn-interstellar/pypiron/releases"
 [tool.maturin]
 # "bin" bindings means we're packaging a Rust binary, not a Python extension
 bindings = "bin"
-# Strip debug symbols to reduce binary size
-strip = true
 
 [tool.uv]
 # Don't build/install the crate on `uv sync`: that's a full maturin release

@@ -43,6 +43,7 @@ pub mod provenance;
 pub mod proxy;
 pub mod publish;
 pub mod range;
+pub mod records;
 pub mod render;
 pub mod replicate;
 pub mod reqsign;
@@ -64,6 +65,7 @@ pub mod upload;
 pub mod upstream_tls;
 pub mod used_by;
 pub mod verify;
+pub mod views;
 pub mod wheel;
 pub mod worker;
 

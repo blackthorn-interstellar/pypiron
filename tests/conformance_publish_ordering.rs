@@ -11,7 +11,7 @@
 //! The `packages/` write protocol therefore lands the artifact first and the
 //! sidecar last, private and `sync --to` mirror uploads alike. The reverse
 //! ordering is not merely a wider window, it is an unhealable one: a bare
-//! artifact is hashed and given a real sidecar by `worker::backfill_sidecar`,
+//! artifact is hashed and given a real sidecar by `records::backfill_sidecar`,
 //! while a bare sidecar has no repairer at all and simply waits for the next
 //! writer to take the still-free immutable key with different bytes.
 //!
@@ -98,14 +98,15 @@ async fn a_refused_mirror_upload_leaves_no_sidecar_over_foreign_bytes() {
     let storage = SimStorage::new(clock());
     let state = single_bucket_state(storage.clone());
 
-    // A bare artifact: the state `worker::backfill_sidecar` exists to heal (a
+    // A bare artifact: the state `records::backfill_sidecar` exists to heal (a
     // legacy tree, a `sync --from` fill, an interrupted publish). The immutable
     // key is taken; its sidecar slot is still free.
     let stored = b"the bytes already under the immutable key".to_vec();
     assert!(storage
         .put_if_absent(&artifact_key(), stored.clone(), None)
         .await
-        .expect("seed the bare artifact"));
+        .expect("seed the bare artifact")
+        .is_some());
 
     let incoming = b"different bytes from a sync --to upload".to_vec();
     let pinned = state.pin();
@@ -133,7 +134,8 @@ async fn a_refused_private_upload_leaves_no_sidecar_over_foreign_bytes() {
     assert!(storage
         .put_if_absent(&artifact_key(), stored.clone(), None)
         .await
-        .expect("seed the bare artifact"));
+        .expect("seed the bare artifact")
+        .is_some());
 
     let incoming = b"different bytes from a private upload".to_vec();
     let pinned = state.pin();
@@ -262,7 +264,7 @@ impl Storage for OrderedStorage {
         key: &str,
         bytes: Vec<u8>,
         content_type: Option<&str>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<String>> {
         self.note(key);
         self.inner.put_if_absent(key, bytes, content_type).await
     }
@@ -306,10 +308,6 @@ impl Storage for OrderedStorage {
     }
     async fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<(Vec<u8>, String)>> {
         self.inner.get_with_etag(key).await
-    }
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<Option<String>> {
-        self.note(key);
-        self.inner.put_if_none_match(key, bytes).await
     }
     async fn put_if_match(
         &self,

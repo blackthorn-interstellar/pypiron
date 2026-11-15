@@ -645,8 +645,23 @@ missing content exits `1`. A filename recorded under two hashes is reported as
 replacement has the same shape. `--strict` makes it fatal. A file rewritten
 directly in storage shows as changed only until the server's next audit records
 the new hash; that audit logs an error and counts
-`pypiron_audit_hash_changes_total`, so alert on any increase. Preventing rollback
-of the log itself requires Object Lock in COMPLIANCE mode.
+`pypiron_audit_hash_changes_total`, so alert on any increase.
+
+The records live in the same storage they describe, so someone who can write to
+storage can rewrite both. To catch that, keep the newest record's hash somewhere
+else: every run prints `head <seq> <sha256>`, and the server logs the same pair
+(`transparency: checkpoint written`) each time it adds a record. Save it outside
+storage and pass it to the next run:
+
+```bash
+pypiron verify-chain --expect-head 41:9f2c…
+```
+
+The run exits `1` with `head-mismatch` if that record no longer has that hash.
+The guarantee starts from the last head you recorded: history before it cannot
+change unnoticed, and anything rewritten before your first recording is not
+covered. Object Lock in COMPLIANCE mode on `_transparency/` prevents the rewrite
+outright.
 
 `buckets migrate` refuses to drop the only copy of a file or run while repairs
 are pending. Add the replacement, wait for replication, then remove the old
@@ -660,6 +675,7 @@ node is still running and the new list is already in place; see
 | `--force` | `PYPIRON_MIGRATE_FORCE` | `false` | On `buckets migrate`, drop a bucket even when it holds the fleet's only copy of some content, and proceed past pending repairs. **Permanent data loss** — back the corpus up onto a surviving bucket first. |
 | `--deep` | `PYPIRON_VERIFY_DEEP` | `false` | On `verify-index`, re-hash every stored file against the SHA-256 its record publishes. Reads the whole corpus once. |
 | `--strict` | `PYPIRON_VERIFY_CHAIN_STRICT` | `false` | On `verify-chain`, treat any `fingerprint-changed` result as a failure. |
+| `--expect-head` | `PYPIRON_VERIFY_CHAIN_EXPECT_HEAD` | none | On `verify-chain`, a `<seq>:<sha256>` head printed by an earlier run. Exits `1` unless that record still has that hash. |
 
 Stop writes before `origin release`. It refuses a package with any stored file
 except `.origin`, or with pending write/replication work, and conditionally

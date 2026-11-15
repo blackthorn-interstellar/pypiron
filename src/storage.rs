@@ -1061,16 +1061,19 @@ pub trait Storage: Send + Sync {
     /// Write bytes to `key`. `content_type` is best-effort (ignored on Disk).
     async fn put_bytes(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<()>;
 
-    /// Atomically create `key` only if it does not exist. Returns false when
-    /// the object was already there (or we lost the race). This is what
-    /// enforces filename immutability and origin exclusivity — a HEAD check
-    /// alone is a TOCTOU hole.
+    /// Atomically create `key` only if it does not exist (`If-None-Match: *`).
+    /// `Some(etag)` — the new object's conditional-write token, for a later
+    /// [`Storage::put_if_match`] — when this call created it, `None` when the
+    /// object was already there (or we lost the race). This is what enforces
+    /// filename immutability and origin exclusivity — a HEAD check alone is a
+    /// TOCTOU hole. The one create-if-absent verb for in-memory bytes: every
+    /// backend and wrapper owes it, disk included.
     async fn put_if_absent(
         &self,
         key: &str,
         bytes: Vec<u8>,
         content_type: Option<&str>,
-    ) -> Result<bool>;
+    ) -> Result<Option<String>>;
 
     /// `put_if_absent`, but the body comes from a local file — artifacts of
     /// any size are stored without ever being held in memory.
@@ -1137,13 +1140,13 @@ pub trait Storage: Send + Sync {
     /// Whether this backend can have peer writers, and so needs a leader lease.
     /// Disk is explicitly single-node: no lease, always leader.
     ///
-    /// This does NOT gate conditional writes. `get_with_etag`,
-    /// `put_if_none_match` and `put_if_match` are owed by every backend, disk
-    /// included: origin claims, yanks, project status and the admin edits call
-    /// them without asking. Only `head_etag` (the global-index currency probe)
-    /// is reserved for backends that answer `true`. Each default names itself
-    /// when it fires, because a wrapper that forwards three and inherits the
-    /// fourth's default compiles clean and then contradicts itself at runtime.
+    /// This does NOT gate conditional writes. `get_with_etag` and
+    /// `put_if_match` are owed by every backend, disk included: origin claims,
+    /// yanks, project status and the admin edits call them without asking. Only
+    /// `head_etag` (the global-index currency probe) is reserved for backends
+    /// that answer `true`. Each default names itself when it fires, because a
+    /// wrapper that forwards two and inherits the third's default compiles
+    /// clean and then contradicts itself at runtime.
     fn supports_leases(&self) -> bool {
         false
     }
@@ -1178,14 +1181,6 @@ pub trait Storage: Send + Sync {
     /// here. See [`ObjectMeta::etag`].
     async fn head_etag(&self, _key: &str) -> Result<Option<String>> {
         Err(anyhow!("head_etag: no conditional writes on this backend"))
-    }
-
-    /// Create-if-absent (`If-None-Match: *`). `Some(etag)` on success,
-    /// `None` if the object already exists or we lost the race.
-    async fn put_if_none_match(&self, _key: &str, _bytes: Vec<u8>) -> Result<Option<String>> {
-        Err(anyhow!(
-            "put_if_none_match: no conditional writes on this backend"
-        ))
     }
 
     /// Replace-if-unchanged (`If-Match`). `Some(new_etag)` on success,
@@ -1734,14 +1729,13 @@ pub async fn store_artifact_verified(
     existing: Existing<'_>,
 ) -> Result<bool> {
     let created = match &body {
-        ArtifactBody::Bytes(bytes) => {
-            bounded_artifact_write(
-                key,
-                expected_size,
-                storage.put_if_absent(key, bytes.clone(), content_type),
-            )
-            .await?
-        }
+        ArtifactBody::Bytes(bytes) => bounded_artifact_write(
+            key,
+            expected_size,
+            storage.put_if_absent(key, bytes.clone(), content_type),
+        )
+        .await?
+        .is_some(),
         ArtifactBody::Spool(path) => {
             bounded_artifact_write(
                 key,
@@ -1833,14 +1827,13 @@ pub async fn create_artifact_verified(
     content_type: Option<&str>,
 ) -> Result<bool> {
     let created = match body {
-        ArtifactBody::Bytes(bytes) => {
-            bounded_artifact_write(
-                key,
-                expected_size,
-                storage.put_if_absent(key, bytes, content_type),
-            )
-            .await?
-        }
+        ArtifactBody::Bytes(bytes) => bounded_artifact_write(
+            key,
+            expected_size,
+            storage.put_if_absent(key, bytes, content_type),
+        )
+        .await?
+        .is_some(),
         ArtifactBody::Spool(path) => {
             bounded_artifact_write(
                 key,
@@ -2150,12 +2143,15 @@ impl Storage for DiskStorage {
         key: &str,
         bytes: Vec<u8>,
         _content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         // hard_link fails with EEXIST if the destination exists — an atomic
         // create-if-absent with full content, unlike create_new + write.
         let p = self.resolve(key)?;
         self.ensure_parent(&p).await?;
-        self.write_link(&p, &bytes).await
+        Ok(self
+            .write_link(&p, &bytes)
+            .await?
+            .then(|| disk_content_etag(&bytes)))
     }
 
     async fn put_file_if_absent(
@@ -2300,13 +2296,6 @@ impl Storage for DiskStorage {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(anyhow::Error::from(e).context(format!("get_with_etag {key}"))),
         }
-    }
-
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        let p = self.resolve(key)?;
-        self.ensure_parent(&p).await?;
-        let etag = disk_content_etag(&bytes);
-        Ok(self.write_link(&p, &bytes).await?.then_some(etag))
     }
 
     async fn put_if_match(&self, key: &str, etag: &str, bytes: Vec<u8>) -> Result<Option<String>> {
@@ -2622,11 +2611,11 @@ pub(crate) async fn conditional_writes_enforced(storage: &dyn Storage) -> Result
     // Each step gets the control-I/O bound to itself: a hung bucket must not
     // park startup, and a merely slow one must not fail it.
     use crate::buckets::bounded_topology_io as bounded;
-    let created = bounded(storage.put_if_none_match(&key, b"1".to_vec())).await?;
+    let created = bounded(storage.put_if_absent(&key, b"1".to_vec(), None)).await?;
     let Some(first) = created else {
         bail!("conditional-write probe key {key} already exists");
     };
-    let duplicate = bounded(storage.put_if_none_match(&key, b"2".to_vec())).await?;
+    let duplicate = bounded(storage.put_if_absent(&key, b"2".to_vec(), None)).await?;
     let current = bounded(storage.put_if_match(&key, &first, b"3".to_vec())).await?;
     let stale = bounded(storage.put_if_match(&key, &first, b"4".to_vec())).await?;
     // Best-effort: the verdict stands either way, and the prefix is reaped.
@@ -3141,15 +3130,15 @@ impl ObjectStorage {
         key: &str,
         payload: PutPayload,
         content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let opts = PutOptions {
             mode: PutMode::Create,
             attributes: ct_attrs(content_type),
             ..Default::default()
         };
         match self.store.put_opts(&self.oskey(key), payload, opts).await {
-            Ok(_) => Ok(true),
-            Err(OsError::AlreadyExists { .. } | OsError::Precondition { .. }) => Ok(false),
+            Ok(res) => Ok(Some(pack_version(&res.e_tag, &res.version))),
+            Err(OsError::AlreadyExists { .. } | OsError::Precondition { .. }) => Ok(None),
             Err(e) => Err(self.store_err(e, "put_if_absent", key)),
         }
     }
@@ -3342,7 +3331,7 @@ impl Storage for ObjectStorage {
         key: &str,
         bytes: Vec<u8>,
         content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         self.put_payload_if_absent(key, PutPayload::from(bytes), content_type)
             .await
     }
@@ -3362,7 +3351,10 @@ impl Storage for ObjectStorage {
             let payload = read_payload(path)
                 .await
                 .with_context(|| format!("read upload spool {}", path.display()))?;
-            return self.put_payload_if_absent(key, payload, content_type).await;
+            return Ok(self
+                .put_payload_if_absent(key, payload, content_type)
+                .await?
+                .is_some());
         }
         // Too big for a single PUT: stream to a unique staging key (bounded
         // RSS), then publish atomically. copy_if_not_exists is the race-free
@@ -3552,22 +3544,6 @@ impl Storage for ObjectStorage {
                 None => Ok(None),
                 Some(err) => Err(err),
             },
-        }
-    }
-
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        match self
-            .store
-            .put_opts(
-                &self.oskey(key),
-                PutPayload::from(bytes),
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-        {
-            Ok(res) => Ok(Some(pack_version(&res.e_tag, &res.version))),
-            Err(OsError::AlreadyExists { .. } | OsError::Precondition { .. }) => Ok(None),
-            Err(e) => Err(self.store_err(e, "put_if_none_match", key)),
         }
     }
 
@@ -3922,7 +3898,7 @@ impl Storage for FaultInjectStorage {
         key: &str,
         bytes: Vec<u8>,
         content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         self.count_mutation("put_if_absent", key);
         self.inner.put_if_absent(key, bytes, content_type).await
     }
@@ -3938,10 +3914,6 @@ impl Storage for FaultInjectStorage {
     async fn delete_keys(&self, keys: &[String]) -> Result<()> {
         self.count_mutation("delete_keys", keys.first().map_or("", String::as_str));
         self.inner.delete_keys(keys).await
-    }
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        self.count_mutation("put_if_none_match", key);
-        self.inner.put_if_none_match(key, bytes).await
     }
     async fn put_if_match(&self, key: &str, etag: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         self.count_mutation("put_if_match", key);
@@ -5377,18 +5349,19 @@ pub mod test_support {
             key: &str,
             bytes: Vec<u8>,
             _content_type: Option<&str>,
-        ) -> Result<bool> {
+        ) -> Result<Option<String>> {
             if self.unwritable(key) {
                 anyhow::bail!("injected storage failure");
             }
             self.run_before_write(&[key]);
             let mut map = self.objects.lock().unwrap();
             if map.contains_key(key) {
-                return Ok(false);
+                return Ok(None);
             }
+            let token = cas_token(&bytes);
             map.insert(key.to_string(), bytes);
             self.writes.lock().unwrap().push(key.to_string());
-            Ok(true)
+            Ok(Some(token))
         }
         async fn put_file_if_absent(
             &self,
@@ -5397,7 +5370,10 @@ pub mod test_support {
             content_type: Option<&str>,
         ) -> Result<bool> {
             let bytes = std::fs::read(path)?;
-            self.put_if_absent(key, bytes, content_type).await
+            Ok(self
+                .put_if_absent(key, bytes, content_type)
+                .await?
+                .is_some())
         }
         async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
             let bytes = self.read(key).await?;
@@ -5481,18 +5457,6 @@ pub mod test_support {
             }
             self.heads.fetch_add(1, Ordering::SeqCst);
             Ok(self.objects.lock().unwrap().get(key).map(|b| cas_token(b)))
-        }
-        async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-            if self.unwritable(key) {
-                anyhow::bail!("injected storage failure");
-            }
-            let mut map = self.objects.lock().unwrap();
-            if map.contains_key(key) {
-                return Ok(None);
-            }
-            let token = cas_token(&bytes);
-            map.insert(key.to_string(), bytes);
-            Ok(Some(token))
         }
         async fn put_if_match(
             &self,

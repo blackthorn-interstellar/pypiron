@@ -120,8 +120,13 @@ impl Default for ProjectStatusDoc {
     }
 }
 
+/// The status object's name inside `packages/<pkg>/`. Also a fan-out member:
+/// package-level markers share the durable replication queue with artifacts and
+/// cannot collide with one, since a distribution filename never begins with `.`.
+pub const PROJECT_STATUS_MARKER: &str = ".project-status.json";
+
 pub fn status_key(pkg: &str) -> String {
-    format!("{PACKAGES_PREFIX}{pkg}/.project-status.json")
+    format!("{PACKAGES_PREFIX}{pkg}/{PROJECT_STATUS_MARKER}")
 }
 
 /// The package's status, defaulting to `active` when no marker file exists.
@@ -212,7 +217,7 @@ pub(crate) async fn put_status_if_version(
     let bytes = encode_status(doc, epoch, origin)?;
     match expected_etag {
         Some(etag) => Ok(storage.put_if_match(&key, etag, bytes).await?.is_some()),
-        None => Ok(storage.put_if_none_match(&key, bytes).await?.is_some()),
+        None => Ok(storage.put_if_absent(&key, bytes, None).await?.is_some()),
     }
 }
 

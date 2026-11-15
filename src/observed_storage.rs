@@ -412,7 +412,7 @@ impl Storage for ObservedStorage {
         key: &str,
         bytes: Vec<u8>,
         content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let result = self.inner.put_if_absent(key, bytes, content_type).await;
         self.record(&result);
         result
@@ -484,12 +484,6 @@ impl Storage for ObservedStorage {
 
     async fn head_etag(&self, key: &str) -> Result<Option<String>> {
         let result = self.inner.head_etag(key).await;
-        self.record(&result);
-        result
-    }
-
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        let result = self.inner.put_if_none_match(key, bytes).await;
         self.record(&result);
         result
     }
@@ -598,7 +592,7 @@ mod tests {
             _key: &str,
             _bytes: Vec<u8>,
             _content_type: Option<&str>,
-        ) -> Result<bool> {
+        ) -> Result<Option<String>> {
             Err(anyhow::anyhow!("unused"))
         }
 
@@ -628,10 +622,6 @@ mod tests {
         }
 
         async fn get_with_etag(&self, _key: &str) -> Result<Option<(Vec<u8>, String)>> {
-            Err(anyhow::anyhow!("unused"))
-        }
-
-        async fn put_if_none_match(&self, _key: &str, _bytes: Vec<u8>) -> Result<Option<String>> {
             Err(anyhow::anyhow!("unused"))
         }
 

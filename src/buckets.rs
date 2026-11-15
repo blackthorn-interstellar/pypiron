@@ -557,11 +557,11 @@ impl BucketSet {
                     .await
                 }
                 None => {
-                    bounded_topology_io(
-                        handle
-                            .storage
-                            .put_if_none_match(TOPOLOGY_STAMP_KEY, body.clone()),
-                    )
+                    bounded_topology_io(handle.storage.put_if_absent(
+                        TOPOLOGY_STAMP_KEY,
+                        body.clone(),
+                        None,
+                    ))
                     .await
                 }
             };
@@ -658,9 +658,11 @@ impl BucketSet {
         };
 
         match current {
-            None => match bounded_topology_io(
-                handle.storage.put_if_none_match(TOPOLOGY_STAMP_KEY, target),
-            )
+            None => match bounded_topology_io(handle.storage.put_if_absent(
+                TOPOLOGY_STAMP_KEY,
+                target,
+                None,
+            ))
             .await
             {
                 Ok(Some(_)) => Ok(TopologyIndexStatus::Stamped),
@@ -779,11 +781,11 @@ impl BucketSet {
                     .await
                 }
                 None => {
-                    bounded_topology_io(
-                        handle
-                            .storage
-                            .put_if_none_match(TOPOLOGY_STAMP_KEY, target.clone()),
-                    )
+                    bounded_topology_io(handle.storage.put_if_absent(
+                        TOPOLOGY_STAMP_KEY,
+                        target.clone(),
+                        None,
+                    ))
                     .await
                 }
             };
@@ -1504,7 +1506,8 @@ mod tests {
             key: &str,
             bytes: Vec<u8>,
             content_type: Option<&str>,
-        ) -> Result<bool> {
+        ) -> Result<Option<String>> {
+            self.write_behavior().await?;
             self.inner.put_if_absent(key, bytes, content_type).await
         }
 
@@ -1545,11 +1548,6 @@ mod tests {
         async fn head_etag(&self, key: &str) -> Result<Option<String>> {
             self.read_behavior().await?;
             self.inner.head_etag(key).await
-        }
-
-        async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-            self.write_behavior().await?;
-            self.inner.put_if_none_match(key, bytes).await
         }
 
         async fn put_if_match(
@@ -1596,7 +1594,7 @@ mod tests {
 
     async fn seed_stamp(storage: &InMemStorage, values: &[&str], generation: u64) {
         assert!(storage
-            .put_if_none_match(TOPOLOGY_STAMP_KEY, stamp_bytes(values, generation))
+            .put_if_absent(TOPOLOGY_STAMP_KEY, stamp_bytes(values, generation), None)
             .await
             .unwrap()
             .is_some());

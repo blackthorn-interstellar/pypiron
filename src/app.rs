@@ -56,7 +56,7 @@ use crate::publish::{
 };
 use crate::serve::{files_get, simple_pkg, simple_pkg_json, simple_root, simple_root_json};
 
-pub use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX, SIMPLE_PREFIX};
+use crate::layout::{PACKAGES_PREFIX, SIMPLE_PREFIX};
 
 /// The git commit baked in at build time (see `build.rs`); `unknown` when built
 /// without git (e.g. from an sdist).
@@ -1081,9 +1081,11 @@ impl counters::ObjectStore for PinnedCounterStore {
             .await
     }
     async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<bool> {
-        self.storage
+        Ok(self
+            .storage
             .put_if_absent(key, bytes, Some("application/json"))
-            .await
+            .await?
+            .is_some())
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         Ok(self

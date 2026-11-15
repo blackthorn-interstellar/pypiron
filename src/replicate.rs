@@ -34,9 +34,10 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use tracing::{error, info, warn};
 
-use crate::app::{AppState, PACKAGES_PREFIX};
+use crate::app::AppState;
 use crate::buckets::Pinned;
 use crate::hash::sha256_hex;
+use crate::layout::PACKAGES_PREFIX;
 use crate::markers;
 #[cfg(test)]
 use crate::origin::read_origin;
@@ -57,7 +58,8 @@ use crate::storage::{
 use crate::tombstone;
 use crate::upload::{TempPath, UploadSpool};
 #[cfg(test)]
-use crate::worker;
+#[cfg(test)]
+use crate::{records, worker};
 
 mod decide;
 pub use decide::*;
@@ -98,11 +100,8 @@ const STREAM_CHUNK: usize = 1024 * 1024;
 /// together — hence the reference rather than a copy of the number.
 const STAGE_TO_DISK_ABOVE: u64 = crate::storage::MULTIPART_THRESHOLD;
 
-/// Package-level marker members share the ordinary durable fan-out queue. They
-/// cannot collide with distribution filenames: valid artifacts never begin
-/// with `.`.
-pub const ORIGIN_MARKER: &str = ".origin";
-pub const PROJECT_STATUS_MARKER: &str = ".project-status.json";
+use crate::origin::ORIGIN_MARKER;
+use crate::status::PROJECT_STATUS_MARKER;
 
 fn require_replication_unfenced(state: &AppState) -> Result<()> {
     if state.mutations_fenced() {
@@ -1005,7 +1004,11 @@ async fn install_or_verify_sidecar(
         .ok_or_else(|| anyhow!("sidecar key has no {SIDECAR_SUFFIX} suffix: {key}"))?;
     for _ in 0..ORIGIN_ATTEMPTS {
         let Some((current_bytes, etag)) = dst.get_with_etag(key).await? else {
-            if dst.put_if_absent(key, bytes.clone(), json()).await? {
+            if dst
+                .put_if_absent(key, bytes.clone(), json())
+                .await?
+                .is_some()
+            {
                 return Ok(true);
             }
             continue;
@@ -1715,6 +1718,7 @@ async fn replace_companion(
                 if storage
                     .put_if_absent(key, bytes.clone(), content_type)
                     .await?
+                    .is_some()
                 {
                     return Ok(true);
                 }
@@ -1833,7 +1837,11 @@ pub(crate) async fn install_or_verify_mirror_sidecar(
         .ok_or_else(|| anyhow!("sidecar key has no {SIDECAR_SUFFIX} suffix: {key}"))?;
     for _ in 0..ORIGIN_ATTEMPTS {
         let Some((current_bytes, etag)) = dst.get_with_etag(key).await? else {
-            if dst.put_if_absent(key, bytes.clone(), json()).await? {
+            if dst
+                .put_if_absent(key, bytes.clone(), json())
+                .await?
+                .is_some()
+            {
                 return Ok(true);
             }
             continue;
@@ -1922,6 +1930,7 @@ async fn quarantine_bytes(
     if !storage
         .put_if_absent(&qkey, bytes.to_vec(), Some("application/octet-stream"))
         .await?
+        .is_some()
     {
         let existing = storage
             .get_bytes(&qkey)
@@ -1939,7 +1948,7 @@ async fn quarantine_bytes(
 /// Handing the filename to private truth IS the intended resolution of a
 /// demotion, so the fence never blocks a private upload — and once one lands,
 /// the fence is spent. [`classify_record`], the index renderer
-/// (`worker::load_file_metadata`), the file route (`serve::artifact_visible`)
+/// (`records::load_file_metadata`), the file route (`serve::artifact_visible`)
 /// and `verify`'s oracle all already read straight past a fence with a private
 /// sidecar beside it, so this changes nothing renderable: no dirty marker, no
 /// intent bracket. What it changes is convergence. `supersede_record` clears
@@ -2177,9 +2186,10 @@ async fn write_frozen_marker(storage: &dyn Storage, pkg: &str, filename: &str) -
         filename,
         sha256: None,
     })?;
-    storage
+    Ok(storage
         .put_if_absent(&frozen_key(&akey), body, json())
-        .await
+        .await?
+        .is_some())
 }
 
 async fn freeze_side(storage: &dyn Storage, pkg: &str, filename: &str) -> Result<bool> {
@@ -3035,7 +3045,7 @@ pub async fn first_undrained_repl_note(storage: &dyn Storage) -> Result<Option<S
 /// fenced with a backfill sentinel until a clean reconcile proves it caught up.
 pub async fn bucket_is_corpus_empty(storage: &dyn Storage) -> Result<bool> {
     Ok(storage
-        .list_page(crate::app::PACKAGES_PREFIX, None, 1)
+        .list_page(crate::layout::PACKAGES_PREFIX, None, 1)
         .await?
         .is_empty())
 }
@@ -3993,7 +4003,7 @@ mod tests {
             key: &str,
             bytes: Vec<u8>,
             content_type: Option<&str>,
-        ) -> Result<bool> {
+        ) -> Result<Option<String>> {
             if !self.on_read
                 && !self.on_delete
                 && key == self.key
@@ -4005,7 +4015,7 @@ mod tests {
                     }
                 }
                 self.inner.insert(key, self.bytes.clone());
-                return Ok(false);
+                return Ok(None);
             }
             self.inner.put_if_absent(key, bytes, content_type).await
         }
@@ -4061,10 +4071,6 @@ mod tests {
 
         async fn head_etag(&self, key: &str) -> Result<Option<String>> {
             self.inner.head_etag(key).await
-        }
-
-        async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-            self.inner.put_if_none_match(key, bytes).await
         }
 
         async fn put_if_match(
@@ -5301,11 +5307,11 @@ mod tests {
             format!(r#"{{"filename":"{filename}"}}"#).into_bytes()
         );
         assert_eq!(storage.list_all(QUARANTINE_PREFIX).await.unwrap().len(), 1);
-        let (rendered, _) = worker::list_artifacts(
+        let (rendered, _) = records::list_artifacts_for_claim(
             &storage,
             &Default::default(),
             "pkg",
-            time::Duration::seconds(900),
+            Some(time::Duration::seconds(900)),
         )
         .await
         .unwrap();
@@ -6153,7 +6159,7 @@ mod tests {
             key: &str,
             bytes: Vec<u8>,
             content_type: Option<&str>,
-        ) -> Result<bool> {
+        ) -> Result<Option<String>> {
             self.inner.put_if_absent(key, bytes, content_type).await
         }
         async fn put_file_if_absent(
@@ -6178,9 +6184,6 @@ mod tests {
         }
         async fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
             self.inner.get_with_etag(key).await
-        }
-        async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-            self.inner.put_if_none_match(key, bytes).await
         }
         async fn put_if_match(
             &self,
@@ -6395,7 +6398,7 @@ mod tests {
         );
         // And it still asks for the destination rebuild that unblocks it.
         assert!(!a
-            .list_all(crate::app::DIRTY_PREFIX)
+            .list_all(crate::layout::DIRTY_PREFIX)
             .await
             .unwrap()
             .is_empty());
@@ -6586,7 +6589,7 @@ mod tests {
         );
         assert!(!b.head_exists(&key).await.unwrap());
         assert!(
-            !a.list_all(&format!("{}pkg!", crate::app::DIRTY_PREFIX))
+            !a.list_all(&format!("{}pkg!", crate::layout::DIRTY_PREFIX))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -6625,7 +6628,7 @@ mod tests {
         assert!(!a.list_all(&b_sentinel).await.unwrap().is_empty());
         assert!(!b.head_exists(&key).await.unwrap());
         assert!(a
-            .list_all(crate::app::DIRTY_PREFIX)
+            .list_all(crate::layout::DIRTY_PREFIX)
             .await
             .unwrap()
             .is_empty());
@@ -7041,7 +7044,7 @@ mod tests {
             quarantined
         );
         assert!(!b
-            .list_all(crate::app::DIRTY_PREFIX)
+            .list_all(crate::layout::DIRTY_PREFIX)
             .await
             .unwrap()
             .is_empty());
@@ -7079,7 +7082,7 @@ mod tests {
         assert_eq!(copied.doc, quarantined);
         assert_eq!(copied.origin, Some(Origin::Mirror));
         assert!(!b
-            .list_all(crate::app::DIRTY_PREFIX)
+            .list_all(crate::layout::DIRTY_PREFIX)
             .await
             .unwrap()
             .is_empty());
@@ -7219,8 +7222,8 @@ mod tests {
             _key: &str,
             _bytes: Vec<u8>,
             _content_type: Option<&str>,
-        ) -> Result<bool> {
-            Ok(true)
+        ) -> Result<Option<String>> {
+            Ok(Some(String::new()))
         }
         async fn put_file_if_absent(
             &self,

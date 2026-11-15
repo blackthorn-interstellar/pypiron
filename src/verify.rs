@@ -41,7 +41,7 @@ use crate::storage::{is_not_found, ObjectMeta, Storage, StorageArgs, SHARD_CHARS
 
 const SHARD_CONCURRENCY: usize = 8;
 const PACKAGE_CONCURRENCY: usize = 16;
-const SIDECAR_READ_CONCURRENCY: usize = 64;
+use crate::records::SIDECAR_READ_CONCURRENCY;
 
 /// `--deep` hashes bodies as they stream, so a count is a safe bound again:
 /// resident memory is a read buffer per artifact in flight, not an artifact.
@@ -253,7 +253,7 @@ async fn enumerate_grouped(
 }
 
 /// The renderer's mirror omission rules, as a pure predicate so the oracle and
-/// the thing it audits cannot drift ([`crate::worker`]'s `load_file_metadata`).
+/// the thing it audits cannot drift ([`crate::records`]'s `load_file_metadata`).
 /// A mirror record never renders under a private claim — that is the
 /// dependency-confusion boundary — and a quarantined mirror body only renders
 /// once a private upload has actually superseded it.
@@ -331,7 +331,7 @@ async fn check_package(
         .collect();
 
     // Assemble expected index entries exactly as the worker does
-    // (worker::load_file_metadata), minus the backfill write.
+    // (records::load_file_metadata), minus the backfill write.
     let mut files: Vec<FileMetadata> = Vec::with_capacity(artifacts.len());
     let mut comparable = true;
     // Artifacts the renderer omits for one of the mirror rules. They are not a
@@ -352,7 +352,7 @@ async fn check_package(
             async move {
                 let sidecar = storage.get_bytes(&key).await;
                 let metadata = if has_metadata {
-                    crate::worker::read_metadata_sha256(storage, &artifact).await
+                    crate::records::read_metadata_sha256(storage, &artifact).await
                 } else {
                     Ok(None)
                 };
@@ -446,7 +446,7 @@ async fn check_package(
         // ...and the same malware scrub, for mirror-origin packages only.
         let scrubbed = blocks
             .filter(|_| pkg_origin == Some(OriginState::Mirror))
-            .and_then(|snap| crate::worker::scrub_blocked_files(snap, pkg, &files));
+            .and_then(|snap| crate::views::scrub_blocked_files(snap, pkg, &files));
         let files = scrubbed.as_deref().unwrap_or(&files);
         let render_files: &[FileMetadata] = if status.status.blocks_downloads() {
             &[]
@@ -635,7 +635,7 @@ mod tests {
         }
     }
 
-    /// The three shapes `worker::load_file_metadata` omits, and the two it
+    /// The three shapes `records::load_file_metadata` omits, and the two it
     /// keeps. An oracle that renders any of the three reports a
     /// correctly-rendered view as stale on every fleet that demoted a claim.
     #[test]

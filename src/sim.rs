@@ -489,15 +489,14 @@ impl Storage for SimStorage {
         key: &str,
         bytes: Vec<u8>,
         _content_type: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let now = self.clock.now_utc();
         let mut inner = self.lock();
         if inner.objects.contains_key(key) {
             Self::create_lost(&mut inner, key);
-            return Ok(false);
+            return Ok(None);
         }
-        Self::store(&mut inner, key, bytes, now);
-        Ok(true)
+        Ok(Some(Self::store(&mut inner, key, bytes, now)))
     }
 
     async fn put_file_if_absent(
@@ -507,7 +506,10 @@ impl Storage for SimStorage {
         content_type: Option<&str>,
     ) -> Result<bool> {
         let bytes = std::fs::read(path)?;
-        self.put_if_absent(key, bytes, content_type).await
+        Ok(self
+            .put_if_absent(key, bytes, content_type)
+            .await?
+            .is_some())
     }
 
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -621,16 +623,6 @@ impl Storage for SimStorage {
 
     async fn head_etag(&self, key: &str) -> Result<Option<String>> {
         Ok(self.lock().objects.get(key).map(|o| o.etag.clone()))
-    }
-
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        let now = self.clock.now_utc();
-        let mut inner = self.lock();
-        if inner.objects.contains_key(key) {
-            Self::create_lost(&mut inner, key);
-            return Ok(None);
-        }
-        Ok(Some(Self::store(&mut inner, key, bytes, now)))
     }
 
     async fn put_if_match(&self, key: &str, etag: &str, bytes: Vec<u8>) -> Result<Option<String>> {
@@ -809,10 +801,11 @@ mod tests {
         s.put_bytes(BODY_KEY, b"three".to_vec(), None)
             .await
             .unwrap();
-        assert!(!s
+        assert!(s
             .put_if_absent(BODY_KEY, b"four".to_vec(), None)
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert_eq!(s.contested_digests(BODY_KEY), digests(&[b"three"]));
         s.delete_keys(&[format!("{BODY_KEY}.tombstone")])
             .await
@@ -854,10 +847,11 @@ mod tests {
             );
 
             // Now a peer's copy leg goes for the same filename and loses.
-            assert!(!s
+            assert!(s
                 .put_if_absent(BODY_KEY, b"peer".to_vec(), None)
                 .await
-                .unwrap());
+                .unwrap()
+                .is_none());
             assert_eq!(
                 s.contested_digests(BODY_KEY),
                 digests(&[b"refused"]),
@@ -890,10 +884,11 @@ mod tests {
         // is already attested, so the losing-create rule can only ever promote
         // a body a fence refused. Otherwise every ordinary 409 on an immutable
         // filename would read as a byte conflict.
-        assert!(!s
+        assert!(s
             .put_if_absent(BODY_KEY, b"another".to_vec(), None)
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert!(s.contested_digests(BODY_KEY).is_empty());
     }
 
@@ -1013,7 +1008,7 @@ mod tests {
     async fn listings_detect_rewrites_but_cannot_authorize_cas() {
         let s = SimStorage::new(SimClock::new(start()));
         let created = s
-            .put_if_none_match("k", b"a".to_vec())
+            .put_if_absent("k", b"a".to_vec(), None)
             .await
             .unwrap()
             .unwrap();
@@ -1071,14 +1066,14 @@ mod tests {
     async fn cas_versions_advance_and_gate() {
         let s = SimStorage::new(SimClock::new(start()));
 
-        // put_if_none_match creates the object once, at v0.
+        // put_if_absent creates the object once, at v0.
         assert_eq!(
-            s.put_if_none_match("k", b"a".to_vec()).await.unwrap(),
+            s.put_if_absent("k", b"a".to_vec(), None).await.unwrap(),
             Some("v0".to_string())
         );
         // A second create loses to the existing object.
         assert!(s
-            .put_if_none_match("k", b"b".to_vec())
+            .put_if_absent("k", b"b".to_vec(), None)
             .await
             .unwrap()
             .is_none());

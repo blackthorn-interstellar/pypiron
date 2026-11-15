@@ -202,7 +202,6 @@ pub(super) async fn fetch_index(
     Ok(IndexFetch::Found {
         index: SimpleIndex::active(files),
         etag,
-        last_serial: None,
     })
 }
 

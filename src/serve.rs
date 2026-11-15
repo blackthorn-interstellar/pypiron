@@ -18,9 +18,9 @@ use tracing::warn;
 use crate::app::{
     if_none_match, moved_permanently, not_found, read_error, recheck_settled,
     require_settled_package_read, simple_response, unauthorized, AppState, ArtifactDelivery, Pins,
-    PACKAGES_PREFIX, SIMPLE_PREFIX,
 };
 use crate::buckets::Pinned;
+use crate::layout::{PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::names::{checked_pkg_name, infer_version_from_filename, MAX_ARTIFACT_FILENAME_BYTES};
 use crate::sidecar::{
     frozen_key, mirror_quarantined_key, sidecar_key, tombstone_key, Sidecar, METADATA_SUFFIX,

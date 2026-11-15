@@ -283,6 +283,53 @@ def test_in_chain_fingerprint_change_is_a_reviewable_finding_not_a_default_fault
     assert "fingerprint-changed" in cp_strict.stdout, cp_strict.stdout
 
 
+def test_expect_head_catches_a_consistently_rewritten_chain(pypiron_bin, tmp_path):
+    """The chain lives in the storage it protects: an attacker who rewrites the
+    artifact, its sidecar AND the link that committed it leaves every internal
+    check green. The head an operator recorded outside storage is the anchor
+    that catches it."""
+    data_dir = _new_store(tmp_path)
+    wheel = make_wheel("transanchora", "1.0.0", tmp_path)
+    _plant(pypiron_bin, data_dir, wheel)
+    _audit(pypiron_bin, data_dir)
+
+    cp = _verify_chain(pypiron_bin, data_dir)
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    (head_line,) = [ln for ln in cp.stdout.splitlines() if ln.startswith("head ")]
+    _, seq, sha = head_line.split()
+    anchor = f"{seq}:{sha}"
+
+    def _anchored() -> subprocess.CompletedProcess:
+        return _cli(
+            pypiron_bin, "verify-chain", "--data-dir", str(data_dir), "--expect-head", anchor
+        )
+
+    cp = _anchored()
+    assert cp.returncode == 0, f"an untouched chain matches its own head:\n{cp.stdout}{cp.stderr}"
+
+    # The forgery: new bytes, a matching sidecar, and the old sha swapped for the
+    # new one in every link (a one-link chain needs no prev-sha256 recompute).
+    artifact, sidecar = _artifact_and_sidecar(data_dir, _pkg_from_wheel(wheel))
+    meta = json.loads(sidecar.read_text())
+    old_sha = meta["sha256"]
+    tampered = artifact.read_bytes() + b"forged"
+    artifact.write_bytes(tampered)
+    meta["sha256"] = sha256_file(artifact)
+    meta["size"] = len(tampered)
+    sidecar.write_text(json.dumps(meta))
+    links = _chain_links(data_dir)
+    assert len(links) == 1, links
+    links[0].write_text(links[0].read_text().replace(old_sha, meta["sha256"]))
+
+    cp = _verify_chain(pypiron_bin, data_dir)
+    assert cp.returncode == 0 and "0 violation(s)" in cp.stdout, (
+        f"without an anchor the forgery is internally consistent:\n{cp.stdout}{cp.stderr}"
+    )
+    cp = _anchored()
+    assert cp.returncode == 1, f"the recorded head must catch it:\n{cp.stdout}{cp.stderr}"
+    assert "head-mismatch" in cp.stdout, cp.stdout
+
+
 def test_vanished_artifact_is_caught_but_a_real_delete_is_not(pypiron_bin, tmp_path):
     """An artifact + sidecar deleted straight off disk (no tombstone) is a
     violation; a delete through the API leaves a tombstone and, after the next

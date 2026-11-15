@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tracing::{debug, error, info, warn};
 
-use crate::clock::unix_now_secs;
 use crate::hash::sha256_hex;
 use crate::metrics::Metrics;
 use crate::osv::{
@@ -270,8 +269,6 @@ pub struct AdvisoryState {
     /// apart from `quarantined`, which a poll replaces wholesale, so a peer's
     /// unrelated publish cannot un-block them. Node-local; gone on restart.
     pub fenced_holds: Arc<HashSet<String>>,
-    /// Unix seconds of the load (0 = never loaded).
-    pub loaded_unix: u64,
 }
 
 impl AdvisoryState {
@@ -683,7 +680,6 @@ async fn load_from_storage(storage: &dyn Storage) -> Result<Option<AdvisoryState
         // Read from storage, so the set and the epoch name the same body.
         quarantined_unpublished: false,
         fenced_holds: Arc::default(),
-        loaded_unix: unix_now_secs(),
     }))
 }
 
@@ -789,7 +785,6 @@ async fn obtain_from_source(storage: &dyn Storage, feed: &str) -> Option<Advisor
         // Read from storage, so the set and the epoch name the same body.
         quarantined_unpublished: false,
         fenced_holds: Arc::default(),
-        loaded_unix: unix_now_secs(),
     })
 }
 
@@ -1111,7 +1106,7 @@ async fn seed_quarantined_onto(storage: &dyn Storage, epoch: u64, bytes: &[u8]) 
         }
         None => {
             storage
-                .put_if_none_match(QUARANTINED_KEY, bytes.to_vec())
+                .put_if_absent(QUARANTINED_KEY, bytes.to_vec(), None)
                 .await?
         }
     };
@@ -1219,7 +1214,6 @@ async fn reload(ctx: &RefreshCtx<'_>) -> Result<bool> {
         overlay: Arc::default(),
         fix_overlay: Arc::default(),
         fix_superseded: Arc::default(),
-        loaded_unix: unix_now_secs(),
         // Carry the quarantined set + its etag forward (read under this lock).
         ..(**guard).clone()
     });
@@ -1487,7 +1481,7 @@ pub async fn stored_quarantined(
 
 /// Publish an edit to the shared quarantined set — the one write path. Reads the
 /// current envelope, applies `edit`, bumps the epoch and conditionally writes it
-/// (`put_if_none_match` when absent, `put_if_match` otherwise), retrying a
+/// (`put_if_absent` when absent, `put_if_match` otherwise), retrying a
 /// bounded number of times against a concurrent writer and erroring when they run
 /// out. Then a best-effort epoch-conditional write to every peer bucket, so a
 /// peer that a slower publisher reaches last keeps the newer epoch. On success
@@ -1614,8 +1608,8 @@ pub async fn publish_quarantined(
             .max(AdvisoryState::read(slot).quarantined_epoch)
             .saturating_add(1);
         let bytes = encode_quarantined(next.iter(), epoch)?;
-        // The trait's conditional writes carry no content type; this key is
-        // internal control state that is never served, so the label is cosmetic.
+        // A conditional replace carries no content type, so the create passes
+        // none either; this key is internal control state that is never served.
         let wrote = match etag {
             Some(etag) => {
                 storage
@@ -1624,7 +1618,7 @@ pub async fn publish_quarantined(
             }
             None => {
                 storage
-                    .put_if_none_match(QUARANTINED_KEY, bytes.clone())
+                    .put_if_absent(QUARANTINED_KEY, bytes.clone(), None)
                     .await?
             }
         };

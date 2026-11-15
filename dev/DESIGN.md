@@ -250,9 +250,18 @@ mode is removable by anyone holding the same storage credentials (the very
 attacker this module models), so only COMPLIANCE-mode retention actually stops a
 truncation. Server-assigned timestamps plus COMPLIANCE WORM are the anchor — the
 same mechanism enterprises already accept for SEC 17a-4 record-keeping — and it
-is one bucket setting, no key ceremony. No lock, no rollback guarantee; the
-manual says so plainly. Operator signing for auditor-portable evidence is a
-deferred additive layer.
+is one bucket setting, no key ceremony. Operator signing for auditor-portable
+evidence is a deferred additive layer.
+
+Without the lock, the same attacker can also rewrite the links *consistently* —
+swap the sha in every link that names the file, recompute each later
+`prev-sha256` — and every in-storage check stays green, because all of them
+compare stored objects to each other. The keyless anchor for that is a head
+held **outside** storage: `verify-chain` prints `head <seq> <sha256>`, each
+append logs the same pair (`transparency: checkpoint written`, so it lands in
+the log pipeline), and `--expect-head <seq>:<sha256>` fails with `head-mismatch`
+unless the link at that seq still hashes to the recorded value. The guarantee
+runs from the last head the operator recorded; the manual says so plainly.
 
 The chain is a third kind of state, and the taxonomy should be honest about it:
 not truth, not a regenerable view, but an append-only **witness**. Deleting the
@@ -675,7 +684,7 @@ downstream re-derives it — `decide` compares sidecar shas, the renderer copies
 the sha into `simple/`, no audit re-hashes a stored body — so a sidecar standing
 over a key whose body is not (yet) the one it names is a lie no reader on a hot
 path can catch. Published in that order a crash is also *unhealable*: a bare
-artifact gets a real sidecar from `worker::backfill_sidecar`, while a bare
+artifact gets a real sidecar from `records::backfill_sidecar`, while a bare
 sidecar has no repairer and simply waits for the next writer to take the still-
 free immutable key with different bytes. So every writer that owns the artifact
 key's conditional create lands the bytes first: both upload origins and the
@@ -1140,7 +1149,7 @@ rather than fleet-wide.
 **The quarantined set propagates on writes, not on the sweep.** `quarantined.json`
 carries a monotone `pypiron-epoch` (the envelope pattern `.project-status.json`
 already uses), and every writer goes through one read-modify-CAS: read the
-envelope, apply the edit, `epoch+1`, `put_if_match` (or `put_if_none_match` when
+envelope, apply the edit, `epoch+1`, `put_if_match` (or `put_if_absent` when
 absent), bounded retries, error when they run out. Three sources of edit:
 
 - an **increment** from a status write — the admin API, or the proxy relaying an

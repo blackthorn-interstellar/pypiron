@@ -18,8 +18,9 @@ use futures::StreamExt as _;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tracing::{error, info, warn};
 
-use crate::app::{internal, AppState, PACKAGES_PREFIX, SIMPLE_PREFIX};
+use crate::app::{internal, AppState};
 use crate::auth::require_admin;
+use crate::layout::{PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::names::{
     checked_pkg_name, infer_package_from_filename, infer_version_from_filename, is_normalized,
     normalize_pkg_name, MAX_ARTIFACT_FILENAME_BYTES,
@@ -811,7 +812,7 @@ pub async fn publish_record(
             // fan-out is a window-narrowing optimization and the artifact's
             // own fan-out re-claims idempotently.
             if let Err(error) =
-                replicate::fanout_sync(state, pinned, &pkg_norm, replicate::ORIGIN_MARKER, None)
+                replicate::fanout_sync(state, pinned, &pkg_norm, crate::origin::ORIGIN_MARKER, None)
                     .await
             {
                 warn!(package=%pkg_norm, error=?error, "could not record the origin-claim replication gap");
@@ -1001,7 +1002,7 @@ pub async fn publish_record(
         // Per-artifact origin (§4/§6.2): the replicator decides "private only"
         // from state, never from history.
         origin: Some(desired_origin.to_string()),
-        upload_epoch_ms: (!is_mirror).then(now_epoch_millis),
+        upload_epoch_ms: (!is_mirror).then(crate::clock::now_epoch_millis),
         yank_epoch: 0,
         upload_time_revision: 0,
         store_checksum,
@@ -1047,7 +1048,7 @@ pub async fn publish_record(
                     format!("Failed to store mirror sidecar: {e}"),
                 )
             })?;
-        if !created {
+        if created.is_none() {
             replicate::install_or_verify_mirror_sidecar(storage, &sc_key, &sc)
                 .await
                 .map_err(|e| {
@@ -1296,6 +1297,7 @@ async fn fill_empty_sidecar(storage: &dyn Storage, sc_key: &str, bytes: Vec<u8>)
     if storage
         .put_if_absent(sc_key, bytes.clone(), Some("application/json"))
         .await?
+        .is_some()
     {
         return Ok(true);
     }
@@ -1433,13 +1435,6 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| crate::clock::now_utc())
         .format(&Rfc3339)
         .unwrap_or_default()
-}
-
-/// Current Unix epoch time in milliseconds for the private-upload conflict
-/// tiebreak. A pre-epoch or unrepresentable system clock degrades to a value
-/// that conflict reconciliation will quarantine rather than trusting blindly.
-fn now_epoch_millis() -> u64 {
-    crate::clock::now_epoch_millis()
 }
 
 /// Re-check a mirror writer's exact claim after its artifact becomes visible.
@@ -2258,9 +2253,15 @@ async fn write_project_status(
             ));
         }
     }
-    replicate::fanout_sync(state, &pinned, &pkg, replicate::PROJECT_STATUS_MARKER, None)
-        .await
-        .map_err(unrecorded_replication_gap(Mutation::StatusChange))?;
+    replicate::fanout_sync(
+        state,
+        &pinned,
+        &pkg,
+        crate::status::PROJECT_STATUS_MARKER,
+        None,
+    )
+    .await
+    .map_err(unrecorded_replication_gap(Mutation::StatusChange))?;
     // A status on a name that holds nothing is legitimate (freezing an upstream
     // project before anyone fetches it) and is also what a typo looks like, so
     // say so rather than answer exactly as a hit would.

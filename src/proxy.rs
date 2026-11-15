@@ -35,9 +35,10 @@ use pep440_rs::VersionSpecifiers;
 use reqwest::Client;
 use tracing::{debug, info, warn};
 
-use crate::app::{AppState, PACKAGES_PREFIX};
+use crate::app::AppState;
 use crate::deps::{self, DepsMemo, Want};
 use crate::hash::sha256_hex;
+use crate::layout::PACKAGES_PREFIX;
 use crate::names::infer_version_from_filename;
 use crate::origin;
 use crate::render::{self, FileMetadata};
@@ -161,7 +162,7 @@ async fn removed_upstream_views(
         return Ok(None);
     }
     let (mut files, _) =
-        crate::worker::list_artifacts_readonly(storage, &state.sidecar_cache, pkg).await?;
+        crate::records::list_artifacts_readonly(storage, &state.sidecar_cache, pkg).await?;
     if let Some(denylist) = state.denylist.as_ref() {
         files.retain(|f| !denylist.file_denied(pkg, &f.filename));
     }
@@ -173,7 +174,7 @@ async fn removed_upstream_views(
             file.yanked = crate::sidecar::Yanked::Reason(REMOVED_UPSTREAM.to_string());
         }
     }
-    let (html, json, _) = crate::worker::render_pkg_views(state, storage, pkg, &files).await?;
+    let (html, json, _) = crate::views::render_pkg_views(state, storage, pkg, &files).await?;
     Ok(Some(Arc::new((rendered(html), rendered(json)))))
 }
 
@@ -1636,6 +1637,7 @@ impl Proxy {
                 Some("application/json"),
             )
             .await?
+            .is_some()
             && !adopt_standing_sidecar(storage, &sidecar_key, &sidecar, &sidecar_bytes).await?
         {
             intent.commit().await?;
@@ -2070,7 +2072,7 @@ impl Proxy {
                     state,
                     &pinned,
                     pkg,
-                    crate::replicate::PROJECT_STATUS_MARKER,
+                    crate::status::PROJECT_STATUS_MARKER,
                     None,
                 )
                 .await
@@ -2099,7 +2101,7 @@ impl Proxy {
             return;
         }
         let pinned = state.pin();
-        let local = match crate::worker::list_artifacts_readonly(
+        let local = match crate::records::list_artifacts_readonly(
             pinned.storage.as_ref(),
             &state.sidecar_cache,
             pkg,
@@ -3223,7 +3225,7 @@ mod tests {
             !storage
                 .write_log()
                 .iter()
-                .any(|key| key.starts_with(crate::app::DIRTY_PREFIX)),
+                .any(|key| key.starts_with(crate::layout::DIRTY_PREFIX)),
             "a declined relay marks nothing dirty"
         );
     }
@@ -3262,7 +3264,7 @@ mod tests {
         assert!(
             log[publish..]
                 .iter()
-                .any(|key| key.starts_with(crate::app::DIRTY_PREFIX)),
+                .any(|key| key.starts_with(crate::layout::DIRTY_PREFIX)),
             "no dirty marker follows the publish: {log:?}"
         );
     }

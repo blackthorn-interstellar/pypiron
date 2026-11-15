@@ -1500,9 +1500,6 @@ struct CursorEntry {
     /// invalidates the ETag, since a changed filter/specifier/source may select
     /// files the cached listing already contained but we skipped.
     config: String,
-    /// PyPI's `X-PyPI-Last-Serial`, when present — diagnostics only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    serial: Option<u64>,
     /// Unix-seconds upload time of the earliest file the last 200 held back
     /// *only* by `--exclude-newer` — the instant the (sliding) newer cutoff must
     /// reach before a 304 could hide a now-eligible file. While the cutoff stays
@@ -1550,7 +1547,37 @@ type Cursors = HashMap<String, CursorEntry>;
 /// 304 against a listing that was filtered differently. Tag vectors are sorted
 /// so argument order doesn't perturb the key.
 fn config_key(resolved: &Resolved, job: &Job) -> String {
-    let m = &resolved.mirror;
+    // Destructured with no `..` on purpose: a new filter field does not compile
+    // until it is either hashed below or named here as deliberately left out.
+    // Missing one silently is the failure this guards — the key would not move
+    // when an operator flips the filter, and a 304 would keep the old selection.
+    let ResolvedMirror {
+        // Not selection inputs for one project's listing: the name scope decides
+        // which jobs exist, and `job.specifiers` carries this project's share.
+        include_packages: _,
+        // Gated by the cursor's own `deps` memo.
+        include_dependencies: _,
+        exclude_packages,
+        include_format,
+        include_python_tag,
+        include_abi_tag,
+        include_platform_tag,
+        exclude_python_tag,
+        exclude_abi_tag,
+        exclude_platform_tag,
+        // Hashed as raw input (`resolved.exclude_*_raw`), below.
+        exclude_newer: _,
+        exclude_older: _,
+        exclude_python_below,
+        exclude_dev,
+        exclude_windows,
+        exclude_prereleases,
+        exclude_larger,
+        exclude_yanked,
+        // Gated per run by the recent-fix check, which no ETag replay survives.
+        fixes_skip_cooldown: _,
+        fix_settle: _,
+    } = &resolved.mirror;
     let mut h = Sha256::new();
     // Bump when the *meaning* of a filter changes, so cursors keyed on the old
     // semantics re-fetch instead of 304-skipping files they now select. v2: tag
@@ -1568,18 +1595,18 @@ fn config_key(resolved: &Resolved, job: &Job) -> String {
     // a 200. Without it in the key, a prior mirror-mode cursor for the same
     // source and filters replays its ETag and the migration 304-skips entirely.
     h.update([u8::from(resolved.as_private)]);
-    for format in &m.include_format {
+    for format in include_format {
         h.update(format.as_str().as_bytes());
         h.update([0]);
     }
     h.update([0x20]);
     for tags in [
-        &m.include_python_tag,
-        &m.include_abi_tag,
-        &m.include_platform_tag,
-        &m.exclude_python_tag,
-        &m.exclude_abi_tag,
-        &m.exclude_platform_tag,
+        include_python_tag,
+        include_abi_tag,
+        include_platform_tag,
+        exclude_python_tag,
+        exclude_abi_tag,
+        exclude_platform_tag,
     ] {
         let mut sorted = tags.clone();
         sorted.sort();
@@ -1602,20 +1629,19 @@ fn config_key(resolved: &Resolved, job: &Job) -> String {
         h.update([0x1e]);
     }
     h.update([
-        u8::from(m.exclude_dev),
-        u8::from(m.exclude_windows),
-        u8::from(m.exclude_prereleases),
-        u8::from(m.exclude_yanked),
+        u8::from(*exclude_dev),
+        u8::from(*exclude_windows),
+        u8::from(*exclude_prereleases),
+        u8::from(*exclude_yanked),
         u8::from(resolved.allow_legacy_versions),
     ]);
-    if let Some((maj, min)) = m.exclude_python_below {
+    if let Some((maj, min)) = exclude_python_below {
         h.update(maj.to_le_bytes());
         h.update(min.to_le_bytes());
     }
-    h.update(m.exclude_larger.unwrap_or(0).to_le_bytes());
+    h.update(exclude_larger.unwrap_or(0).to_le_bytes());
     h.update([0x1c]);
-    let mut excludes: Vec<(String, String)> = m
-        .exclude_packages
+    let mut excludes: Vec<(String, String)> = exclude_packages
         .iter()
         .map(|spec| {
             (
@@ -2584,7 +2610,7 @@ async fn sync_one_package(
             .await?
         }
     };
-    let (index, etag, last_serial) = match fetched {
+    let (index, etag) = match fetched {
         IndexFetch::NotModified => {
             info!("{pkg}: upstream unchanged since last sync (304)");
             return Ok(PackageOutcome {
@@ -2602,11 +2628,7 @@ async fn sync_one_package(
             });
         }
         IndexFetch::NotFound => bail!("Package not found on source: {pkg}"),
-        IndexFetch::Found {
-            index,
-            etag,
-            last_serial,
-        } => (index, etag, last_serial),
+        IndexFetch::Found { index, etag } => (index, etag),
     };
 
     let (selected, upstream_status, upstream_files, next_eligible_at) =
@@ -2902,7 +2924,6 @@ async fn sync_one_package(
         etag.map(|etag| CursorEntry {
             etag,
             config: cfg_key,
-            serial: last_serial,
             next_eligible_at,
             deps,
             dest,
@@ -4156,7 +4177,6 @@ mod tests {
         let entry = CursorEntry {
             etag: "new".into(),
             config: "c".into(),
-            serial: None,
             next_eligible_at: None,
             deps: None,
             dest: None,

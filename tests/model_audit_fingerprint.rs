@@ -60,7 +60,7 @@
 
 use std::collections::BTreeSet;
 
-use pypiron::app::{PACKAGES_PREFIX, SIMPLE_PREFIX};
+use pypiron::layout::{PACKAGES_PREFIX, SIMPLE_PREFIX};
 use pypiron::storage::ObjectMeta;
 use pypiron::worker::{audit_certificate, fingerprint};
 use stateright::{Checker, Model, Property};

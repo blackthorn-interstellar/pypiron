@@ -127,7 +127,7 @@ impl LeaseManager {
         let Some((bytes, etag)) = storage.get_with_etag(LEASE_KEY).await? else {
             // No lease yet: create-if-absent.
             let won = storage
-                .put_if_none_match(LEASE_KEY, self.lease_json(1, now))
+                .put_if_absent(LEASE_KEY, self.lease_json(1, now), None)
                 .await?
                 .is_some();
             if won {

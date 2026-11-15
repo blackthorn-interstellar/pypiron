@@ -8,7 +8,13 @@
 //! commits the sha256 of every changed package's files into a link whose
 //! `prev-sha256` binds it to the previous link's exact bytes. History is
 //! therefore append-only: an attacker cannot rewrite a past commitment without
-//! breaking the chain. `verify-chain` replays the chain to the expected
+//! changing the sha256 of every later link, the head included. The links are
+//! unsigned and live in the storage they protect, so that only binds an attacker
+//! when something *outside* storage remembers a head: `verify-chain` prints
+//! `head <seq> <sha256>`, each append logs it, and `--expect-head` fails unless
+//! the link at that seq still hashes to the recorded value. Without a recorded
+//! head (or Object Lock on the prefix) a storage-credential holder can rewrite
+//! the links consistently and every check stays green. `verify-chain` replays the chain to the expected
 //! `(package, filename, sha256)` state and diffs it against what storage holds
 //! now; a sidecar whose sha no longer matches its commitment is a caught tamper.
 //!
@@ -169,7 +175,7 @@ pub struct FleetChain {
 /// lacks are copied to it — the pin pushes what a lagging peer never received, and
 /// *pulls* what a peer holding a longer chain has. Missing links are a genuine set
 /// difference, so a hole below a peer's head is backfilled rather than skipped
-/// forever. Every copy is create-if-absent (`put_if_none_match`) and no link is
+/// forever. Every copy is create-if-absent (`put_if_absent`) and no link is
 /// ever renumbered, rewritten, or deleted: `_transparency/` stays append-only under
 /// an S3 Object Lock.
 ///
@@ -409,7 +415,7 @@ pub(crate) async fn copy_link(
     let key = chain_key(seq);
     let taken = dst
         .storage
-        .put_if_none_match(&key, bytes.to_vec())
+        .put_if_absent(&key, bytes.to_vec(), None)
         .await
         .with_context(|| format!("writing chain link {seq} to bucket {}", dst.name))?
         .is_none();
@@ -542,6 +548,25 @@ pub struct VerifyChainArgs {
     /// every expected supersede has been reconciled.
     #[arg(long, env = "PYPIRON_VERIFY_CHAIN_STRICT")]
     pub strict: bool,
+
+    /// A `head <seq> <sha256>` line an earlier run printed, as `<seq>:<sha256>`.
+    /// Fail (exit 1) unless the link at that seq still hashes to that value.
+    /// The chain lives in the storage it protects, so this recorded head — kept
+    /// by your cron or CI, outside storage — is what makes a rewritten history
+    /// detectable.
+    #[arg(long, env = "PYPIRON_VERIFY_CHAIN_EXPECT_HEAD", value_name = "SEQ:SHA256", value_parser = parse_expect_head)]
+    pub expect_head: Option<(u64, String)>,
+}
+
+fn parse_expect_head(s: &str) -> Result<(u64, String), String> {
+    let (seq, sha) = s
+        .split_once(':')
+        .ok_or("expected <seq>:<sha256>, as printed by `verify-chain`")?;
+    let seq = seq.parse().map_err(|e| format!("seq {seq:?}: {e}"))?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{sha:?} is not a 64-character hex sha256"));
+    }
+    Ok((seq, sha.to_ascii_lowercase()))
 }
 
 /// One bucket's loaded chain, for the cross-bucket verification.
@@ -570,11 +595,14 @@ async fn load_chain(storage: &dyn Storage) -> Result<Vec<(u64, Vec<u8>, ChainLin
         .collect();
     entries.sort_by_key(|(seq, _)| *seq);
     let mut links = Vec::with_capacity(entries.len());
-    for (seq, key) in &entries {
-        let bytes = storage.get_bytes(key).await?;
-        let link: ChainLink =
-            serde_json::from_slice(&bytes).with_context(|| format!("parsing chain link {key}"))?;
-        links.push((*seq, bytes, link));
+    for chunk in entries.chunks(DIFF_CONCURRENCY) {
+        let gets = chunk.iter().map(|(_, key)| storage.get_bytes(key));
+        for ((seq, key), bytes) in chunk.iter().zip(futures::future::join_all(gets).await) {
+            let bytes = bytes?;
+            let link: ChainLink = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing chain link {key}"))?;
+            links.push((*seq, bytes, link));
+        }
     }
     Ok(links)
 }
@@ -734,6 +762,31 @@ pub async fn run_verify_chain(args: VerifyChainArgs) -> Result<bool> {
         .map(|(s, b, _)| (*s, sha256_hex(b)))
         .collect();
 
+    // The anchor outside storage: every internal check above and below compares
+    // stored objects to each other, which an attacker who rewrites all of them
+    // consistently passes. A head recorded elsewhere is the one thing they
+    // cannot also rewrite.
+    if let Some((seq, want)) = &args.expect_head {
+        let got = ref_shas.get(seq);
+        if got != Some(want) {
+            violations.push((
+                ref_chain.name.to_string(),
+                Violation {
+                    kind: "head-mismatch",
+                    package: String::new(),
+                    detail: match got {
+                        Some(got) => format!(
+                            "link seq {seq} hashes to {got}, not the expected {want}: the                              chain was rewritten after that head was recorded"
+                        ),
+                        None => format!(
+                            "no link at the expected seq {seq} (head is seq {ref_head}): the                              chain was truncated or replaced after that head was recorded"
+                        ),
+                    },
+                },
+            ));
+        }
+    }
+
     // 3. Cross-bucket prefix check. Each other integrity-clean chain must match
     // the reference on every seq it holds. A mismatch is a divergence (a restarted
     // or tampered chain) → violation; a clean but shorter chain is lagging →
@@ -880,6 +933,10 @@ pub async fn run_verify_chain(args: VerifyChainArgs) -> Result<bool> {
     }
     print_fingerprint_changes(&sha_changes, args.strict);
     print_violations(&violations);
+    // Record this line outside storage and pass it back as `--expect-head`.
+    if let Some(sha) = ref_shas.get(&ref_head) {
+        println!("head {ref_head} {sha}");
+    }
     println!(
         "verify-chain: {} bucket(s), reference bucket {} ({} link(s), {} committed file(s)), \
          {} lagging, {} fingerprint-change(s), {} violation(s)",

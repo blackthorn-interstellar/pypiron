@@ -20,9 +20,10 @@ use tracing::warn;
 
 use crate::app::{
     if_none_match, internal, not_found, read_error, require_settled_package_read, simple_response,
-    unauthorized, AppState, SIMPLE_PREFIX,
+    unauthorized, AppState,
 };
 use crate::auth::{nonempty, require_admin};
+use crate::layout::SIMPLE_PREFIX;
 use crate::names::{checked_pkg_name, infer_version_from_filename};
 use crate::pages::{html_ok, page_context, rank_packages};
 use crate::{advisories, counters, html, origin, storage, sync, token};
@@ -347,7 +348,7 @@ pub(crate) async fn sync_cursors_put(
             .map(|()| true),
         Some(None) => Ok(false),
         Some(Some(token)) if token.is_empty() => storage
-            .put_if_none_match(key, body.to_vec())
+            .put_if_absent(key, body.to_vec(), None)
             .await
             .map(|w| w.is_some()),
         Some(Some(token)) => storage

@@ -649,6 +649,44 @@ mod tests {
         );
     }
 
+    /// The `[mirror]` on/off flags merge with OR, so the file's value has to be
+    /// dropped when the CLI or environment set the flag — by a list that names
+    /// each one. A flag missing from it cannot be turned off from the
+    /// environment, and nothing else would notice.
+    #[test]
+    fn every_mirror_switch_set_on_the_cli_overrides_the_file() {
+        use clap::CommandFactory;
+
+        let mut cmd = crate::cli::Cli::command();
+        cmd.build();
+        let switches: Vec<String> = cmd
+            .find_subcommand("sync")
+            .unwrap()
+            .get_arguments()
+            .filter(|arg| matches!(arg.get_action(), clap::ArgAction::SetTrue))
+            .map(|arg| arg.get_id().as_str().to_string())
+            .collect();
+        let mut checked = 0;
+        for id in switches {
+            let key = id.replace('_', "-");
+            // Not a `[mirror]` key: a per-run or `[sync]` switch.
+            let Ok(mut mirror) = toml::from_str::<UpstreamConfig>(&format!("{key} = true")) else {
+                continue;
+            };
+            let matches = crate::cli::Cli::command()
+                .try_get_matches_from(["pypiron", "sync", &format!("--{key}")])
+                .unwrap();
+            let (_, sync_matches) = matches.subcommand().unwrap();
+            crate::sync::drop_file_bools_set_by_cli(sync_matches, &mut mirror);
+            assert!(
+                !format!("{mirror:?}").contains("Some(true)"),
+                "--{key} is not in drop_file_bools_set_by_cli (src/sync.rs)"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5, "only {checked} mirror switches found");
+    }
+
     #[test]
     fn deprecated_sync_private_patterns_fold_into_the_top_level() {
         let mut cfg: ConfigFile = toml::from_str(

@@ -201,8 +201,6 @@ pub enum IndexFetch {
         /// The response ETag, opaque — stored and compared for equality only,
         /// never parsed (PyPI's is a Fastly token).
         etag: Option<String>,
-        /// PyPI's `X-PyPI-Last-Serial` (human-readable "moved N→M"); for logs.
-        last_serial: Option<u64>,
     },
 }
 
@@ -262,17 +260,8 @@ pub async fn fetch_index_conditional(
                 .get(reqwest::header::ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let last_serial = resp
-                .headers()
-                .get("x-pypi-last-serial")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse().ok());
             let index = read_index_capped(resp).await?;
-            Ok(IndexFetch::Found {
-                index,
-                etag,
-                last_serial,
-            })
+            Ok(IndexFetch::Found { index, etag })
         }
     }
 }

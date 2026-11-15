@@ -3187,11 +3187,16 @@ impl Storage for FaultView {
             .observe_mutation(self.node, self.bucket, key, body.as_deref());
         Ok(())
     }
-    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>, ct: Option<&str>) -> Result<bool> {
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        ct: Option<&str>,
+    ) -> Result<Option<String>> {
         self.gate("put_if_absent", key).await?;
         let body = self.global_body(key, &bytes);
         let created = self.inner.put_if_absent(key, bytes, ct).await?;
-        if created {
+        if created.is_some() {
             self.plan
                 .obs
                 .observe_mutation(self.node, self.bucket, key, body.as_deref());
@@ -3275,17 +3280,6 @@ impl Storage for FaultView {
     async fn head_etag(&self, key: &str) -> Result<Option<String>> {
         self.gate("head_etag", key).await?;
         self.inner.head_etag(key).await
-    }
-    async fn put_if_none_match(&self, key: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        self.gate("put_inm", key).await?;
-        let body = self.global_body(key, &bytes);
-        let outcome = self.inner.put_if_none_match(key, bytes).await?;
-        if outcome.is_some() {
-            self.plan
-                .obs
-                .observe_mutation(self.node, self.bucket, key, body.as_deref());
-        }
-        Ok(outcome)
     }
     async fn put_if_match(&self, key: &str, etag: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         if key == "simple/index.json" {
@@ -3535,7 +3529,7 @@ fn marker_census(dumps: &[BTreeMap<String, Vec<u8>>], pkg: &str, fname: &str) ->
 }
 
 /// Whether the renderer deliberately leaves this record out of the package
-/// view (`worker::load_file_metadata`, mirrored by `verify::suppressed_mirror`):
+/// view (`records::load_file_metadata`, mirrored by `verify::suppressed_mirror`):
 /// a mirror record under a private claim, a quarantined mirror body a private
 /// upload has not superseded, or a file the live `--exclude-package` denylist
 /// denies. Invisible-by-design, not a lost record — the dependency-confusion
@@ -8170,9 +8164,9 @@ mod tests {
             "absent is None, not an error"
         );
         let first = view
-            .put_if_none_match(key, b"{}".to_vec())
+            .put_if_absent(key, b"{}".to_vec(), None)
             .await
-            .expect("put_if_none_match forwards")
+            .expect("put_if_absent forwards")
             .expect("created");
         assert_eq!(
             view.head_etag(key).await.expect("head_etag forwards"),

@@ -484,11 +484,8 @@ async fn advisory_panel_rows(
     if rows.is_empty() {
         return rows; // no match → no origin read, no panel
     }
-    // A match — but a private-origin name is never the package OSV named. Fast
-    // reserved-name pre-check (no I/O), then the authoritative claim.
-    if state.private.matches(pkg) {
-        return Vec::new();
-    }
+    // A match — but a private-origin name is never the package OSV named. Only
+    // the claim proves private: a reserved name can still hold mirror bytes.
     match origin::read_origin_claim(storage, pkg).await {
         Ok(Some(origin::OriginState::Private)) => return Vec::new(),
         Ok(_) => {}

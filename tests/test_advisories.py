@@ -549,6 +549,9 @@ def test_reserving_a_mirrored_name_keeps_its_malware_block(tmp_path_factory, pyp
         wait_http_responding(f"http://{bind}/simple/index.json", timeout=30.0)
         code, _, _ = http_get(f"http://{bind}/files/{MAL_EXACT_PKG}/{bad.name}")
         assert code == 403, f"reserving the name unblocked cached malware: {code}"
+        code, page, _ = http_get(f"http://{bind}/project/{MAL_EXACT_PKG}/")
+        assert code == 200, code
+        assert MAL_EXACT_ID.encode() in page, "reserving the name hid its advisory panel"
     finally:
         kill_process_tree(proc)
 

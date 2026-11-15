@@ -3139,10 +3139,9 @@ async fn edit_fingerprints(storage: &dyn Storage, edits: &[(&str, Option<&str>)]
     for (shard, edits) in by_shard {
         let key = format!("{STATE_PREFIX}fp-{shard}.json");
         let mut stored: std::collections::BTreeMap<String, String> =
-            match storage.get_bytes(&key).await {
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-                Err(e) if is_not_found(&e) => Default::default(),
-                Err(e) => return Err(e),
+            match storage.get_opt(&key).await? {
+                Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                None => Default::default(),
             };
         let mut changed = false;
         for (name, fp) in edits {
@@ -3955,11 +3954,7 @@ async fn load_global_names(storage: &dyn Storage) -> Result<GlobalNames> {
         // propagate. Swallowing a transient I/O error would let the caller write
         // back a near-empty global index, truncating the package list off a
         // phantom "zero packages" observation.
-        match storage.get_bytes(&key).await {
-            Ok(bytes) => (Some(bytes), None),
-            Err(e) if is_not_found(&e) => (None, None),
-            Err(e) => return Err(e),
-        }
+        (storage.get_opt(&key).await?, None)
     };
     let html_etag = current_global_html_etag(storage).await?;
     // An ABSENT canonical JSON is not necessarily an empty name set. Reading it

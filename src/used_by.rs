@@ -156,11 +156,10 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     storage: &dyn Storage,
     key: &str,
 ) -> Result<Option<T>> {
-    match storage.get_bytes(key).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-        Err(e) if is_not_found(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok(storage
+        .get_opt(key)
+        .await?
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
 }
 
 /// The used-by entries `pkg` changes moving from `old` to `new`: each project

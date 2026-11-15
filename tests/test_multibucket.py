@@ -809,7 +809,7 @@ def test_topology_fence_stops_proxy_status_writes(s3_server_multi_failover_proxy
 
     files_url = f"{server['base_url']}/files/{pkg}/{wheel.name}"
     code, body, _ = http_get(files_url)
-    assert code == 403 and json.loads(body)["error"] == "project quarantined upstream"
+    assert code == 403 and json.loads(body)["error"] == "project quarantined"
 
     # A peer publishes an unrelated, newer shared set; the poll adopts it whole.
     minio_put_key_in(
@@ -826,7 +826,7 @@ def test_topology_fence_stops_proxy_status_writes(s3_server_multi_failover_proxy
     )
     code, body, _ = http_get(files_url)
     assert code == 403, "the fenced hold survives a poll of the shared set"
-    assert json.loads(body)["error"] == "project quarantined upstream"
+    assert json.loads(body)["error"] == "project quarantined"
 
 
 def test_three_bucket_outage_uses_next_reachable_bucket(s3_server_three_failover, tmp_path):

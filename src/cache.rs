@@ -553,7 +553,7 @@ impl FenceEntries {
 
     /// Both ceilings, enforced the way [`PresignEntries::enforce_caps`] does:
     /// drop expired entries, and clear outright if the live set alone still
-    /// exceeds either bound. Refilling costs two HEADs, not a rebuild.
+    /// exceeds either bound. Refilling costs three HEADs, not a rebuild.
     fn enforce_caps(&mut self, max_entries: usize, max_bytes: usize, ttl: Duration) {
         if self.map.len() <= max_entries && self.weight <= max_bytes {
             return;

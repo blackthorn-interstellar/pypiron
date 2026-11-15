@@ -27,7 +27,7 @@ use crate::osv::{
     OsvAdvisory, VersionScope,
 };
 use crate::ssrf::{guarded_get, guarded_get_with, Guard, SsrfGuardResolver};
-use crate::storage::{self, Storage};
+use crate::storage::Storage;
 
 pub use crate::osv::{advisories_for, blocking_advisories, parse_feed, AdvisoryDb};
 
@@ -2248,19 +2248,10 @@ async fn probe_once(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) -> R
     }
 }
 
-/// Read a storage key's bytes, mapping a "not found" error to `None`.
-async fn get_optional_bytes(storage: &dyn Storage, key: &str) -> Result<Option<Vec<u8>>> {
-    match storage.get_bytes(key).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if storage::is_not_found(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// Read the persisted snapshot bytes for `GET /advisories/feed`, or `None` when
 /// no snapshot exists.
 pub async fn stored_feed_bytes(storage: &dyn Storage) -> Result<Option<Vec<u8>>> {
-    get_optional_bytes(storage, FEED_KEY).await
+    storage.get_opt(FEED_KEY).await
 }
 
 /// Persist the audit report to [`REPORT_KEY`], but only when its content changed
@@ -2285,7 +2276,7 @@ pub async fn write_report_if_changed(storage: &dyn Storage, report: &Report) -> 
 /// Read the stored audit report bytes for `/audit.json`, or `None` when no report
 /// has been materialized yet.
 pub async fn stored_report_bytes(storage: &dyn Storage) -> Result<Option<Vec<u8>>> {
-    get_optional_bytes(storage, REPORT_KEY).await
+    storage.get_opt(REPORT_KEY).await
 }
 
 /// Read and parse the stored audit report for the `/audit` HTML page, or `None`

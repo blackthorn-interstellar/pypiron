@@ -109,11 +109,12 @@ ENDPOINTS: list = [
         method="GET",
         path="/files/{pkg}/{filename}",
         routes=(("GET", "/files/:package/:filename"),),
-        # 3 = the body plus the two delete/freeze marker HEADs. Single-bucket
+        # 4 = the body plus the three marker HEADs (delete, freeze, and the
+        # demotion fence an evacuated fleet can leave behind). Single-bucket
         # reads those markers once per artifact key per cache::FENCE_CACHE_TTL
         # (src/serve.rs single_bucket_file_visible), so only the cold hit pays
         # them; the warm hits stay at the body alone.
-        cold_ops={"read": 3},
+        cold_ops={"read": 4},
         warm_ops={"read": 1},
         bytes_range=(0, 10),
     ),

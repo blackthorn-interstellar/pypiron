@@ -129,10 +129,9 @@ pub fn status_key(pkg: &str) -> String {
 /// never swallowed to `active`, or a quarantine could silently un-enforce
 /// itself on a flaky read (fail-closed, like [`crate::origin::read_origin`]).
 pub async fn read_status(storage: &dyn Storage, pkg: &str) -> Result<ProjectStatusDoc> {
-    match storage.get_bytes(&status_key(pkg)).await {
-        Ok(bytes) => Ok(serde_json::from_slice::<StoredProjectStatus>(&bytes)?.doc),
-        Err(error) if crate::storage::is_not_found(&error) => Ok(ProjectStatusDoc::default()),
-        Err(error) => Err(error),
+    match storage.get_opt(&status_key(pkg)).await? {
+        Some(bytes) => Ok(serde_json::from_slice::<StoredProjectStatus>(&bytes)?.doc),
+        None => Ok(ProjectStatusDoc::default()),
     }
 }
 

@@ -899,8 +899,8 @@ pub async fn publish_record(
     // Release the permit as soon as the RAM-buffering store is done; the sidecar
     // and index work below is cheap and must not hold a scarce write slot.
     drop(write_permit);
-    match store_result {
-        Ok(true) => {}
+    let resumed = match store_result {
+        Ok(true) => false,
         // The key is taken. Usually by a finished upload (409), but a write
         // that failed after its bytes landed (a sidecar PUT, a fence HEAD, a
         // client timeout) leaves the body with no sidecar naming it. A retry of
@@ -909,6 +909,7 @@ pub async fn publish_record(
         Ok(false) => match own_unfinished_write(storage, &key, &sha256, size).await {
             Ok(true) => {
                 warn!(%filename, "resuming an interrupted upload of identical bytes");
+                true
             }
             Ok(false) => {
                 if let Err(e) = intent.commit().await {
@@ -932,7 +933,7 @@ pub async fn publish_record(
                 format!("Failed to store file: {e}"),
             ));
         }
-    }
+    };
 
     // Bind the provider's content checksum to these now-durable, SHA-256-verified
     // bytes so a later server-side bucket→bucket copy can be verified against the
@@ -1206,15 +1207,33 @@ pub async fn publish_record(
     // and after the companions. The mirror one landed above, right behind its
     // own bytes, for the reasons recorded there.
     if !is_mirror {
-        storage
-            .put_bytes(&sidecar_key(&key), sc_bytes, Some("application/json"))
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to store sidecar: {e}"),
-                )
-            })?;
+        let sc_key = sidecar_key(&key);
+        // A resumed upload did not win the create, so it does not own the
+        // sidecar slot: the "no sidecar" it saw is as old as its re-hash of the
+        // body, and the upload it mistook for interrupted may have finished and
+        // been yanked since. It may only fill an empty slot — a plain write here
+        // would put `yanked: false, yank-epoch: 0` over that yank.
+        let stored = if resumed {
+            fill_empty_sidecar(storage, &sc_key, sc_bytes).await
+        } else {
+            storage
+                .put_bytes(&sc_key, sc_bytes, Some("application/json"))
+                .await
+                .map(|()| true)
+        }
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to store sidecar: {e}"),
+            )
+        })?;
+        if !stored {
+            // The other upload finished first: an ordinary duplicate.
+            if let Err(e) = intent.commit().await {
+                warn!(error=?e, "legacy: failed to close duplicate-upload intent marker");
+            }
+            return Err((StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")));
+        }
     }
 
     // Commit marker: truth changed, rebuild now. Pairs with the intent above
@@ -1269,6 +1288,27 @@ async fn own_unfinished_write(
     }
     let (stored_sha, stored_size) = storage::stream_sha256(storage, key).await?;
     Ok(stored_sha == sha256 && stored_size == size)
+}
+
+/// Write a resumed upload's sidecar only where none names the file yet: the
+/// slot is absent, or holds the zero-length residue [`own_unfinished_write`]
+/// also reads as unnamed. `false` means a real sidecar is there, so the upload
+/// this one meant to finish has finished.
+async fn fill_empty_sidecar(storage: &dyn Storage, sc_key: &str, bytes: Vec<u8>) -> Result<bool> {
+    if storage
+        .put_if_absent(sc_key, bytes.clone(), Some("application/json"))
+        .await?
+    {
+        return Ok(true);
+    }
+    match storage.get_with_etag(sc_key).await? {
+        Some((current, etag)) if current.is_empty() => {
+            Ok(storage.put_if_match(sc_key, &etag, bytes).await?.is_some())
+        }
+        // A real sidecar; or it vanished under us (a delete), which the next
+        // retry sees whole.
+        _ => Ok(false),
+    }
 }
 
 /// A mutation whose replication gap could not be written down answers 503, not

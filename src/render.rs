@@ -55,7 +55,9 @@ pub const SIMPLE_HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub struct FileMetadata {
     pub filename: String,
     pub sha256: String,
-    pub size: u64,
+    /// `None` only for a proxied file whose upstream declares no size; the
+    /// JSON then omits it rather than publish a false `0`.
+    pub size: Option<u64>,
     /// RFC 3339 upload timestamp (PEP 700); sidecar first, storage last-modified fallback.
     pub upload_time: Option<String>,
     /// Version from the upload form, captured in the sidecar.
@@ -88,7 +90,7 @@ impl FileMetadata {
         Self {
             filename: filename.to_string(),
             sha256: sc.sha256,
-            size: sc.size,
+            size: Some(sc.size),
             // PEP 691 makes `upload-time` optional. A mirrored/backfilled file
             // can carry an empty sidecar timestamp (`unwrap_or_default()` on an
             // upstream listing that omitted it, or a backend with no
@@ -220,7 +222,8 @@ struct Pep691File {
     filename: String,
     url: String,
     hashes: HashMap<String, String>,
-    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
     #[serde(rename = "upload-time", skip_serializing_if = "Option::is_none")]
     upload_time: Option<String>,
     yanked: Yanked,
@@ -391,7 +394,7 @@ mod tests {
         FileMetadata {
             filename: "six-1.16.0-py2.py3-none-any.whl".into(),
             sha256: "abc123".into(),
-            size: 11236,
+            size: Some(11236),
             upload_time: Some("2026-06-11T00:00:00Z".into()),
             version: version.map(str::to_string),
             yanked: Yanked::Flag(false),

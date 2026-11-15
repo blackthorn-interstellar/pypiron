@@ -139,12 +139,20 @@ def test_quarantined_private_project_refuses_direct_downloads(disk_server, tmp_p
     code, _, _ = http_request_auth(
         "POST",
         f"{server['base_url']}/project/{pkg}/status",
-        data=b'{"status":"quarantined"}',
+        data=b'{"status":"quarantined","reason":"investigating incident 42"}',
         username=server["admin_user"],
         password=server["admin_password"],
     )
     assert code == 200
-    assert http_get(file_url)[0] == 403
+    code, body, _ = http_get(file_url)
+    assert code == 403
+    # The refusal carries the admin's own reason and blames no upstream: this
+    # name has none, and the person blocked needs to know whom to ask.
+    assert json.loads(body) == {
+        "error": "project quarantined",
+        "package": pkg,
+        "reason": "investigating incident 42",
+    }
     assert http_get(f"{file_url}.metadata")[0] == 403
 
 

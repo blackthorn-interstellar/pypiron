@@ -943,7 +943,7 @@ fn files_panel(pkg: &str, files: &[&FileMetadata]) -> String {
 <td>{size}</td><td>{when}</td></tr>",
             href = encode_double_quoted_attribute(&crate::render::file_url_segment(&f.filename)),
             name = encode_text(&f.filename),
-            size = human_size(f.size),
+            size = f.size.map(human_size).unwrap_or_default(),
             when = encode_text(f.upload_time.as_deref().map(date_only).unwrap_or("")),
         ));
     }
@@ -1486,7 +1486,7 @@ mod tests {
         FileMetadata {
             filename: name.into(),
             sha256: "abc".into(),
-            size: 2048,
+            size: Some(2048),
             upload_time: Some(when.into()),
             version: Some(version.into()),
             yanked: Yanked::Flag(false),

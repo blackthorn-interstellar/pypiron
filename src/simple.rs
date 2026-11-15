@@ -23,13 +23,17 @@ pub struct SimpleFile {
     pub url: String,
     #[serde(default)]
     pub hashes: HashMap<String, String>,
-    #[serde(default)]
+    /// `None` when the source declares none (API 1.0) or one we can't read.
+    #[serde(default, deserialize_with = "lenient")]
     pub size: Option<u64>,
-    #[serde(rename = "upload-time", default)]
+    #[serde(rename = "upload-time", default, deserialize_with = "lenient")]
     pub upload_time: Option<String>,
     #[serde(rename = "requires-python", default)]
     pub requires_python: Option<String>,
-    #[serde(default)]
+    /// Stored form (see [`Yanked::normalized`]): `""` is a bare yank, as HTML
+    /// `data-yanked=""` means, not the "not yanked" pip reads an empty JSON
+    /// string as.
+    #[serde(default, deserialize_with = "yanked")]
     pub yanked: Yanked,
     /// PEP 714 / PEP 658: bool or a hash object; anything but false/null means
     /// the metadata companion exists upstream.
@@ -40,6 +44,24 @@ pub struct SimpleFile {
     /// PEP 740: URL of the file's provenance object (absolute on PyPI).
     #[serde(default)]
     pub provenance: Option<String>,
+}
+
+/// An informational field in a shape we can't read is unknown, not a reason to
+/// lose the project's whole listing (`"size": -1`, a numeric `upload-time`).
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+/// `null` is "not yanked". Any other unreadable value still fails the listing:
+/// guessing a yank state is not ours to do.
+fn yanked<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Yanked, D::Error> {
+    Ok(Option::<Yanked>::deserialize(d)?
+        .unwrap_or_default()
+        .normalized())
 }
 
 impl SimpleFile {
@@ -73,7 +95,7 @@ impl SimpleFile {
         FileMetadata {
             filename: self.filename.clone(),
             sha256: self.sha256().unwrap_or_default().to_string(),
-            size: self.size.unwrap_or(0),
+            size: self.size,
             upload_time: self.upload_time.clone(),
             version: None,
             yanked: self.yanked.clone(),
@@ -291,7 +313,13 @@ async fn read_index_capped(resp: reqwest::Response) -> Result<SimpleIndex> {
         }
         buf.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&buf).map_err(|_| non_json_index_error(&content_type, &buf))
+    serde_json::from_slice(&buf).map_err(|e| match e.classify() {
+        // Well-formed JSON in a shape we can't read: say which field, where.
+        serde_json::error::Category::Data => {
+            anyhow::anyhow!("source returned a PEP 691 listing pypiron cannot read: {e}")
+        }
+        _ => non_json_index_error(&content_type, &buf),
+    })
 }
 
 /// The migration promise is "one command"; the failure mode that breaks it is a
@@ -396,7 +424,7 @@ mod tests {
         assert_eq!(f.sha256(), Some("abc"));
         assert!(f.has_core_metadata());
         let meta = f.as_file_metadata();
-        assert_eq!(meta.size, 11236);
+        assert_eq!(meta.size, Some(11236));
         assert_eq!(meta.upload_time.as_deref(), Some("2021-05-05T14:18:17Z"));
         assert!(meta.core_metadata);
         assert!(meta.provenance);
@@ -409,6 +437,35 @@ mod tests {
         assert_eq!(bare.sha256(), None);
         assert!(!bare.has_core_metadata());
         assert!(!bare.as_file_metadata().provenance);
+        // No declared size stays unknown, never a false `0`.
+        assert_eq!(bare.as_file_metadata().size, None);
+    }
+
+    #[test]
+    fn odd_informational_fields_degrade_and_an_empty_yank_is_a_yank() {
+        let f = simple_file(serde_json::json!({
+            "filename": "six-1.16.0.tar.gz",
+            "url": "x",
+            "size": -1,
+            "upload-time": 1620224297,
+            "yanked": ""
+        }));
+        assert_eq!(f.size, None);
+        assert_eq!(f.upload_time, None);
+        assert_eq!(f.yanked, Yanked::Flag(true));
+
+        let null: SimpleFile = serde_json::from_value(serde_json::json!({
+            "filename": "six-1.16.0.tar.gz", "url": "x", "yanked": null, "size": null
+        }))
+        .unwrap();
+        assert_eq!(null.yanked, Yanked::Flag(false));
+
+        // A listing we can't read names the field, not "non-JSON".
+        let e = serde_json::from_str::<SimpleIndex>(
+            r#"{"files":[{"filename":"a","url":"x","yanked":7}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(e.classify(), serde_json::error::Category::Data);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX};
-use crate::storage::{is_not_found, Storage};
+use crate::storage::Storage;
 
 pub const PRIVATE: &str = "private";
 pub const MIRROR: &str = "mirror";
@@ -189,11 +189,11 @@ pub async fn read_origin(storage: &dyn Storage, pkg: &str) -> Result<Option<Stri
 /// Index rebuilds need the pre-CAS origin classification, but never use this
 /// view as CAS authority.
 pub async fn read_origin_claim(storage: &dyn Storage, pkg: &str) -> Result<Option<OriginState>> {
-    match storage.get_bytes(&origin_key(pkg)).await {
-        Ok(bytes) => Ok(Some(decode_claim(&bytes)?)),
-        Err(e) if is_not_found(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    storage
+        .get_opt(&origin_key(pkg))
+        .await?
+        .map(|bytes| decode_claim(&bytes))
+        .transpose()
 }
 
 /// The parsed claim state and the etag that proved it, or `None` if the object is

@@ -14,7 +14,7 @@ use anyhow::{bail, Context as _, Result};
 use tracing::warn;
 
 use crate::buckets::{bounded_topology_io, BucketHandle};
-use crate::storage::{conditional_writes_enforced, is_not_found, Storage};
+use crate::storage::{conditional_writes_enforced, Storage};
 
 /// Storage key of the format stamp. Absent means format 1 — a permanent rule,
 /// never written while the tree is at format 1.
@@ -171,14 +171,9 @@ where
 }
 
 /// One bounded GET of the format stamp: `Some(bytes)` when present, `None` when
-/// absent (format 1). Every backend, disk included, reports a missing object as
-/// [`is_not_found`], which is the absent case — not an error to propagate.
+/// absent (format 1) — not an error to propagate.
 async fn read_stamp(storage: &dyn Storage) -> Result<Option<Vec<u8>>> {
-    match bounded_topology_io(storage.get_bytes(FORMAT_STAMP_KEY)).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if is_not_found(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+    bounded_topology_io(storage.get_opt(FORMAT_STAMP_KEY)).await
 }
 
 #[cfg(test)]

@@ -1092,6 +1092,18 @@ pub trait Storage: Send + Sync {
     /// Read full object bytes (indexes, sidecars — small files only).
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>>;
 
+    /// [`get_bytes`](Storage::get_bytes) with a miss as `Ok(None)`, so "absent"
+    /// and "outage" stay two answers without a hand-written [`is_not_found`]
+    /// match at the call site. Derived, never overridden: a wrapper's
+    /// `get_bytes` is all it needs.
+    async fn get_opt(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        match self.get_bytes(key).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// List immediate file entries under the directory `dir_prefix` (non-recursive),
     /// returning full keys (dir_prefix + filename) with size and last-modified.
     async fn list_dir_entries(&self, dir_prefix: &str) -> Result<Vec<FileEntry>>;
@@ -1130,14 +1142,16 @@ pub trait Storage: Send + Sync {
     /// propagate, and earlier keys may have been deleted before a failure.
     async fn delete_keys(&self, keys: &[String]) -> Result<()>;
 
-    /// Whether this backend supports conditional writes for leader leases.
+    /// Whether this backend can have peer writers, and so needs a leader lease.
     /// Disk is explicitly single-node: no lease, always leader.
     ///
-    /// The four methods below are the conditional-write family this answer
-    /// gates, and each default names itself when it fires. A backend that says
-    /// `true` here owes all four: a wrapper that forwards three and inherits
-    /// the fourth's default compiles clean and then contradicts itself at
-    /// runtime, so the message has to say which one is missing.
+    /// This does NOT gate conditional writes. `get_with_etag`,
+    /// `put_if_none_match` and `put_if_match` are owed by every backend, disk
+    /// included: origin claims, yanks, project status and the admin edits call
+    /// them without asking. Only `head_etag` (the global-index currency probe)
+    /// is reserved for backends that answer `true`. Each default names itself
+    /// when it fires, because a wrapper that forwards three and inherits the
+    /// fourth's default compiles clean and then contradicts itself at runtime.
     fn supports_leases(&self) -> bool {
         false
     }
@@ -3879,6 +3893,32 @@ impl Storage for FaultInjectStorage {
         md5_hex: &str,
     ) -> Result<Option<StoreChecksum>> {
         self.inner.store_content_checksum(key, md5_hex).await
+    }
+
+    // Delegate the copy family too: inheriting the defaults made a
+    // fault-wrapped bucket say "cannot copy", so the crash sweep never landed
+    // a crash point in a server-side copy.
+    fn copy_origin(&self) -> Option<CopyOrigin> {
+        self.inner.copy_origin()
+    }
+    async fn copy_credential_identity(&self) -> Result<Option<String>> {
+        self.inner.copy_credential_identity().await
+    }
+    async fn server_side_copy(
+        &self,
+        src: &CopyOrigin,
+        src_key: &str,
+        dst_key: &str,
+        expected_size: u64,
+    ) -> Result<CopyOutcome> {
+        // Only a backend that can copy mutates here; counting a refusal would
+        // shift every crash point on a fleet that streams.
+        if self.inner.copy_origin().is_some() {
+            self.count_mutation("server_side_copy", dst_key);
+        }
+        self.inner
+            .server_side_copy(src, src_key, dst_key, expected_size)
+            .await
     }
 
     async fn put_bytes(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<()> {

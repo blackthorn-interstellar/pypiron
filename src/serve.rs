@@ -91,6 +91,15 @@ fn stamp_artifact_cache(state: &AppState, resp: &mut Response<Body>) {
     }
 }
 
+/// The origin a stored sidecar gives its artifact; `None` when no sidecar
+/// names the file or the sidecar carries no origin.
+async fn sidecar_origin(storage: &dyn Storage, artifact_key: &str) -> Result<Option<String>> {
+    Ok(match storage.get_opt(&sidecar_key(artifact_key)).await? {
+        Some(bytes) => serde_json::from_slice::<Sidecar>(&bytes)?.origin,
+        None => None,
+    })
+}
+
 /// Multi-bucket markers are visibility fences, not merely index hints. A
 /// quarantined mirror body deliberately keeps its canonical key occupied, so
 /// direct and presigned downloads must reject it too. A stale quarantine marker
@@ -123,18 +132,12 @@ async fn multi_bucket_file_visible(
     }
 
     if mirror_quarantined || claim.state == origin::OriginState::Private {
-        let sidecar = match storage.get_bytes(&sidecar_key(artifact_key)).await {
-            Ok(bytes) => Some(serde_json::from_slice::<Sidecar>(&bytes)?),
-            Err(error) if storage::is_not_found(&error) => None,
-            Err(error) => return Err(error),
-        };
-        if mirror_quarantined
-            && sidecar.as_ref().and_then(|value| value.origin.as_deref()) != Some(origin::PRIVATE)
-        {
+        let sidecar_origin = sidecar_origin(storage, artifact_key).await?;
+        if mirror_quarantined && sidecar_origin.as_deref() != Some(origin::PRIVATE) {
             return Ok(false);
         }
         if claim.state == origin::OriginState::Private
-            && sidecar.as_ref().and_then(|value| value.origin.as_deref()) == Some(origin::MIRROR)
+            && sidecar_origin.as_deref() == Some(origin::MIRROR)
         {
             return Ok(false);
         }
@@ -151,7 +154,7 @@ async fn multi_bucket_file_visible(
 
 /// The single-bucket half of the same fence, memoized per artifact key.
 ///
-/// Multi-bucket pays two marker HEADs per download inside
+/// Multi-bucket pays its marker HEADs per download inside
 /// [`multi_bucket_file_visible`]; single-bucket used to skip them outright,
 /// because the direct artifact GET is the hottest route in the server. But a
 /// tombstone can outlive its body's removal — a delete that fails after writing
@@ -161,9 +164,15 @@ async fn multi_bucket_file_visible(
 /// by direct URL until `tombstone::complete_interrupted_deletes` reaps it, up
 /// to a reconcile interval later — 24 hours by default.
 ///
+/// The demotion fence is read here too. A fleet evacuated to one bucket keeps
+/// any `.mirror-quarantined` marker it had not settled, and the losing mirror
+/// body is deliberately still at its canonical key (sidecar.rs): no index lists
+/// it, so the direct URL must not serve it either. Same rule as the fleet's:
+/// the marker goes inert only once a private sidecar names the file.
+///
 /// So the markers are read, and the answer is remembered for
-/// [`cache::FENCE_CACHE_TTL`]: two HEADs per artifact per TTL instead of two
-/// per request, and a warm hit is one map lookup on the way through. A delete
+/// [`cache::FENCE_CACHE_TTL`]: three HEADs per artifact per TTL instead of
+/// three per request, and a warm hit is one map lookup on the way through. A delete
 /// on this node drops the entry (publish.rs already invalidates this key's
 /// presigned URL, and that invalidation covers both), so it takes effect at
 /// once; other nodes converge within the TTL. Storage errors propagate — an
@@ -181,12 +190,15 @@ async fn single_bucket_file_visible(
         return Ok(visible);
     }
     let storage = pinned.storage.as_ref();
-    let (tombstoned, frozen) = futures::future::try_join(
+    let (tombstoned, frozen, mirror_quarantined) = futures::future::try_join3(
         storage.head_exists(&tombstone_key(artifact_key)),
         storage.head_exists(&frozen_key(artifact_key)),
+        storage.head_exists(&mirror_quarantined_key(artifact_key)),
     )
     .await?;
-    let visible = !crate::replicate::fenced_by_markers(tombstoned, frozen);
+    let visible = !crate::replicate::fenced_by_markers(tombstoned, frozen)
+        && !(mirror_quarantined
+            && sidecar_origin(storage, artifact_key).await?.as_deref() != Some(origin::PRIVATE));
     state
         .serve_cache
         .record_fence_verdict(artifact_key, visible, pinned.generation);
@@ -1060,10 +1072,16 @@ pub(crate) async fn files_get(
             ArtifactDelivery::Auto => redirect_safe_client(&headers),
         };
     if redirect && !filename.ends_with(METADATA_SUFFIX) && !filename.ends_with(PROVENANCE_SUFFIX) {
+        // A ranged request is a partial of one logical download (uv reading a
+        // wheel's zip directory before fetching the file), so it is redirected
+        // but not counted — the same rule the stream path applies to a 206.
+        let dl_key = dl_key
+            .as_ref()
+            .filter(|_| !headers.contains_key(header::RANGE));
         // No artifact-existence check: presigning itself is local HMAC math.
         // Both modes have already paid for visibility above — multi-bucket on
         // its origin/marker reads per request, single-bucket on the fence gate,
-        // which costs two HEADs per artifact key per FENCE_CACHE_TTL and nothing
+        // which costs three HEADs per artifact key per FENCE_CACHE_TTL and nothing
         // at all on a warm verdict. A
         // signed URL to a missing key gets S3's own 404 (the server's
         // credentials carry s3:ListBucket —
@@ -1074,7 +1092,7 @@ pub(crate) async fn files_get(
         // The presign cache is keyed by the (shared) read-pin generation and
         // populated only from this read-pin-routed path.
         if let Some(url) = state.serve_cache.fresh(&key, read_pinned.generation) {
-            if let Some(k) = &dl_key {
+            if let Some(k) = dl_key {
                 state.counters.record("downloads", k);
                 state.metrics.record_download();
             }
@@ -1105,7 +1123,7 @@ pub(crate) async fn files_get(
                 state
                     .serve_cache
                     .put(&key, url.clone(), read_pinned.generation);
-                if let Some(k) = &dl_key {
+                if let Some(k) = dl_key {
                     state.counters.record("downloads", k);
                     state.metrics.record_download();
                 }
@@ -1215,11 +1233,24 @@ async fn advisory_byte_gate(
 
     state.metrics.record_blocked_download();
     if ids.is_empty() {
-        warn!(%pkg, "blocked download: project quarantined upstream");
-        return Some(blocked_response(serde_json::json!({
-            "error": "project quarantined upstream",
+        // Upstream or this server's own admin may have set it; the stored
+        // reason says which. Best-effort: the block stands without it.
+        let reason = match crate::status::read_status(storage, pkg).await {
+            Ok(doc) => doc.reason,
+            Err(e) => {
+                warn!(error = ?e, %pkg, "advisory gate: could not read the quarantine reason");
+                None
+            }
+        };
+        warn!(%pkg, ?reason, "blocked download: project quarantined");
+        let mut body = serde_json::json!({
+            "error": "project quarantined",
             "package": pkg,
-        })));
+        });
+        if let Some(reason) = reason {
+            body["reason"] = reason.into();
+        }
+        return Some(blocked_response(body));
     }
     warn!(%pkg, version = ?version, advisories = ?ids, "blocked download: malware advisory");
     Some(blocked_response(serde_json::json!({

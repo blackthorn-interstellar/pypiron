@@ -93,7 +93,7 @@ fn carve(u: &mut Unstructured) -> (String, FileMetadata) {
     let fm = FileMetadata {
         filename: String::arbitrary(u).unwrap_or_default(),
         sha256: String::arbitrary(u).unwrap_or_default(),
-        size: u64::arbitrary(u).unwrap_or(0),
+        size: Option::<u64>::arbitrary(u).unwrap_or(None),
         upload_time: Option::<String>::arbitrary(u).unwrap_or(None),
         version: Option::<String>::arbitrary(u).unwrap_or(None),
         yanked,

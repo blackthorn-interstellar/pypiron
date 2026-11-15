@@ -1067,24 +1067,13 @@ impl counters::ObjectStore for PinnedCounterStore {
         &self.bucket
     }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        if self.storage.supports_leases() {
-            // Cloud: distinguishes a genuine miss (Ok(None)) from a transient
-            // error (Err) — the engine must never freeze a day from a failed read.
-            Ok(self.storage.get_with_etag(key).await?.map(|(b, _)| b))
-        } else {
-            // Disk: `get_bytes` returns a typed NotFound for a genuine miss and
-            // propagates everything else. The stake is the same as the cloud
-            // arm's, not smaller: `sum_segments` aborts a freeze on `Err` so a
-            // day is never frozen from a partial read, and `compact_bucket`
-            // DELETES the segments it summed. Collapsing a read error to
-            // "absent" made that abort arm dead code here, freezing a short
-            // total and destroying the segment it could not read.
-            match self.storage.get_bytes(key).await {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if crate::storage::is_not_found(&e) => Ok(None),
-                Err(e) => Err(e),
-            }
-        }
+        // A genuine miss is `Ok(None)`; every other failure stays an `Err`.
+        // The engine depends on the difference: `sum_segments` aborts a freeze
+        // on `Err` so a day is never frozen from a partial read, and
+        // `compact_bucket` DELETES the segments it summed. Collapsing a read
+        // error to "absent" once froze a short total and destroyed the segment
+        // it could not read.
+        self.storage.get_opt(key).await
     }
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
         self.storage

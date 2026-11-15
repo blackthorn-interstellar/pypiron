@@ -1020,11 +1020,7 @@ async fn install_or_verify_sidecar(
                 bail!("sidecar at {key} holds an unexpected origin '{raw}'");
             }
         }
-        let body = match dst.get_bytes(artifact).await {
-            Ok(body) => Some(body),
-            Err(error) if is_not_found(&error) => None,
-            Err(error) => return Err(error),
-        };
+        let body = dst.get_opt(artifact).await?;
         let body_matches = body
             .as_deref()
             .is_some_and(|body| sha256_hex(body) == sidecar.sha256);
@@ -1861,11 +1857,7 @@ pub(crate) async fn install_or_verify_mirror_sidecar(
         let replace = if current.sha256 != sidecar.sha256 {
             // A different-sha mirror sidecar is replaceable only as stale crash
             // debris: the destination body must be absent or already our bytes.
-            let body = match dst.get_bytes(artifact).await {
-                Ok(body) => Some(body),
-                Err(error) if is_not_found(&error) => None,
-                Err(error) => return Err(error),
-            };
+            let body = dst.get_opt(artifact).await?;
             body.is_none()
                 || body
                     .as_deref()
@@ -1899,10 +1891,8 @@ pub(crate) async fn install_or_verify_mirror_sidecar(
 /// existing quarantine object is verified byte-for-byte.
 async fn quarantine(storage: &dyn Storage, pkg: &str, filename: &str) -> Result<Option<String>> {
     let akey = artifact_key(pkg, filename);
-    let bytes = match storage.get_bytes(&akey).await {
-        Ok(bytes) => bytes,
-        Err(e) if is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(bytes) = storage.get_opt(&akey).await? else {
+        return Ok(None);
     };
     Ok(Some(
         quarantine_bytes(storage, pkg, filename, &bytes).await?,
@@ -2345,10 +2335,8 @@ pub async fn quarantine_mirror_artifacts(storage: &dyn Storage, pkg: &str) -> Re
         if !crate::sidecar::is_artifact(filename) {
             continue;
         }
-        let sidecar_bytes = match storage.get_bytes(&sidecar_key(&entry.key)).await {
-            Ok(bytes) => bytes,
-            Err(e) if is_not_found(&e) => continue,
-            Err(e) => return Err(e),
+        let Some(sidecar_bytes) = storage.get_opt(&sidecar_key(&entry.key)).await? else {
+            continue;
         };
         let sidecar: Sidecar = serde_json::from_slice(&sidecar_bytes)
             .with_context(|| format!("parse sidecar for {}", entry.key))?;

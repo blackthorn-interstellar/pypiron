@@ -3493,7 +3493,7 @@ const MAX_UNSIZED_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
 /// `size` is the tight bound; a listing that omits it (which a hostile or MITM'd
 /// source controls) falls back to the operator's own size filter, then to a hard
 /// constant.
-fn spool_ceiling(file: &SimpleFile, mirror: &ResolvedMirror) -> u64 {
+pub(crate) fn spool_ceiling(file: &SimpleFile, mirror: &ResolvedMirror) -> u64 {
     file.size
         .or(mirror.exclude_larger)
         .unwrap_or(MAX_UNSIZED_ARTIFACT_BYTES)
@@ -3570,20 +3570,41 @@ async fn download_once(
     let result = async {
         let url = reqwest::Url::parse(&file.url)
             .with_context(|| format!("unparseable file URL for {}", file.filename))?;
-        let resp =
-            crate::ssrf::guarded_get_with(client, guard, url, None, |req, hop| {
-                match hop_auth(source_auth, hop) {
-                    Some((u, p)) => req.basic_auth(u, Some(p)),
-                    None => req,
-                }
-            })
-            .await?
-            .error_for_status()?;
+        // The same three bounds the proxy's fill has. A total deadline: the
+        // client's read timeout only catches an upstream that stops, and one
+        // that trickles would hang the run. A Content-Length over the ceiling
+        // is refused before a byte is spooled. And disk admission, so a sync
+        // sharing the server's spool filesystem stops short of ENOSPC.
+        let deadline =
+            crate::proxy::download_deadline(file.size, crate::proxy::download_grace());
+        let resp = crate::ssrf::guarded_get_with(client, guard, url, Some(deadline), |req, hop| {
+            match hop_auth(source_auth, hop) {
+                Some((u, p)) => req.basic_auth(u, Some(p)),
+                None => req,
+            }
+        })
+        .await?
+        .error_for_status()?;
+        if let Some(declared) = resp.content_length().filter(|len| *len > max_bytes) {
+            bail!(
+                "{} declares Content-Length {declared}, over its download ceiling ({max_bytes} bytes)",
+                file.filename
+            );
+        }
+        let mut reservation = crate::spool_space::Reservation::reserve(spool_dir, file.size)?;
+        let mut recheck_at = crate::spool_space::RECHECK_BYTES;
         let mut spool = UploadSpool::new(spool_dir).await?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             spool.write_chunk(&chunk).await?;
+            reservation.wrote(chunk.len() as u64);
+            if spool.size() >= recheck_at {
+                recheck_at = spool
+                    .size()
+                    .saturating_add(crate::spool_space::RECHECK_BYTES);
+                reservation.still_fits(spool_dir)?;
+            }
             progress.downloaded(chunk.len() as u64);
             counted += chunk.len() as u64;
             if spool.size() > max_bytes {

@@ -212,19 +212,6 @@ pub async fn read_origin_observation(
     }
 }
 
-/// Compatibility view for callers not yet migrated to [`OriginObservation`].
-/// The content is canonical (`private`, `mirror`, or `unclaimed`) even when the
-/// stored body is nonce-bearing JSON.
-#[cfg(test)]
-pub(crate) async fn read_origin_versioned(
-    storage: &dyn Storage,
-    pkg: &str,
-) -> Result<Option<(String, String)>> {
-    Ok(read_origin_observation(storage, pkg)
-        .await?
-        .map(|observation| (observation.state.as_str().to_string(), observation.etag)))
-}
-
 /// The result of a claim attempt.
 #[derive(Debug)]
 pub struct Claim {
@@ -335,26 +322,6 @@ pub async fn demote_observed_mirror(
             state: OriginState::Private,
             etag,
         }))
-}
-
-/// Compatibility wrapper for callers that still carry only an etag. Re-read the
-/// state and require that this exact etag currently proves `mirror` before CAS.
-/// New code should retain and pass the [`OriginObservation`] directly.
-#[cfg(test)]
-pub(crate) async fn demote_mirror_to_private(
-    storage: &dyn Storage,
-    pkg: &str,
-    expected_etag: &str,
-) -> Result<Option<String>> {
-    let Some(observed) = read_origin_observation(storage, pkg).await? else {
-        return Ok(None);
-    };
-    if observed.etag != expected_etag {
-        return Ok(None);
-    }
-    Ok(demote_observed_mirror(storage, pkg, &observed)
-        .await?
-        .map(|next| next.etag))
 }
 
 /// Deliberately release an empty package for operator-directed repurposing.
@@ -557,16 +524,6 @@ pub async fn restore_released_for_repurpose(
 }
 
 #[cfg(test)]
-pub(crate) async fn release_for_repurpose(storage: &dyn Storage, pkg: &str) -> Result<bool> {
-    let Some(observed) = releasable_for_repurpose(storage, pkg).await? else {
-        return Ok(false);
-    };
-    Ok(release_observed_for_repurpose(storage, pkg, &observed)
-        .await?
-        .is_some())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::test_support::InMemStorage;
@@ -574,6 +531,23 @@ mod tests {
 
     fn store() -> Arc<InMemStorage> {
         Arc::new(InMemStorage::default())
+    }
+
+    async fn release_for_repurpose(storage: &dyn Storage, pkg: &str) -> Result<bool> {
+        let Some(observed) = releasable_for_repurpose(storage, pkg).await? else {
+            return Ok(false);
+        };
+        Ok(release_observed_for_repurpose(storage, pkg, &observed)
+            .await?
+            .is_some())
+    }
+
+    /// The claim as a caller that read it earlier still holds it.
+    fn stale_mirror(etag: String) -> OriginObservation {
+        OriginObservation {
+            state: OriginState::Mirror,
+            etag,
+        }
     }
 
     async fn stored_body(storage: &InMemStorage, pkg: &str) -> ClaimBody {
@@ -674,11 +648,11 @@ mod tests {
         // read_origin folds the sentinel into "unclaimed" so a proxy may fill…
         assert_eq!(read_origin(s.as_ref(), "pkg").await.unwrap(), None);
         // …but the object still exists (never absent), carrying the sentinel.
-        let (content, _) = read_origin_versioned(s.as_ref(), "pkg")
+        let observed = read_origin_observation(s.as_ref(), "pkg")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(content, UNCLAIMED);
+        assert_eq!(observed.state, OriginState::Unclaimed);
     }
 
     #[tokio::test]
@@ -738,13 +712,13 @@ mod tests {
         // mergers racing the same demotion cannot double-apply or thrash.
         let s = store();
         let claim = claim_origin(s.as_ref(), "pkg", MIRROR).await.unwrap();
-        let mirror_etag = claim.etag.unwrap();
-        assert!(demote_mirror_to_private(s.as_ref(), "pkg", &mirror_etag)
+        let mirror = stale_mirror(claim.etag.unwrap());
+        assert!(demote_observed_mirror(s.as_ref(), "pkg", &mirror)
             .await
             .unwrap()
             .is_some());
         assert!(
-            demote_mirror_to_private(s.as_ref(), "pkg", &mirror_etag)
+            demote_observed_mirror(s.as_ref(), "pkg", &mirror)
                 .await
                 .unwrap()
                 .is_none(),
@@ -809,7 +783,7 @@ mod tests {
         assert_ne!(stale_mirror_etag, current_mirror_etag);
 
         assert!(
-            demote_mirror_to_private(s.as_ref(), "pkg", &stale_mirror_etag)
+            demote_observed_mirror(s.as_ref(), "pkg", &stale_mirror(stale_mirror_etag))
                 .await
                 .unwrap()
                 .is_none()

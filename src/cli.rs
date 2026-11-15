@@ -215,8 +215,10 @@ pub struct CreateTokenArgs {
 #[derive(ClapArgs, Debug)]
 pub struct HealthcheckArgs {
     /// URL to probe. Defaults to `http://127.0.0.1:<port>/health`, where the port
-    /// is the one `serve` binds: `PYPIRON_BIND_ADDR`, else the config file's
-    /// `[serve] bind-addr`, else 8080.
+    /// comes from `PYPIRON_BIND_ADDR`, else the config file's `[serve] bind-addr`,
+    /// else 8080. The probe cannot see the server's command-line flags: if the
+    /// port is set by `serve --bind-addr` or in a file passed with `--config`,
+    /// set this.
     #[arg(long, env = "PYPIRON_HEALTHCHECK_URL")]
     url: Option<String>,
 }
@@ -228,14 +230,22 @@ pub struct RebuildIndexArgs {
 }
 
 /// Loopback `/health` URL for the port `serve` would bind. `bind` is the raw
-/// `bind-addr` value (e.g. `0.0.0.0:8080`); an unset or unparseable
-/// value falls back to the default 8080. Always loopback — the probe runs inside
-/// the container, regardless of which interface the server binds to.
-fn loopback_health_url(bind: Option<&str>) -> String {
-    let port = bind
-        .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
-        .map_or(8080, |a| a.port());
-    format!("http://127.0.0.1:{port}/health")
+/// `bind-addr` value (`0.0.0.0:8080`, `localhost:9000`); unset is the default
+/// 8080. A value with no readable port is an error, never a silent 8080: the
+/// probe would then report a healthy server on another port as down. Always
+/// loopback — the probe runs inside the container, regardless of which
+/// interface the server binds to.
+fn loopback_health_url(bind: Option<&str>) -> Result<String> {
+    let port = match bind {
+        None => 8080,
+        Some(addr) => addr
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .with_context(|| {
+                format!("cannot read a port from bind address '{addr}'; pass --url or set PYPIRON_HEALTHCHECK_URL")
+            })?,
+    };
+    Ok(format!("http://127.0.0.1:{port}/health"))
 }
 
 /// One-shot probe for container/orchestrator health checks: GET `/health` and
@@ -248,8 +258,8 @@ pub async fn run_healthcheck(
 ) -> Result<()> {
     let url = match (args.url, std::env::var("PYPIRON_BIND_ADDR").ok()) {
         (Some(url), _) => url,
-        (None, Some(bind)) => loopback_health_url(Some(&bind)),
-        (None, None) => loopback_health_url(config::load(config_path)?.serve.bind_addr.as_deref()),
+        (None, Some(bind)) => loopback_health_url(Some(&bind))?,
+        (None, None) => loopback_health_url(config::load(config_path)?.serve.bind_addr.as_deref())?,
     };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -1711,22 +1721,15 @@ mod tests {
 
     #[test]
     fn loopback_health_url_defaults_and_follows_bind_port() {
+        let url = |bind| loopback_health_url(bind).unwrap();
         // Unset → default port.
-        assert_eq!(loopback_health_url(None), "http://127.0.0.1:8080/health");
+        assert_eq!(url(None), "http://127.0.0.1:8080/health");
         // The bind port is honored; the bind host is ignored (always loopback).
-        assert_eq!(
-            loopback_health_url(Some("0.0.0.0:9000")),
-            "http://127.0.0.1:9000/health"
-        );
-        assert_eq!(
-            loopback_health_url(Some("[::]:7000")),
-            "http://127.0.0.1:7000/health"
-        );
-        // Garbage never panics — it falls back to the default port.
-        assert_eq!(
-            loopback_health_url(Some("not-an-addr")),
-            "http://127.0.0.1:8080/health"
-        );
+        assert_eq!(url(Some("0.0.0.0:9000")), "http://127.0.0.1:9000/health");
+        assert_eq!(url(Some("[::]:7000")), "http://127.0.0.1:7000/health");
+        assert_eq!(url(Some("localhost:9000")), "http://127.0.0.1:9000/health");
+        // No readable port is an error, never a silent probe of 8080.
+        assert!(loopback_health_url(Some("not-an-addr")).is_err());
     }
 
     #[test]

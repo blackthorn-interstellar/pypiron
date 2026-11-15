@@ -108,13 +108,6 @@ const DOWNLOAD_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 /// Ceiling on one download attempt whatever the declared size — an hour is well
 /// past any wheel PyPI serves, and it is what an unsized body gets.
 const DOWNLOAD_MAX: Duration = Duration::from_secs(3600);
-/// Spool ceiling for an artifact whose upstream listing declares no size. The
-/// per-chunk overrun check has nothing to compare against there, and the sha256
-/// gate only runs on a *finished* spool — so without this an unsized body is
-/// bounded only by [`DOWNLOAD_MAX`], an hour of disk at whatever rate upstream
-/// can push. 1 GiB is PyPI's hard per-file limit, so nothing a real index serves
-/// is refused; PEP 700 indexes declare a size and never reach this at all.
-const DOWNLOAD_UNSIZED_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// How long a positive "already cached locally" observation is trusted before a
 /// re-verifying HEAD. Artifacts are immutable, so present→absent only happens on
 /// a delete/prune (rare) or a bucket switch (handled by the generation key), and
@@ -1610,7 +1603,11 @@ impl Proxy {
             size: spool.size,
             version: infer_version_from_filename(filename).unwrap_or_default(),
             // Upstream's true upload time: what keeps --exclude-newer honest.
-            upload_time: file.upload_time.clone().unwrap_or_default(),
+            // Only an RFC 3339 one, the rule the upload path holds `sync` to: a
+            // time nothing can parse is stored as unknown, never published.
+            upload_time: crate::sync::uploaded_at(file)
+                .and(file.upload_time.clone())
+                .unwrap_or_default(),
             requires_python: file.requires_python.clone(),
             yanked: file.yanked.clone(),
             // Proxy fills are mirror truth (§4/§6.2).
@@ -2551,13 +2548,17 @@ impl Proxy {
         // catches an upstream that stops; one that trickles resets it forever and
         // would hold this artifact's single-flight slot for hours.
         let deadline = download_deadline(file.size, download_grace());
-        // Absolute byte ceiling for this attempt: the upstream-declared size when
-        // there is one, else the unsized fallback. Without the fallback an
-        // unsized body has no size gate at all — the read timeout bounds only
+        // Absolute byte ceiling for this attempt, the same one `sync` applies:
+        // the upstream-declared size, else the operator's `exclude-larger` (the
+        // listing filter keeps a file whose size it cannot see, so the cap has
+        // to bite here), else the unsized fallback. Without a ceiling an unsized
+        // body has no size gate at all — the read timeout bounds only
         // inactivity, and the digest check only runs once the spool is finished.
-        let (ceiling, limit) = match file.size {
-            Some(max) => (max, "declared size"),
-            None => (DOWNLOAD_UNSIZED_MAX_BYTES, "unsized-artifact ceiling"),
+        let ceiling = crate::sync::spool_ceiling(file, &self.mirror);
+        let limit = if file.size.is_some() {
+            "declared size"
+        } else {
+            "unsized-artifact ceiling"
         };
         let resp = ssrf::guarded_get(&self.client, &self.guard, url.clone(), Some(deadline))
             .await?
@@ -2723,7 +2724,7 @@ async fn read_capped(resp: reqwest::Response, max: u64, url: &str) -> Option<byt
 /// that any upstream a real client could install from finishes far inside it,
 /// while one that trickles is cut off instead of holding the artifact's
 /// single-flight slot indefinitely.
-fn download_deadline(expected_size: Option<u64>, grace: Duration) -> Duration {
+pub(crate) fn download_deadline(expected_size: Option<u64>, grace: Duration) -> Duration {
     let Some(size) = expected_size else {
         return DOWNLOAD_MAX;
     };
@@ -2735,7 +2736,7 @@ fn download_deadline(expected_size: Option<u64>, grace: Duration) -> Duration {
 /// injection in the style of `PYPIRON_FAULT_ABORT_AFTER_WRITES` (see
 /// storage.rs): a blackbox test cannot afford to wait out a real 60s grace, and
 /// the deadline is worth proving *fires*, not just proving it computes.
-fn download_grace() -> Duration {
+pub(crate) fn download_grace() -> Duration {
     std::env::var("PYPIRON_FAULT_DOWNLOAD_GRACE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

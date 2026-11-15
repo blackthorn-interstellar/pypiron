@@ -67,8 +67,9 @@ pub fn key(pkg: &str, version: Option<&str>) -> String {
 
 /// Placeholder the project page is rendered with in place of the request's base
 /// URL (`scheme://host`). Cached bytes carry this sentinel; `pages::serve_project_page`
-/// substitutes the request's real host per serve. The `\u{1}` delimiters can't
-/// occur in a rendered host, package name, or version, so it never collides.
+/// substitutes the request's real host per serve. Nothing else on the page can
+/// carry it: `pages::seal_base_url` drops every `\u{1}` the rendered content
+/// held before the sentinel goes in.
 pub const BASE_URL_SENTINEL: &str = "\u{1}pypiron-base-url\u{1}";
 
 /// The prefix covering every cached page for a package, across all versions and

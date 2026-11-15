@@ -606,7 +606,7 @@ set a new `--token-signing-key` on every server.
 
 | Command | Use |
 | --- | --- |
-| `pypiron healthcheck` | Probe `/health`; `--url` / `PYPIRON_HEALTHCHECK_URL` overrides the target. |
+| `pypiron healthcheck` | Probe `/health` on the port from `PYPIRON_BIND_ADDR` or the config file, else 8080. The probe cannot see the server's command-line flags: if you set the port with `serve --bind-addr`, or in a file passed with `--config` rather than `PYPIRON_CONFIG`, set `--url` / `PYPIRON_HEALTHCHECK_URL` too (in a container, `PYPIRON_HEALTHCHECK_URL`), or a healthy server is reported unhealthy. |
 | `pypiron verify-index` | Read-only full index check against the selected storage backend. `--deep` re-hashes every stored file too. |
 | `pypiron rebuild-index` | Rebuild every index from stored files. It records no `_transparency/` entry; the server's next audit does. |
 | `pypiron buckets migrate` | Apply a changed `--buckets` list across every reachable bucket. |

@@ -215,6 +215,10 @@ pub trait ObjectStore: Send + Sync {
     fn bucket(&self) -> &str;
     async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>>;
     async fn put(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()>;
+    /// Atomically create `key` only if it does not exist; `false` when it was
+    /// already there. What makes a frozen rollup immutable in fact: a second
+    /// compactor's late, shorter sum loses instead of overwriting.
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<bool>;
     /// Every key under `prefix`, recursively.
     async fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
     /// Best-effort delete; missing keys are not an error.
@@ -934,12 +938,21 @@ impl Counters {
                         buckets,
                     };
                     let bytes = serde_json::to_vec(&seg).unwrap_or_default();
-                    if store.put(&key, bytes).await.is_ok() {
-                        let _ = store.delete(seg_keys).await;
-                        rollups.insert(key);
-                        to_summarize.insert((metric.clone(), day.clone()), ());
-                    } else {
-                        unfinished.insert((metric.clone(), day.clone()));
+                    match store.put_if_absent(&key, bytes).await {
+                        Ok(true) => {
+                            let _ = store.delete(seg_keys).await;
+                            rollups.insert(key);
+                            to_summarize.insert((metric.clone(), day.clone()), ());
+                        }
+                        // Another compactor froze this shard between our listing
+                        // and now, possibly from more segments than we read. Its
+                        // rollup stands; the next pass sweeps what is left.
+                        Ok(false) => {
+                            rollups.insert(key);
+                        }
+                        Err(_) => {
+                            unfinished.insert((metric.clone(), day.clone()));
+                        }
                     }
                 }
                 None => {
@@ -1347,7 +1360,7 @@ async fn reseed_rollups(
             }
         };
         for (dest, _) in mesh.iter().filter(|(_, keys)| !keys.contains(key)) {
-            if let Err(e) = dest.put(key, bytes.clone()).await {
+            if let Err(e) = dest.put_if_absent(key, bytes.clone()).await {
                 warn!(error=?e, %key, bucket=%dest.bucket(), "counter rollup reseed: writing a bucket failed; retries next cycle");
             }
         }
@@ -1651,6 +1664,13 @@ mod tests {
                 .store(left.saturating_sub(1), Ordering::SeqCst);
             self.objects.lock().unwrap().insert(key.to_string(), bytes);
             Ok(())
+        }
+        async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
+            self.down()?;
+            if self.objects.lock().unwrap().contains_key(key) {
+                return Ok(false);
+            }
+            self.put(key, bytes).await.map(|()| true)
         }
         async fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
             self.down()?;

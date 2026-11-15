@@ -4242,9 +4242,8 @@ pub async fn list_artifacts(
     list_artifacts_for_claim(storage, sidecars, pkg, Some(intent_grace)).await
 }
 
-/// Request-path project rendering in multi-bucket mode never mutates truth. The
-/// background worker owns legacy sidecar backfill; this view simply omits an
-/// untyped artifact for now.
+/// Request-path project rendering never mutates truth. The background worker
+/// owns sidecar backfill; this view simply omits an untyped artifact for now.
 pub async fn list_artifacts_readonly(
     storage: &dyn Storage,
     sidecars: &SidecarCache,

@@ -14,6 +14,7 @@ import pytest
 
 from .helpers import (
     download_pypi_wheel,
+    http_get,
     make_wheel,
     sha256_file,
     upload_legacy,
@@ -126,6 +127,27 @@ def test_sidecar_backfilled_for_legacy_files(disk_server, tmp_path):
 
     (entry,) = [f for f in index["files"] if f["filename"] == legacy_wheel.name]
     assert entry["hashes"]["sha256"] == sha256_file(legacy_wheel)
+
+
+def test_a_page_view_leaves_an_interrupted_upload_for_its_retry(disk_server, tmp_path):
+    """A body with no sidecar is what an upload that died mid-write leaves. A
+    reader opening the project page must not author the sidecar: one written
+    from the bare body has no requires-python, and it locks the retry out."""
+    first = make_wheel("racepkg", "1.0", tmp_path)
+    _upload(disk_server, first)
+    wait_for_file_in_index(disk_server["simple"], "racepkg", first.name)
+    wheel = make_wheel("racepkg", "2.0", tmp_path, metadata_extra="Requires-Python: >=3.12\n")
+    pkg_dir = disk_server["data_dir"] / "packages" / "racepkg"
+    (pkg_dir / wheel.name).write_bytes(wheel.read_bytes())
+
+    code, _, _ = http_get(f"{disk_server['base_url']}/project/racepkg/")
+    assert code == 200
+    assert not (pkg_dir / f"{wheel.name}.meta.json").exists(), "a page view wrote a sidecar"
+
+    _upload(disk_server, wheel)
+    index = wait_for_file_in_index(disk_server["simple"], "racepkg", wheel.name)
+    (entry,) = [f for f in index["files"] if f["filename"] == wheel.name]
+    assert entry.get("requires-python") == ">=3.12", entry
 
 
 def test_index_upload_time_comes_from_sidecar(disk_server, tmp_path):

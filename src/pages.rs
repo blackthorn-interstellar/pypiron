@@ -285,17 +285,11 @@ async fn render_project(
     {
         return no_such_project();
     }
-    let listed = if state.buckets.is_multi() {
-        worker::list_artifacts_readonly(storage.as_ref(), &state.sidecar_cache, &pkg).await
-    } else {
-        worker::list_artifacts(
-            storage.as_ref(),
-            &state.sidecar_cache,
-            &pkg,
-            state.intent_grace,
-        )
-        .await
-    };
+    // Read-only: a page view never authors truth. The worker owns sidecar
+    // backfill, and it waits out the intent grace so an interrupted upload's
+    // retry can still finish its own file.
+    let listed =
+        worker::list_artifacts_readonly(storage.as_ref(), &state.sidecar_cache, &pkg).await;
     let mut files = match listed {
         Ok((files, _raw)) => files,
         Err(e) => return storage_error(e, &pkg),
@@ -393,8 +387,13 @@ async fn render_project(
     // Render host-independently: the base URL is a sentinel that serve_project_page
     // replaces with the request's real host, so the cached bytes are identical for
     // every host and safe to share.
+    //
+    // The page is rendered around a one-off slot no stored field can predict,
+    // and only that slot becomes the sentinel (see `seal_base_url`). A field
+    // that reaches the page unstripped therefore cannot plant one.
     let mut ctx = page_context(state, headers);
-    ctx.base_url = project_cache::BASE_URL_SENTINEL.to_string();
+    let slot = format!("\u{1}{}\u{1}", crate::markers::marker_nonce());
+    ctx.base_url = slot.clone();
     // Quarantine omits the download links — the same parity `/simple/` keeps; the
     // byte gate is the guarantee, a link-free page is hygiene alongside it.
     let render_files: &[render::FileMetadata] = if blocks_downloads { &[] } else { &files };
@@ -420,9 +419,21 @@ async fn render_project(
         &used_by,
         &status,
     );
-    let body = bytes::Bytes::from(html);
+    let body = bytes::Bytes::from(seal_base_url(&html, &slot));
     state.project_cache.put(body.clone(), render_claim);
     serve_project_page(body, headers)
+}
+
+/// Turn a page rendered around the one-off base-URL `slot` into its cacheable
+/// form: every U+0001 the rendered content carried is dropped, then each slot
+/// becomes [`project_cache::BASE_URL_SENTINEL`]. Done once on the finished page,
+/// so the sentinel's "only the base URL carries it" rule does not depend on
+/// every rendered field being stripped at its own call site.
+fn seal_base_url(html: &str, slot: &str) -> String {
+    html.split(slot)
+        .map(|part| part.replace('\u{1}', ""))
+        .collect::<Vec<_>>()
+        .join(project_cache::BASE_URL_SENTINEL)
 }
 
 /// A copy of `f` with control bytes stripped from its uploader/mirror-controlled
@@ -851,6 +862,19 @@ mod tests {
             None
         );
         assert_eq!(versions_from_package_index(b"not json"), None);
+    }
+
+    #[test]
+    fn only_the_render_slot_becomes_the_base_url_sentinel() {
+        let sentinel = project_cache::BASE_URL_SENTINEL;
+        let slot = "\u{1}one-off\u{1}";
+        // A planted sentinel, and one that only forms once an inner copy is
+        // removed, are both inert; the slot alone is sealed.
+        let nested = sentinel.replace("-url", &format!("{sentinel}-url"));
+        let page = format!("<a href=\"{slot}/simple/\"><td>{sentinel}</td><td>{nested}</td>");
+        let sealed = seal_base_url(&page, slot);
+        assert_eq!(sealed.matches(sentinel).count(), 1, "{sealed:?}");
+        assert!(sealed.starts_with(&format!("<a href=\"{sentinel}/simple/")));
     }
 
     #[test]

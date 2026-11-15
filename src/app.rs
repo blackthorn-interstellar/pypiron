@@ -1080,6 +1080,11 @@ impl counters::ObjectStore for PinnedCounterStore {
             .put_bytes(key, bytes, Some("application/json"))
             .await
     }
+    async fn put_if_absent(&self, key: &str, bytes: Vec<u8>) -> Result<bool> {
+        self.storage
+            .put_if_absent(key, bytes, Some("application/json"))
+            .await
+    }
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         Ok(self
             .storage

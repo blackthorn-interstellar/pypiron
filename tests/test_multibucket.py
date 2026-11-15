@@ -2551,11 +2551,13 @@ def test_reserved_prefix_blocks_proxy_during_origin_only_divergence(
 # and the partition suite). This sweep owns the selected-write and pre-ack
 # windows the existing machinery can reach.
 
-# Bounded so the whole-file gate stays under its time cap; each point still
-# recovers and verifies both buckets independently. The reachable windows are
-# bucket 0's (see the reachability note above), and these span boot init through
-# the selected-write protocol and the post-ack index writes.
-MULTIBUCKET_CRASH_KILL_POINTS = range(1, 7)
+# One kill point per test, each on its own pair of buckets, so the write count
+# does not depend on what an earlier crash left behind. The reachable windows are
+# bucket 0's (see the reachability note above): boot init (1-5), the selected
+# write and pre-ack fan-out (6-17), and the post-ack index writes (18 on). The
+# lease renews on a timer, so a renewal can shift a point by one — every gap is
+# still a real one, and the last point asserts the sweep got past the ack.
+MULTIBUCKET_CRASH_KILL_POINTS = range(1, 23)
 
 
 def _start_multibucket_node(
@@ -2568,6 +2570,9 @@ def _start_multibucket_node(
     bind = f"127.0.0.1:{port}"
     env = _s3_env(minio, bind)
     env["PYPIRON_AUDIT_ON_BOOT"] = "false"
+    # The crashed node dies holding the lease; the recovery node must not sit
+    # out the 30s default before it can steal it.
+    env["PYPIRON_LEASE_TTL_SECS"] = "2"
     if extra_env:
         env.update(extra_env)
     if fault_after is not None:
@@ -2655,55 +2660,64 @@ def _multibucket_converged(pypiron_bin, minio, a, b, pkg, filename, wheel_sha, *
     )
 
 
-def test_multibucket_crash_during_fanout_upload_converges(minio_two, pypiron_bin, tmp_path):
-    """SIGABRT the node in each gap of the selected-write + pre-ack fan-out, then
+@pytest.mark.parametrize("kill_point", MULTIBUCKET_CRASH_KILL_POINTS)
+def test_multibucket_crash_during_fanout_upload_converges(
+    minio_two, pypiron_bin, tmp_path, kill_point
+):
+    """SIGABRT the node in one gap of the selected-write + pre-ack fan-out, then
     prove both buckets converge — same complete byte-equal record or clean
     absence, never a served half-record, and an acked upload never vanishes."""
     minio = minio_two
     a, b = minio["buckets"]
-    for kill_point in MULTIBUCKET_CRASH_KILL_POINTS:
-        pkg = f"fanoutcrash{kill_point}"
-        filename = f"{pkg}-1.0-py3-none-any.whl"
-        wheel = make_wheel(pkg, "1.0", tmp_path)
-        wheel_sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    pkg = f"fanoutcrash{kill_point}"
+    filename = f"{pkg}-1.0-py3-none-any.whl"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    wheel_sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
 
-        node = _start_multibucket_node(
-            pypiron_bin, minio, tmp_path, f"crash-{kill_point}", fault_after=kill_point
-        )
+    node = _start_multibucket_node(
+        pypiron_bin, minio, tmp_path, f"crash-{kill_point}", fault_after=kill_point
+    )
+    acked = False
+    try:
+        upload_legacy(node["legacy"], wheel, username="admin", password="secret", timeout=10)
+        acked = True
+    except (RuntimeError, ConnectionError, OSError):
         acked = False
-        try:
-            upload_legacy(node["legacy"], wheel, username="admin", password="secret", timeout=10)
-            acked = True
-        except (RuntimeError, ConnectionError, OSError):
-            acked = False
-        # Give the nudged worker a moment to walk into the kill point too.
-        time.sleep(1.2)
-        _sigkill(node["proc"])
+    # Give the nudged worker a moment to walk into the kill point too.
+    try:
+        node["proc"].wait(timeout=1.2)
+    except subprocess.TimeoutExpired:
+        pass
+    _sigkill(node["proc"])
+    if kill_point == MULTIBUCKET_CRASH_KILL_POINTS[-1]:
+        assert acked, "the sweep ends before the ack: extend it to cover the post-ack writes"
 
-        recovery = _start_multibucket_node(
-            pypiron_bin,
-            minio,
-            tmp_path,
-            f"recover-{kill_point}",
-            extra_env={
-                "PYPIRON_AUDIT_ON_BOOT": "true",
-                "PYPIRON_RECONCILE_INTERVAL_SECS": "3",
-                "PYPIRON_REPL_SWEEP_INTERVAL_SECS": "2",
-            },
+    recovery = _start_multibucket_node(
+        pypiron_bin,
+        minio,
+        tmp_path,
+        f"recover-{kill_point}",
+        extra_env={
+            "PYPIRON_AUDIT_ON_BOOT": "true",
+            "PYPIRON_RECONCILE_INTERVAL_SECS": "3",
+            "PYPIRON_REPL_SWEEP_INTERVAL_SECS": "2",
+            # The crashed writer's intent holds off its package's rebuild for
+            # the grace; the 900s default would outlast the test.
+            "PYPIRON_INTENT_GRACE_SECS": "3",
+        },
+    )
+    try:
+        _eventually(
+            lambda: _multibucket_converged(
+                pypiron_bin, minio, a, b, pkg, filename, wheel_sha, acked=acked
+            ),
+            timeout=90,
+            interval=1.0,
+            what=f"both buckets converge after crash at kill point {kill_point} (acked={acked})",
         )
-        try:
-            _eventually(
-                lambda: _multibucket_converged(
-                    pypiron_bin, minio, a, b, pkg, filename, wheel_sha, acked=acked
-                ),
-                timeout=90,
-                interval=2.0,
-                what=(
-                    f"both buckets converge after crash at kill point {kill_point} (acked={acked})"
-                ),
-            )
-        finally:
-            kill_process_tree(recovery["proc"])
+    finally:
+        # The buckets die with the test: no reason to drain or hand the lease on.
+        _sigkill(recovery["proc"])
 
 
 # ========================= Startup topology refusal ===========================

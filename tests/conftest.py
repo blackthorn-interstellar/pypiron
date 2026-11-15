@@ -1360,7 +1360,7 @@ def s3_server_multi(tmp_path_factory, pypiron_bin: Path, minio_two: Dict) -> Ite
     """pypiron configured against two MinIO buckets. Short reconcile and repl-
     sweep intervals keep the tier-3 diff backstop and the `_repl/` note sweep
     running every few seconds so tests never wait out the production defaults."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two,
@@ -1376,7 +1376,7 @@ def s3_server_multi_failover(
     tmp_path_factory, pypiron_bin: Path, minio_two_proxy: Dict
 ) -> Iterator[Dict]:
     """Two buckets behind a bucket-aware 503 proxy with short hysteresis."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_proxy,
@@ -1397,7 +1397,7 @@ def s3_server_multi_counters_failover(
     """Two buckets behind a 503 proxy, flushing and rolling up download counters
     every second so a finished day freezes and reseeds within a test's patience
     (counter cross-bucket replication)."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_proxy,
@@ -1420,7 +1420,7 @@ def s3_server_multi_default_failover(
     tmp_path_factory, pypiron_bin: Path, minio_two_proxy: Dict
 ) -> Iterator[Dict]:
     """Two buckets using the shipped leave/return defaults."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_proxy,
@@ -1433,7 +1433,7 @@ def s3_server_multi_cadence(
     tmp_path_factory, pypiron_bin: Path, minio_two_proxy: Dict
 ) -> Iterator[Dict]:
     """Long periodic cadence used to prove write nudges do not multiply scans."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_proxy,
@@ -1449,7 +1449,7 @@ def s3_server_three_failover(
     tmp_path_factory, pypiron_bin: Path, minio_three_proxy: Dict
 ) -> Iterator[Dict]:
     """Three buckets behind the same path-aware availability proxy."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_three_proxy,
@@ -1486,7 +1486,7 @@ def _start_s3_server_pair(
         "PYPIRON_RECONCILE_INTERVAL_SECS": "3",
         "PYPIRON_REPL_SWEEP_INTERVAL_SECS": "2",
     }
-    left_gen = _start_s3_server(
+    left_gen = _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_dual_proxy["left"],
@@ -1494,7 +1494,7 @@ def _start_s3_server_pair(
         extra_args=common_args,
     )
     left = next(left_gen)
-    right_gen = _start_s3_server(
+    right_gen = _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_dual_proxy["right"],
@@ -1609,7 +1609,7 @@ def s3_server_multi_survivor(
     upstream = next(upstream_gen)
     feed = _write_survivor_feed(tmp_path_factory.mktemp("survivor-feed") / "osv.zip")
     try:
-        server_gen = _start_s3_server(
+        server_gen = _s3_fixture_server(
             tmp_path_factory,
             pypiron_bin,
             minio_two_proxy,
@@ -1649,7 +1649,7 @@ def s3_server_multi_proxy_prefixed(
     """A multi-bucket proxy with an upstream-collision-proof private prefix."""
     upstream_gen = _start_disk_server(tmp_path_factory, pypiron_bin)
     upstream = next(upstream_gen)
-    server_gen = _start_s3_server(
+    server_gen = _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two,
@@ -1683,7 +1683,7 @@ def s3_server_multi_failover_proxy(
     shared quarantined set every second."""
     upstream_gen = _start_disk_server(tmp_path_factory, pypiron_bin)
     upstream = next(upstream_gen)
-    server_gen = _start_s3_server(
+    server_gen = _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio_two_proxy,
@@ -1772,7 +1772,7 @@ def _start_read_affinity_server(
         str(return_healthy_secs),
         *(extra_args or []),
     ]
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory, pypiron_bin, minio, extra_env=env, extra_args=args
     )
 
@@ -1998,10 +1998,27 @@ def _start_s3_server(
             kill_process_tree(proc)
 
 
+def _hard_stop(server_gen: Iterator[Dict]) -> Iterator[Dict]:
+    """Fixture teardown for a cloud-backed server: SIGKILL it rather than sit
+    through its 3s load-balancer drain. Only for a server whose storage dies
+    with the test, where the lease it strands can stall nobody; a test that
+    restarts a node on the same bucket stops it gracefully instead."""
+    server = next(server_gen)
+    try:
+        yield server
+    finally:
+        server["proc"].kill()
+        server_gen.close()
+
+
+def _s3_fixture_server(*args, **kwargs) -> Iterator[Dict]:
+    yield from _hard_stop(_start_s3_server(*args, **kwargs))
+
+
 @pytest.fixture()
 def s3_server(tmp_path_factory, pypiron_bin: Path, minio: Dict) -> Iterator[Dict]:
     """pypiron configured against the MinIO S3 backend."""
-    yield from _start_s3_server(tmp_path_factory, pypiron_bin, minio)
+    yield from _s3_fixture_server(tmp_path_factory, pypiron_bin, minio)
 
 
 #: Key prefix the `s3_server_prefixed` fixture roots pypiron under; the bucket
@@ -2012,7 +2029,7 @@ STORAGE_PREFIX = "tenant-a"
 @pytest.fixture()
 def s3_server_prefixed(tmp_path_factory, pypiron_bin: Path, minio: Dict) -> Iterator[Dict]:
     """S3-backed server rooted under a key prefix, sharing the bucket."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio,
@@ -2026,7 +2043,7 @@ def s3_server_prefixed_presigned(
 ) -> Iterator[Dict]:
     """Prefixed S3 server that redirects downloads to presigned URLs — the URL
     has to be signed for the prefixed key, or the redirect 404s at the store."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio,
@@ -2281,7 +2298,7 @@ def minio_make_bucket(minio: Dict, bucket: str) -> None:
 @pytest.fixture()
 def s3_server_presigned(tmp_path_factory, pypiron_bin: Path, minio: Dict) -> Iterator[Dict]:
     """S3-backed server that redirects ALL artifact downloads to presigned URLs."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio,
@@ -2297,7 +2314,7 @@ def s3_server_presigned_fast_counters(
 ) -> Iterator[Dict]:
     """Redirect delivery with a one-second counter flush, so a test can watch
     what a download actually writes to the counter store."""
-    yield from _start_s3_server(
+    yield from _s3_fixture_server(
         tmp_path_factory,
         pypiron_bin,
         minio,
@@ -2541,7 +2558,7 @@ def azure_server(tmp_path_factory, pypiron_bin: Path, azure: Dict) -> Iterator[D
             "PYPIRON_AZURE_ENDPOINT_URL": azure["endpoint"],
         }
     )
-    yield from _start_cloud_server(tmp_path_factory, pypiron_bin, env, bind, "azure")
+    yield from _hard_stop(_start_cloud_server(tmp_path_factory, pypiron_bin, env, bind, "azure"))
 
 
 # ------------------------- Azurite object inspection --------------------------
@@ -2715,4 +2732,4 @@ def _start_mixed_cloud_server(
 @pytest.fixture()
 def mixed_cloud_server(tmp_path_factory, pypiron_bin: Path, mixed_cloud: Dict) -> Iterator[Dict]:
     """pypiron serving a mixed S3+Azure two-bucket topology."""
-    yield from _start_mixed_cloud_server(tmp_path_factory, pypiron_bin, mixed_cloud)
+    yield from _hard_stop(_start_mixed_cloud_server(tmp_path_factory, pypiron_bin, mixed_cloud))

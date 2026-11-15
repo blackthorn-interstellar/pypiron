@@ -186,6 +186,8 @@ def test_tombstoned_body_is_fenced_on_disk(tmp_path, pypiron_bin, repo_root):
     data.mkdir()
     wheel = make_wheel(PACKAGE, VERSION, tmp_path)
     with disk_node(pypiron_bin, data, tmp_path / "a.log") as node_a:
+        # Node A cannot cache a verdict for this key before the key exists.
+        earliest_verdict = time.monotonic()
         publish(node_a, wheel)
         # Warms node A's verdict for this key: it has now seen the file unfenced.
         code, body, _ = http_get(artifact_url(node_a, wheel.name))
@@ -207,16 +209,18 @@ def test_tombstoned_body_is_fenced_on_disk(tmp_path, pypiron_bin, repo_root):
             code, _, _ = http_get(artifact_url(node_a, wheel.name))
             assert code == 200
 
-            elapsed = wait_for_status(artifact_url(node_a, wheel.name), 404, timeout=ttl + 20.0)
-            assert elapsed > 0.0, "node A converged; it must do so off an expiring verdict"
+            wait_for_status(artifact_url(node_a, wheel.name), 404, timeout=ttl + 20.0)
+            assert time.monotonic() - earliest_verdict >= ttl, (
+                "node A dropped its verdict before the TTL: something other than expiry"
+            )
 
 
 @pytest.mark.s3
-def test_tombstoned_body_is_fenced_on_s3(tmp_path, pypiron_bin, repo_root, minio):
-    """The same, on an object store: two nodes, one bucket."""
+def test_tombstoned_body_is_fenced_on_s3(tmp_path, pypiron_bin, minio):
+    """The same, on an object store: two nodes, one bucket. The verdict cache
+    sits above the storage backend, so its expiry is waited out on disk only."""
     from .conftest import minio_list_keys, minio_put_key
 
-    ttl = fence_cache_ttl(repo_root)
     wheel = make_wheel(PACKAGE, VERSION, tmp_path)
     with s3_node(pypiron_bin, minio, tmp_path / "a.log") as node_a:
         publish(node_a, wheel)
@@ -234,5 +238,3 @@ def test_tombstoned_body_is_fenced_on_s3(tmp_path, pypiron_bin, repo_root, minio
 
             code, _, _ = http_get(artifact_url(node_a, wheel.name))
             assert code == 200
-
-            wait_for_status(artifact_url(node_a, wheel.name), 404, timeout=ttl + 20.0)

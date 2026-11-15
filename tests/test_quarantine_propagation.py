@@ -39,7 +39,7 @@ pytestmark = pytest.mark.integration
 # holds whatever the shipped default becomes. A node that missed a publish by a
 # hair waits one full interval, so the promise is two of them; the slack absorbs
 # a loaded CI box.
-POLL_INTERVAL = 30.0
+POLL_INTERVAL = 2.0
 PROPAGATION_BOUND = 2 * POLL_INTERVAL + 15.0
 
 # No sweep may fire: the audit is what these tests exist to route around.

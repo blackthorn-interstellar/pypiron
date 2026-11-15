@@ -145,7 +145,8 @@ def _wait_homepage(server, timeout=25.0, **needs):
     while time.time() < deadline:
         _, body, _ = http_get(f"{server['base_url']}/")
         html = body.decode()
-        if all((_inv_count(html, label) or -1) >= n for label, n in needs.items()):
+        counts = {label: _inv_count(html, label) for label in needs}
+        if all(c is not None and c >= needs[label] for label, c in counts.items()):
             return html
         time.sleep(0.5)
     return html

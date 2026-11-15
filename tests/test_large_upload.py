@@ -23,9 +23,9 @@ import pytest
 from .conftest import (
     _minio_buckets,
     _minio_fault_proxy,
+    _s3_fixture_server,
     _s3_list,
     _s3_signed,
-    _start_s3_server,
 )
 from .helpers import http_get_bytes, legacy_upload_request, upload_legacy, wait_for_file_in_index
 
@@ -95,7 +95,7 @@ def s3_server_faulty(tmp_path_factory, pypiron_bin, request):
     try:
         proxied = _minio_fault_proxy(minio)
         try:
-            yield from _start_s3_server(tmp_path_factory, pypiron_bin, next(proxied))
+            yield from _s3_fixture_server(tmp_path_factory, pypiron_bin, next(proxied))
         finally:
             proxied.close()
     finally:

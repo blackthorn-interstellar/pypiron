@@ -35,7 +35,11 @@ from .helpers import (
 )
 
 # No audit, fast ticks, minimum intent grace so crashed writers heal quickly.
+# No advisory feed: its download lands a write seconds later, at the network's
+# pace, which would make the last kill point of each sweep a matter of timing.
 EVENT_ONLY_ARGS = [
+    "--advisory-feed",
+    "",
     "--audit-on-boot",
     "false",
     "--reconcile-interval-secs",
@@ -84,6 +88,26 @@ def start_server(
         # recovery either way.
         pass
     return proc, base
+
+
+def stop_faulted(proc: subprocess.Popen, kill_point: int, writes: int) -> None:
+    """Stop a fault-injected server, holding the sweep to its protocol: every
+    kill point up to `writes` must abort the process, and the one past it must
+    not. A protocol that gains or loses a write fails here, rather than leaving
+    its tail unswept or re-running the no-fault path under a crash test's name."""
+    crashes = kill_point <= writes
+    try:
+        # A crash follows the nudged worker within a tick; the point past the
+        # end gets the same moment to prove nothing is left to abort on.
+        proc.wait(timeout=15.0 if crashes else 1.5)
+    except subprocess.TimeoutExpired:
+        pass
+    aborted = proc.poll() is not None
+    kill_process_tree(proc)
+    assert aborted == crashes, (
+        f"kill point {kill_point} {'aborted' if aborted else 'did not abort'} the server, "
+        f"but the sweep expects exactly {writes} writes: update the count"
+    )
 
 
 def drain_markers(data_dir: Path, *, timeout: float = 25.0) -> None:
@@ -180,8 +204,15 @@ def _basic_auth() -> str:
     return "Basic " + base64.b64encode(b"admin:secret").decode()
 
 
+# Mutating storage operations from boot through the worker's last write, per
+# operation. Each sweep runs one kill point past its count; see `stop_faulted`.
+UPLOAD_WRITES = 13
+YANK_WRITES = 5
+DELETE_WRITES = 10
+
+
 @pytest.mark.chaos
-@pytest.mark.parametrize("kill_point", range(1, 16))
+@pytest.mark.parametrize("kill_point", range(1, UPLOAD_WRITES + 2))
 def test_crash_during_upload_converges(pypiron_bin: Path, tmp_path: Path, kill_point: int) -> None:
     """Kill the process before the Nth write during a fresh-package upload
     (covers boot init, origin claim, intent, artifact, companion, sidecar,
@@ -192,15 +223,13 @@ def test_crash_during_upload_converges(pypiron_bin: Path, tmp_path: Path, kill_p
 
     proc, base = start_server(pypiron_bin, data_dir, fault_after=kill_point)
     attempt(upload_legacy, f"{base}/legacy/", wheel, **AUTH)
-    # Give the nudged worker a moment to walk into the kill point too.
-    time.sleep(1.5)
-    kill_process_tree(proc)
+    stop_faulted(proc, kill_point, UPLOAD_WRITES)
 
     assert_converged(pypiron_bin, data_dir, f"upload kill point {kill_point}")
 
 
 @pytest.mark.chaos
-@pytest.mark.parametrize("kill_point", range(1, 9))
+@pytest.mark.parametrize("kill_point", range(1, YANK_WRITES + 2))
 def test_crash_during_yank_converges(pypiron_bin: Path, tmp_path: Path, kill_point: int) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -225,14 +254,13 @@ def test_crash_during_yank_converges(pypiron_bin: Path, tmp_path: Path, kill_poi
         urllib.request.urlopen(req, timeout=10)
 
     attempt(yank)
-    time.sleep(1.5)
-    kill_process_tree(proc)
+    stop_faulted(proc, kill_point, YANK_WRITES)
 
     assert_converged(pypiron_bin, data_dir, f"yank kill point {kill_point}")
 
 
 @pytest.mark.chaos
-@pytest.mark.parametrize("kill_point", range(1, 13))
+@pytest.mark.parametrize("kill_point", range(1, DELETE_WRITES + 2))
 def test_crash_during_delete_converges(pypiron_bin: Path, tmp_path: Path, kill_point: int) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -255,8 +283,7 @@ def test_crash_during_delete_converges(pypiron_bin: Path, tmp_path: Path, kill_p
         urllib.request.urlopen(req, timeout=10)
 
     attempt(delete)
-    time.sleep(1.5)
-    kill_process_tree(proc)
+    stop_faulted(proc, kill_point, DELETE_WRITES)
 
     assert_converged(pypiron_bin, data_dir, f"delete kill point {kill_point}")
 

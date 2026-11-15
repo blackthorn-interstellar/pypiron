@@ -2520,3 +2520,48 @@ def test_follower_adopts_a_new_snapshot_within_seconds(
         blocked = _poll_http_status(file_url, {403}, timeout=15)
         assert blocked is not None, "the follower never adopted the stored snapshot"
         assert MAL_EXACT_ID.encode() in blocked[1], blocked
+
+
+@pytest.mark.s3
+def test_leader_adopts_a_snapshot_pushed_through_a_follower(
+    minio, pypiron_bin, tmp_path_factory, tmp_path
+):
+    """The leader is not always the snapshot's writer: behind a load balancer an
+    admin's `PUT /advisories/feed` lands on any node. The leader checks storage
+    on the same short cadence as a follower, so it refuses the blocked file
+    within seconds. Before, it kept the old snapshot until its daily tick."""
+    empty = make_osv_zip(tmp_path / "empty.zip", _baseline_records())
+    args = [
+        "--advisory-feed",
+        str(empty),
+        "--reconcile-interval-secs",
+        "86400",
+        "--quarantine-poll-secs",
+        "1",
+        "--audit-on-boot",
+        "false",
+    ]
+    start = contextmanager(_start_s3_server)
+    with ExitStack() as stack:
+        leader = stack.enter_context(start(tmp_path_factory, pypiron_bin, minio, extra_args=args))
+        _wait_log_contains(leader["log_path"], "lease acquired")
+        follower = stack.enter_context(start(tmp_path_factory, pypiron_bin, minio, extra_args=args))
+        bad = make_wheel(MAL_EXACT_PKG, MAL_EXACT_VERSION, tmp_path)
+        upload_legacy(
+            leader["legacy"], bad, username="admin", password="secret", fields={"mirror": "true"}
+        )
+        file_url = f"{leader['base_url']}/files/{MAL_EXACT_PKG}/{bad.name}"
+        assert _poll_http_status(file_url, {200, 302}), "leader never served the file"
+
+        feed = make_osv_zip(tmp_path / "mal.zip", canonical_records()).read_bytes()
+        code, _, _ = http_request_auth(
+            "PUT",
+            f"{follower['base_url']}/advisories/feed",
+            username="admin",
+            password="secret",
+            data=feed,
+        )
+        assert code == 204
+        blocked = _poll_http_status(file_url, {403}, timeout=15)
+        assert blocked is not None, "the leader never adopted the snapshot a follower stored"
+        assert MAL_EXACT_ID.encode() in blocked[1], blocked

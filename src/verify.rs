@@ -71,6 +71,19 @@ pub struct Divergence {
     pub detail: String,
 }
 
+/// Index drift a rebuild repairs, as opposed to damage to the stored files
+/// themselves (a sidecar or body that is missing, corrupt or altered).
+fn regenerable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "orphan-view"
+            | "stale-view"
+            | "missing-view"
+            | "stale-global-index"
+            | "missing-global-index"
+    )
+}
+
 /// What one pass over storage found: the truth it counted and the views that
 /// disagreed with it.
 pub struct VerifyReport {
@@ -163,14 +176,43 @@ pub async fn run_verify(
             pending.len()
         );
     }
+    let in_flight: std::collections::HashSet<String> = pending
+        .iter()
+        .filter_map(crate::markers::parse_marker)
+        .map(|(pkg, _)| pkg)
+        .collect();
 
     // One pass: the diff counts the truth it already enumerated, so the summary
     // totals cost nothing extra and no second copy of the truth map (a full
     // mirror is ~10^6 objects) is ever alive.
     let report = verify_storage(storage.as_ref(), args.deep, &denylist, blocks.as_ref()).await?;
 
+    let (mut views, mut stored) = (0usize, 0usize);
     for d in &report.divergences {
-        println!("{}\t{}\t{}", d.kind, d.package, d.detail);
+        if regenerable(d.kind) {
+            views += 1;
+        } else {
+            stored += 1;
+        }
+        let note = if in_flight.contains(&d.package) {
+            " (dirty marker pending: may be in flight)"
+        } else {
+            ""
+        };
+        println!("{}\t{}\t{}{note}", d.kind, d.package, d.detail);
+    }
+    // Say what to do: the two groups have nothing in common but the exit code.
+    if views > 0 {
+        eprintln!(
+            "{views} index divergence(s): regenerable — `pypiron rebuild-index` or the server's \
+             next audit repairs them"
+        );
+    }
+    if stored > 0 {
+        eprintln!(
+            "{stored} stored-file divergence(s): `rebuild-index` cannot repair these — the files \
+             themselves are missing or altered; restore them from a backup or another bucket"
+        );
     }
     println!(
         "verify: {} packages, {} files, {} divergence(s)",

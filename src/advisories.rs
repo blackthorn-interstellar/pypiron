@@ -881,13 +881,16 @@ pub async fn refresh(
     feed: Option<&str>,
     enabled: bool,
     is_leader: bool,
+    poll_source: bool,
     memo: &mut RefreshMemo,
 ) {
     let has_source = feed.is_some();
     let leads_source = enabled && is_leader && has_source;
     let mut refreshed_ok = false;
 
-    if leads_source {
+    // `poll_source` is the leader's slow cadence: the source refetch and the
+    // re-seed. Every other run is just the storage reload below.
+    if leads_source && poll_source {
         if let Some(feed) = feed {
             let result = poll_and_persist(&ctx, feed, memo).await;
             if note_source_result(
@@ -907,7 +910,7 @@ pub async fn refresh(
     // it — the failover-to-a-starved-bucket heal (`_advisories/` isn't fanned out
     // as truth, so nothing else would). Runs for any leader (a storage-delivered
     // feed has no source poll above but must still re-seed).
-    if is_leader {
+    if is_leader && poll_source {
         if let Err(e) = reseed_if_absent(&ctx).await {
             debug!(error = %e, "advisory feed: re-seed check failed; will retry next tick");
         }
@@ -946,10 +949,9 @@ pub async fn refresh(
     }
 
     // A quarantined-set poll on the same tick as the zip. This is a backstop, not
-    // the propagation path: every node polls the set on its own short cadence
+    // the propagation path: every node polls the set on its own tick
     // (`--quarantine-poll-secs`) precisely so a freeze never waits on this
-    // tick, which runs on `reconcile_interval` (a day, by default) and serializes
-    // behind the OSV refetch. Independent of the feed snapshot's staleness gauge —
+    // one, which serializes behind the leader's OSV refetch. Independent of the feed snapshot's staleness gauge —
     // the quarantined set has its own storage object.
     poll_quarantined(ctx.storage, ctx.slot).await;
 

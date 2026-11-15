@@ -14,6 +14,7 @@ from .helpers import (
     ACCEPT_PEP691,
     download_pypi_wheel,
     http_get,
+    http_get_bytes,
     sha256_file,
     upload_legacy,
     wait_for_file_in_index,
@@ -115,3 +116,64 @@ def test_pep503_name_normalization(indexed_server):
         import json
 
         assert json.loads(body)["name"] == PACKAGE
+
+
+def test_served_index_holds_under_independent_parsers(indexed_server):
+    """The served index, checked by code that is not ours.
+
+    `verify-index` and the simulator re-render with the server's own renderer,
+    so they prove an index is fresh, never that it is right. This reads what a
+    client reads with `packaging`, `zipfile` and `html.parser` and asserts
+    properties instead: versions are valid and unique once canonicalized, every
+    listed file downloads to the size and sha256 the index publishes, and the
+    PEP 658 companion is the wheel's own METADATA.
+    """
+    import hashlib
+    import io
+    import zipfile
+    from html.parser import HTMLParser
+    from urllib.parse import urldefrag, urljoin
+
+    from packaging.utils import canonicalize_version, parse_wheel_filename
+    from packaging.version import Version
+
+    simple = indexed_server["simple"]
+    doc = indexed_server["package_index"]
+
+    canonical = [canonicalize_version(Version(v)) for v in doc["versions"]]
+    assert len(canonical) == len(set(canonical)), f"one version listed twice: {doc['versions']}"
+
+    assert doc["files"]
+    file_versions = set()
+    for entry in doc["files"]:
+        _, version, _, _ = parse_wheel_filename(entry["filename"])
+        file_versions.add(canonicalize_version(version))
+        body = http_get_bytes(urljoin(simple, entry["url"]))
+        assert len(body) == entry["size"]
+        assert hashlib.sha256(body).hexdigest() == entry["hashes"]["sha256"]
+
+        companion = http_get_bytes(urljoin(simple, entry["url"]) + ".metadata")
+        assert hashlib.sha256(companion).hexdigest() == entry["core-metadata"]["sha256"]
+        with zipfile.ZipFile(io.BytesIO(body)) as wheel:
+            (member,) = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
+            assert companion == wheel.read(member)
+    assert file_versions == set(canonical)
+
+    class Anchors(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.hrefs = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.hrefs.append(dict(attrs)["href"])
+
+    code, html, _ = http_get(f"{simple}{PACKAGE}/")
+    assert code == 200
+    anchors = Anchors()
+    anchors.feed(html.decode("utf-8"))
+    listed = {}
+    for href in anchors.hrefs:
+        url, fragment = urldefrag(href)
+        listed[url] = fragment
+    assert listed == {e["url"]: f"sha256={e['hashes']['sha256']}" for e in doc["files"]}

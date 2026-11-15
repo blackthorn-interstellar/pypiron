@@ -622,6 +622,7 @@ pub async fn run_worker_until(
     // Adaptive spacing: never spend more than ~1/10th of wall time auditing,
     // no matter how the interval is configured relative to corpus size.
     let last_audit_secs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let audit_failed = Arc::new(AtomicBool::new(false));
     let sweep_running = Arc::new(AtomicBool::new(false));
     let reconcile_running = Arc::new(AtomicBool::new(false));
     let replication_running = Arc::new(AtomicBool::new(false));
@@ -658,6 +659,9 @@ pub async fn run_worker_until(
     // feed's to gate (see the call site below).
     let advisory_enabled = state.advisory_feed.is_some() || state.malware_block;
     let mut last_advisory_refresh: Option<Instant> = None;
+    // The leader's source refetch, on the reconcile cadence. Only a leader
+    // stamps it, so a newly promoted one polls the source at once.
+    let mut last_advisory_source_poll: Option<Instant> = None;
     let advisory_memo = Arc::new(tokio::sync::Mutex::new(
         crate::advisories::RefreshMemo::default(),
     ));
@@ -686,6 +690,9 @@ pub async fn run_worker_until(
     ));
     let probe_running = Arc::new(AtomicBool::new(false));
     let mut block_memo = BlockMemo::default();
+    // The marker tick runs on its own task (see the spawn site): at most one,
+    // re-run as soon as it ends when a pass wanted one while it was busy.
+    let mut tick_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_reconcile: Option<Instant> = if state.audit_on_boot {
         None
     } else {
@@ -781,25 +788,28 @@ pub async fn run_worker_until(
         // inside `refresh`, not the PEP 792 quarantined-set reload, which is
         // enforced independently of `--malware-block`. Gating the whole tick is
         // what left followers holding an empty quarantine set forever whenever
-        // the feed was off. With the feed off the tick costs one 1-key LIST per
-        // reconcile interval and no fetch.
+        // the feed was off.
         //
-        // A follower never fetches the source, so its tick is just that LIST and
-        // runs on the short quarantine cadence: it adopts the leader's new
-        // snapshot within seconds of the write, instead of whenever its own daily
-        // tick next lands — which, landing just before the leader's write, left
-        // it a day behind (and an advisory burst's early refresh racing the
-        // leader's write never caught up at all).
+        // The storage reload is just that LIST and runs on the short quarantine
+        // cadence on EVERY node, so a snapshot any node wrote is adopted within
+        // seconds. The leader is not always the writer: a `PUT /advisories/feed`
+        // that lands on a follower, or a sync-delivered snapshot, once waited out
+        // the leader's daily tick while its byte gate and the listing scrub kept
+        // the old rules. Only the leader's source refetch (and its re-seed) keeps
+        // the reconcile cadence.
         let advisory_forced = state.advisory_reload_asap.load(Ordering::SeqCst);
-        let advisory_every = if is_leader {
-            state.reconcile_interval
-        } else {
-            state.quarantine_poll_interval
-        };
-        let advisory_due =
-            advisory_forced || last_advisory_refresh.is_none_or(|t| t.elapsed() >= advisory_every);
+        let source_due = is_leader
+            && (advisory_forced
+                || last_advisory_source_poll
+                    .is_none_or(|t| t.elapsed() >= state.reconcile_interval));
+        let advisory_due = advisory_forced
+            || source_due
+            || last_advisory_refresh.is_none_or(|t| t.elapsed() >= state.quarantine_poll_interval);
         if advisory_due && !advisory_running.swap(true, Ordering::SeqCst) {
             last_advisory_refresh = Some(Instant::now());
+            if source_due {
+                last_advisory_source_poll = Some(Instant::now());
+            }
             if advisory_forced {
                 state.advisory_reload_asap.store(false, Ordering::SeqCst);
             }
@@ -823,6 +833,7 @@ pub async fn run_worker_until(
                     job_state.advisory_feed.as_deref(),
                     advisory_enabled,
                     leader,
+                    source_due,
                     &mut memo,
                 )
                 .await;
@@ -832,9 +843,8 @@ pub async fn run_worker_until(
         // Quarantine poll (EVERY node, leader or not): adopt a PEP 792 quarantined
         // set another node published. This is the propagation path for a freeze,
         // so it runs on its OWN short cadence and is deliberately not folded into
-        // the advisory tick above — that one runs on `reconcile_interval` (a day,
-        // by default) and serializes behind a 32 MB OSV refetch through
-        // `advisory_running`, either of which would leave a compromised project
+        // the advisory tick above — that one serializes behind the leader's
+        // 32 MB OSV refetch through `advisory_running`, which would leave a compromised project
         // downloadable on every node but the one that received the freeze.
         // Steady state is one 1-key LIST per node per interval; the body is read
         // only when the key actually moved. Spawned like the other ticks so a slow
@@ -1012,6 +1022,7 @@ pub async fn run_worker_until(
                 }
             });
         }
+        let mut tick_rerun = false;
         if is_leader {
             // Once per leadership: reconcile the selected bucket's stored indexes
             // with the live denylist before the tick runs, so an exclude change
@@ -1033,12 +1044,21 @@ pub async fn run_worker_until(
                     }
                 }
             }
-            let spacing = state.reconcile_interval.max(std::time::Duration::from_secs(
+            // A failed audit skipped its whole tail (quarantined-set repair,
+            // inventory baseline, advisory report, checkpoint), so it retries
+            // on a short backoff: one 503 must not cost those a full interval.
+            let interval = if audit_failed.load(Ordering::Relaxed) {
+                state.reconcile_interval.min(AUDIT_RETRY_INTERVAL)
+            } else {
+                state.reconcile_interval
+            };
+            let spacing = interval.max(std::time::Duration::from_secs(
                 last_audit_secs.load(Ordering::Relaxed) * 10,
             ));
             let due = last_audit.is_none_or(|t| t.elapsed() >= spacing);
             if due && !sweep_running.swap(true, Ordering::SeqCst) {
                 last_audit = Some(Instant::now());
+                let failed_out = audit_failed.clone();
                 let state = state.clone();
                 // This is the exact bucket/generation whose lease authorized the
                 // audit. The health task may switch selection before the spawned
@@ -1053,16 +1073,19 @@ pub async fn run_worker_until(
                     // isn't dropped immediately.
                     let _guard = guard;
                     let started = Instant::now();
-                    tokio::select! {
+                    let failed = tokio::select! {
                         result = audit(&state, &pinned, false) => {
-                            if let Err(e) = result {
+                            if let Err(e) = &result {
                                 error!(error=?e, "audit failed");
                             }
+                            result.is_err()
                         }
                         _ = wait_until_generation_changes(&state, pinned.generation) => {
                             warn!(generation=pinned.generation, "audit cancelled after bucket selection changed");
+                            false
                         }
-                    }
+                    };
+                    failed_out.store(failed, Ordering::Relaxed);
                     duration_out.store(started.elapsed().as_secs(), Ordering::Relaxed);
                 });
             }
@@ -1104,29 +1127,52 @@ pub async fn run_worker_until(
                         .fetch_add(discarded, Ordering::Relaxed);
                 });
             }
-            // The tick can run many seconds on S3 with a backlog. Race it against
-            // the shutdown signal: a graceful SIGTERM must never be stuck behind a
-            // slow batch, or the worker is aborted before it releases the lease —
-            // and a skipped release is a lease-TTL write outage on the successor
-            // (the very thing release() exists to avoid). Abandoning a rebuild
+            // The tick can run many seconds on S3 with a backlog, and is aborted
+            // at shutdown before the lease is released. Abandoning a rebuild
             // mid-flight is safe: rebuilds are idempotent and the next leader
             // redoes the work.
-            tokio::select! {
-                result = tick(&state, &selected) => {
-                    if let Err(e) = result {
-                        error!(error=?e, "worker tick failed");
+            //
+            // Spawned, like the audit: a backlog tick takes minutes, and inline
+            // it held up everything this loop schedules — the lease heartbeat
+            // (so a follower stole the lease mid-tick), the quarantine poll (so
+            // a freeze posted through another node waited out the tick), the
+            // counter flush. One tick at a time; a pass that finds the previous
+            // one still running asks for a rerun the moment it ends, which is
+            // what a nudge arriving mid-tick used to get from the inline await.
+            if tick_task.as_ref().is_some_and(|t| !t.is_finished()) {
+                tick_rerun = true;
+            } else {
+                let state = state.clone();
+                let pinned = selected.clone();
+                tick_task = Some(tokio::spawn(async move {
+                    tokio::select! {
+                        result = tick(&state, &pinned) => {
+                            if let Err(e) = result {
+                                error!(error=?e, "worker tick failed");
+                            }
+                        }
+                        _ = wait_until_generation_changes(&state, pinned.generation) => {}
                     }
-                }
-                _ = wait_until_generation_changes(&state, selected.generation) => {}
-                _ = shutdown.changed() => break,
+                }));
             }
+        } else if let Some(task) = tick_task.take() {
+            // Leadership lost: stop spending the new leader's work twice.
+            task.abort();
         }
         tokio::select! {
             _ = sleep(state.worker_interval) => {}
             _ = state.worker_nudge.notified() => {}
             _ = state.counters.flush_signal() => {}
+            _ = async {
+                if let Some(task) = tick_task.as_mut() {
+                    let _ = task.await;
+                }
+            }, if tick_rerun => tick_task = None,
             _ = shutdown.changed() => break,
         }
+    }
+    if let Some(task) = tick_task {
+        task.abort();
     }
     // Graceful exit: hand leadership over FIRST, then flush. The hand-off is
     // the availability-critical half — without it a successor waits out the
@@ -1157,6 +1203,10 @@ pub async fn run_worker_until(
 /// from. They are views of views — regenerable, never trusted over truth. A
 /// lost shard merely means its packages rebuild once.
 pub(crate) const STATE_PREFIX: &str = "_state/";
+
+/// How soon a failed audit is retried (still spaced by ten times its own
+/// duration), instead of waiting out `reconcile_interval`.
+const AUDIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often each node refreshes its in-memory inventory from the persisted
 /// view. Followers never rebuild, so this is how the leader's value reaches
@@ -1890,9 +1940,12 @@ async fn audit_shard(
     // Read even under `force_deep`: it forces the rebuild, but the previous
     // fingerprints still name committed states, and a deep pass whose
     // checkpoint does not land must keep them rather than leave the shard empty.
+    // Only an absent shard reads as empty: a failed read fails the shard, or a
+    // timeout would deep-rebuild it and rewrite the file without them.
     let stored: std::collections::HashMap<String, String> = match storage.get_bytes(&fp_key).await {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => Default::default(),
+        Err(e) if is_not_found(&e) => Default::default(),
+        Err(e) => return Err(e.context(format!("reading {fp_key}"))),
     };
 
     let mut out = ShardAudit {
@@ -2674,6 +2727,7 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
     let mut healed = 0u64;
     let (mut adds, mut removes) = (Vec::new(), Vec::new());
     let mut consumed: Vec<String> = Vec::new();
+    let mut ready = Vec::new();
     let mut newest = Vec::new();
     for handle in handles {
         match handle.await {
@@ -2688,38 +2742,55 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
                     failures += 1;
                     continue;
                 }
-                // A stale unpaired intent is *presumed* crashed — but the
-                // writer may merely be paused past the grace and can still
-                // mutate truth between this rebuild's listing and the marker
-                // consumption below, then die before its commit. Consuming its
-                // intent would erase the only signal covering those writes, so
-                // re-arm a fresh dirty marker first: the next tick re-derives
-                // from post-mutation truth (a no-op when nothing changed). If
-                // the re-arm cannot be written, retain the originals instead.
-                if stale_intents > 0 {
-                    if let Err(e) = mark_dirty(pinned.storage.as_ref(), &pkg).await {
-                        error!(package=%pkg, error=?e, "could not re-arm dirty marker after healing stale intent; markers retained");
-                        failures += 1;
-                        continue;
-                    }
-                }
-                // Markers for this package are now consumed; the stale intents
-                // among them are healed crashed writers.
-                healed += stale_intents;
-                consumed.extend(keys);
+                ready.push((pkg, keys, stale_intents));
             }
             _ => failures += 1,
         }
     }
-    record_stale_intents_healed(state, healed);
     // One batched global-index pass per tick: mass ingest of N new packages
     // rewrites the (corpus-sized) global views once, not N times.
     update_global_index(state, storage, &adds, &removes).await?;
-    // Best-effort: whatever this misses, the next audit refreshes.
-    if let Err(e) =
-        crate::used_by::refresh(state, storage, newest, crate::used_by::Scope::Some).await
-    {
-        warn!(error=?e, "used-by: refresh failed; the next audit retries");
+    for (pkg, keys, stale_intents) in ready {
+        // A stale unpaired intent is *presumed* crashed — but the writer may
+        // merely be paused past the grace and can still mutate truth between
+        // this rebuild's listing and the marker consumption below, then die
+        // before its commit. Consuming its intent would erase the only signal
+        // covering those writes, so re-arm a fresh dirty marker first: the
+        // next tick re-derives from post-mutation truth (a no-op when nothing
+        // changed). If the re-arm cannot be written, retain the originals
+        // instead. Written only here, past the last early return: a re-arm
+        // ahead of a failing global update added one marker per tick, forever.
+        if stale_intents > 0 {
+            if let Err(e) = mark_dirty(storage, &pkg).await {
+                error!(package=%pkg, error=?e, "could not re-arm dirty marker after healing stale intent; markers retained");
+                failures += 1;
+                continue;
+            }
+        }
+        // Markers for this package are now consumed; the stale intents among
+        // them are healed crashed writers.
+        healed += stale_intents;
+        consumed.extend(keys);
+    }
+    record_stale_intents_healed(state, healed);
+    // Best-effort: whatever this misses, the next audit refreshes. Detached,
+    // because refreshes serialize on one lock and the audit's corpus-wide pass
+    // holds it for minutes: awaited here, a cosmetic view stalled every later
+    // upload's markers. The lock is fair, so queued passes land in tick order.
+    if !newest.is_empty() {
+        let (state, storage) = (state.clone(), pinned.storage.clone());
+        tokio::spawn(async move {
+            if let Err(e) = crate::used_by::refresh(
+                &state,
+                storage.as_ref(),
+                newest,
+                crate::used_by::Scope::Some,
+            )
+            .await
+            {
+                warn!(error=?e, "used-by: refresh failed; the next audit retries");
+            }
+        });
     }
     // Flush the inventory once per tick if this tick's rebuilds changed it
     // (and a sweep has set the full baseline — before that the map is partial,

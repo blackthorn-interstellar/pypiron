@@ -624,6 +624,17 @@ public files from listings, using the stored advisory snapshot; they read
 exits `0`; mismatches exit `1`. Storage read failures exit `2`: the check could
 not complete, so no clean verdict is reported.
 
+Each mismatch is one `kind`, package, detail row. Two groups need different
+action, and a closing note counts each:
+
+| Kind | Meaning | Fix |
+| --- | --- | --- |
+| `stale-view`, `missing-view`, `orphan-view`, `stale-global-index`, `missing-global-index` | An index is out of date. | `pypiron rebuild-index`, or wait for the server's next audit. |
+| `missing-body`, `body-mismatch`, `size-mismatch`, `missing-sidecar`, `corrupt-sidecar`, `bad-package-dir` | A stored file is missing or altered. | `rebuild-index` cannot repair it. Restore the file from a backup or another bucket. |
+
+A row marked `dirty marker pending` belongs to a package the server has not
+finished indexing; rerun the check before acting on it.
+
 `verify-chain` checks the `_transparency/` records against storage. Changed or
 missing content exits `1`. A filename recorded under two hashes is reported as
 `fingerprint-changed` but is non-fatal because a deliberate public-to-private

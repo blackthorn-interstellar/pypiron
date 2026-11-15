@@ -43,7 +43,9 @@ days old. This gives maintainers, PyPI, and advisory services time to identify
 a compromised account, typosquat, or malicious release before your resolver
 can select it. The window moves forward continuously and applies to both proxy
 requests and `sync`. It needs the upstream's upload times: PyPI always sends
-them, but a file from an index that omits them is never held back.
+them, but a file from an index that omits them is never held back. `sync`
+reports how many such files it took in its summary, and the server counts them
+in the `pypiron_proxy_cooldown_undated_files_total` metric and warns once.
 
 The measured benefit is substantial:
 

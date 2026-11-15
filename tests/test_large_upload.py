@@ -140,7 +140,9 @@ def test_dropped_large_upload_aborts_its_multipart(s3_server_faulty, tmp_path):
     # The upload starts, but its part writes hang; the client then gives up.
     faults.hold_puts(bucket, "_staging/")
     _upload_then_hang_up(
-        server, sdist, lambda: faults.count(bucket=bucket, method="PUT", needle="_staging/") >= 1
+        server,
+        sdist,
+        lambda: faults.count(bucket=bucket, method="PUT", needle=f"-{sdist.name}") >= 1,
     )
     assert faults.count(bucket=bucket, method="POST", needle="uploads") >= 1
 

@@ -48,7 +48,7 @@ use crate::sidecar::{
 use crate::simple::{self, SimpleFile};
 use crate::ssrf::{self, Guard, SsrfGuardResolver};
 use crate::storage::Storage;
-use crate::sync::{is_yanked, matches_mirror_listing, uploaded_at, ResolvedMirror};
+use crate::sync::{cooldown_blind, is_yanked, matches_mirror_listing, uploaded_at, ResolvedMirror};
 use crate::upload::{FinishedSpool, UploadSpool};
 
 /// How long an upstream package listing (or its absence) is reused before
@@ -2373,6 +2373,28 @@ impl Proxy {
             // Best-effort — the byte gate and fill refusal are the guarantees.
             .filter(|f| !advisory_blocks(state, pkg, &f.filename))
             .collect();
+        // The cooldown fails open on a file with no upload time. Say so: an
+        // upstream that omits them leaves the cooldown inert, and nothing else
+        // tells the operator.
+        let undated = files
+            .iter()
+            .filter(|f| cooldown_blind(f, &self.mirror))
+            .count();
+        if undated > 0 {
+            state
+                .metrics
+                .proxy_cooldown_undated_files
+                .fetch_add(undated as u64, Ordering::Relaxed);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                warn!(
+                    package = %pkg,
+                    files = undated,
+                    "upstream listing carries no upload times, so the dependency cooldown cannot \
+                     hold these files back; pypiron_proxy_cooldown_undated_files_total counts them"
+                );
+            });
+        }
         self.notice_releases(pkg, &files);
         let metas: Vec<FileMetadata> = files.iter().map(SimpleFile::as_file_metadata).collect();
         let render_metas: &[FileMetadata] = if status.status.blocks_downloads() {

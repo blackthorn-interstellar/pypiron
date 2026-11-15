@@ -382,8 +382,11 @@ impl StorageArgs {
     /// The node's default (preferred) storage handle — bucket 0. Preserves the
     /// exact single-bucket construction, crash-injection wrapper included.
     pub async fn build(&self) -> Result<Arc<dyn Storage>> {
-        self.build_all()
-            .await?
+        Self::first(self.build_all().await?)
+    }
+
+    fn first(storages: Vec<Arc<dyn Storage>>) -> Result<Arc<dyn Storage>> {
+        storages
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("no storage backend configured"))
@@ -397,7 +400,7 @@ impl StorageArgs {
     /// reachable. New writers should build through this, not `build`, so the gate
     /// can never be forgotten.
     pub async fn build_for_write(&self) -> Result<Arc<dyn Storage>> {
-        let storage = self.build().await?;
+        let storage = Self::first(self.build_all_exclusive().await?)?;
         let name = self.bucket_names().into_iter().next().unwrap_or_default();
         let handles = [crate::buckets::BucketHandle {
             storage: storage.clone(),
@@ -421,7 +424,7 @@ impl StorageArgs {
     /// one is unreachable. A reachable member stamped with a newer format still
     /// refuses; the serve gate is the backstop when a skipped member recovers.
     pub async fn build_all_for_write(&self) -> Result<Vec<Arc<dyn Storage>>> {
-        let storages = self.build_all().await?;
+        let storages = self.build_all_exclusive().await?;
         let handles: Vec<crate::buckets::BucketHandle> = storages
             .iter()
             .cloned()
@@ -441,9 +444,23 @@ impl StorageArgs {
 
     /// One storage handle per configured bucket, in preference order: a single
     /// handle for disk/GCS/Azure or a lone S3 bucket, the full list for
-    /// multi-bucket S3. Only bucket 0 gets the crash-injection wrapper.
+    /// multi-bucket S3. Only bucket 0 gets the crash-injection wrapper. This is
+    /// the read-only open; a process that writes opens through
+    /// [`build_all_exclusive`](Self::build_all_exclusive).
     pub async fn build_all(&self) -> Result<Vec<Arc<dyn Storage>>> {
-        let mut handles = self.build_backends().await?;
+        self.build_all_with(false).await
+    }
+
+    /// [`build_all`](Self::build_all) for a process that writes: on disk it
+    /// takes the data dir's exclusive lock and refuses when another writer
+    /// holds it. Object stores are unaffected — their conditional writes are
+    /// atomic across processes, which the format gate probes before any write.
+    pub async fn build_all_exclusive(&self) -> Result<Vec<Arc<dyn Storage>>> {
+        self.build_all_with(true).await
+    }
+
+    async fn build_all_with(&self, exclusive: bool) -> Result<Vec<Arc<dyn Storage>>> {
+        let mut handles = self.build_backends(exclusive).await?;
         // Crash-consistency hook for the chaos tests: abort the process just
         // before the Nth mutating storage operation, on the node's default
         // bucket only. Inert without the env var; see
@@ -522,7 +539,7 @@ impl StorageArgs {
         }
     }
 
-    async fn build_backends(&self) -> Result<Vec<Arc<dyn Storage>>> {
+    async fn build_backends(&self, exclusive: bool) -> Result<Vec<Arc<dyn Storage>>> {
         let prefix = self.resolved_prefix()?;
         // No `--buckets` list is the disk default. Disk has no key namespace to
         // share, so the prefix is simply a subdirectory of the data dir — same
@@ -532,7 +549,13 @@ impl StorageArgs {
             if let Some(ref p) = prefix {
                 root.push(p);
             }
-            return Ok(vec![Arc::new(DiskStorage::new(root))]);
+            return Ok(vec![Arc::new(
+                if exclusive && !shared_data_dir_for_tests() {
+                    DiskStorage::open_exclusive(root)?
+                } else {
+                    DiskStorage::new(root)
+                },
+            )]);
         }
         // A `--buckets` list is object storage: parse every URI up front so one
         // bad entry fails startup before any bucket is contacted, then build each
@@ -883,6 +906,13 @@ fn validate_env_prefix_azure(id: &str, prefix: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Test hook: several nodes on one data dir stand in for a cloud fleet in the
+/// blackbox suite (cross-node propagation without MinIO). Never set it on a
+/// real store — the lock it switches off is what keeps the disk CAS honest.
+fn shared_data_dir_for_tests() -> bool {
+    std::env::var_os("PYPIRON_TEST_SHARED_DATA_DIR").is_some()
 }
 
 /// The crash-injection write threshold from the environment, if set (chaos tests).
@@ -1832,6 +1862,43 @@ pub struct DiskStorage {
     /// but the origin-claim lifecycle needs CAS, and a
     /// process-local lock is a correct CAS for the single node disk supports.
     cas_lock: tokio::sync::Mutex<()>,
+    /// The exclusive advisory lock on the data dir that makes "single node"
+    /// true: every writer (`serve`, the mutating maintenance commands) opens
+    /// through [`DiskStorage::open_exclusive`] and holds this for its lifetime,
+    /// so a second writer refuses to start instead of racing the process-local
+    /// CAS above. `None` for a read-only open.
+    lock: Option<std::fs::File>,
+}
+
+/// The lock file [`DiskStorage::open_exclusive`] holds, at the storage root.
+const DISK_LOCK_FILE: &str = ".pypiron-lock";
+
+/// Prefix of every disk temp sibling (see [`DiskStorage::tmp_sibling`]).
+const TMP_PREFIX: &str = ".tmp-";
+
+/// This process's temp-sibling prefix: boot time + pid, fixed for the process's
+/// life. A `.tmp-` file without it was staged by another process — and under
+/// the exclusive data-dir lock that process is dead, so the file is an orphan.
+fn own_tmp_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| {
+        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        format!("{TMP_PREFIX}{nanos}-{}-", std::process::id())
+    })
+}
+
+/// Whether a directory entry is the backend's own bookkeeping (a temp sibling
+/// or the lock file) rather than stored truth; listings skip these. With
+/// `reap`, a temp sibling a dead process left behind is removed on sight — a
+/// crash between the temp write and its rename/link otherwise leaks it forever.
+fn disk_internal(path: &Path, name: &str, reap: bool) -> bool {
+    if name.starts_with(TMP_PREFIX) {
+        if reap && !name.starts_with(own_tmp_prefix()) {
+            let _ = std::fs::remove_file(path);
+        }
+        return true;
+    }
+    name == DISK_LOCK_FILE
 }
 
 /// Content-addressed etag for the disk conditional-write path: identical bytes
@@ -1851,7 +1918,41 @@ impl DiskStorage {
         Self {
             root: root.into(),
             cas_lock: tokio::sync::Mutex::new(()),
+            lock: None,
         }
+    }
+
+    /// Open the data dir for writing: take the exclusive advisory lock, or
+    /// refuse when another process holds it. The conditional writes here are
+    /// only atomic within one process, so two writers on one data dir silently
+    /// lose index updates and race origin claims. The OS drops the lock when
+    /// the process exits, however it exits.
+    pub fn open_exclusive<P: Into<PathBuf>>(root: P) -> Result<Self> {
+        let mut storage = Self::new(root);
+        std::fs::create_dir_all(&storage.root)
+            .with_context(|| format!("create data dir {}", storage.root.display()))?;
+        let path = storage.root.join(DISK_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open lock file {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => storage.lock = Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "data dir {} is in use by another pypiron process (a running server or \
+                 maintenance command); stop it first — one data dir takes one writer at a time",
+                storage.root.display()
+            ),
+            // A filesystem with no advisory locks (some network and FUSE
+            // mounts) must still serve; it just goes unguarded, as before.
+            Err(std::fs::TryLockError::Error(error)) => tracing::warn!(
+                path = %path.display(), %error,
+                "could not lock the data dir; make sure only one pypiron process writes to it"
+            ),
+        }
+        Ok(storage)
     }
 
     fn resolve(&self, key: &str) -> Result<PathBuf> {
@@ -1890,9 +1991,8 @@ impl DiskStorage {
         if path.file_name().is_none() {
             bail!("bad path");
         }
-        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        Ok(path.with_file_name(format!(".tmp-{nanos}-{}-{seq}", std::process::id())))
+        Ok(path.with_file_name(format!("{}{seq}", own_tmp_prefix())))
     }
 
     /// hard_link `tmp`→`dest` as an atomic create-if-absent (EEXIST → already
@@ -2110,6 +2210,9 @@ impl Storage for DiskStorage {
             };
             if md.is_file() {
                 if let Some(name) = entry.file_name().to_str() {
+                    if disk_internal(&entry.path(), name, self.lock.is_some()) {
+                        continue;
+                    }
                     let last_modified = md.modified().ok().and_then(rfc3339);
                     files.push(FileEntry {
                         key: format!("{}{}", dir_prefix, name),
@@ -2149,6 +2252,7 @@ impl Storage for DiskStorage {
         let root = self.resolve(if dir_part.is_empty() { "." } else { dir_part })?;
         let dir_prefix = dir_part.to_string();
         let name_filter = name_filter.to_string();
+        let reap = self.lock.is_some();
         tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let top = match std::fs::read_dir(&root) {
@@ -2164,7 +2268,12 @@ impl Storage for DiskStorage {
                 if !name.starts_with(&name_filter) {
                     continue;
                 }
-                walk_disk(&entry.path(), &format!("{dir_prefix}{name}"), &mut out)?;
+                walk_disk(
+                    &entry.path(),
+                    &format!("{dir_prefix}{name}"),
+                    reap,
+                    &mut out,
+                )?;
             }
             out.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(out)
@@ -2219,7 +2328,7 @@ impl Storage for DiskStorage {
 
 /// Recurse one filesystem subtree, appending every regular file as an
 /// ObjectMeta keyed by `key_base` plus its relative path.
-fn walk_disk(path: &Path, key_base: &str, out: &mut Vec<ObjectMeta>) -> Result<()> {
+fn walk_disk(path: &Path, key_base: &str, reap: bool, out: &mut Vec<ObjectMeta>) -> Result<()> {
     // The entry can vanish between the parent's readdir and this stat — a
     // concurrent upload's temp sibling (tmp_sibling) is renamed/removed out
     // from under us. It was never an artifact, so skip it; propagating ENOENT
@@ -2231,6 +2340,10 @@ fn walk_disk(path: &Path, key_base: &str, out: &mut Vec<ObjectMeta>) -> Result<(
         Err(e) => return Err(e.into()),
     };
     if md.is_file() {
+        let name = key_base.rsplit('/').next().unwrap_or(key_base);
+        if disk_internal(path, name, reap) {
+            return Ok(());
+        }
         out.push(ObjectMeta {
             key: key_base.to_string(),
             size: md.len(),
@@ -2252,7 +2365,7 @@ fn walk_disk(path: &Path, key_base: &str, out: &mut Vec<ObjectMeta>) -> Result<(
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        walk_disk(&entry.path(), &format!("{key_base}/{name}"), out)?;
+        walk_disk(&entry.path(), &format!("{key_base}/{name}"), reap, out)?;
     }
     Ok(())
 }
@@ -2483,6 +2596,37 @@ pub(crate) const MULTIPART_FOOTPRINT: u64 =
 /// Staging keys live here; large uploads land under this prefix and are then
 /// published (copy-if-not-exists) to their final key. Always cleaned up.
 pub(crate) const STAGING_PREFIX: &str = "_staging/";
+
+/// Suffix of the scratch key [`conditional_writes_enforced`] writes.
+const PROBE_SUFFIX: &str = "-conditional-write-probe";
+
+/// Whether the store really enforces conditional writes: a second create of one
+/// key and a replace against a stale etag must both lose. An S3-compatible
+/// store that accepts the headers and ignores them answers 200 to all of it —
+/// and then every upload overwrites, both origins "win" a name and every node
+/// holds the lease. Four tiny PUTs and a DELETE on a scratch key under
+/// `_staging/`, so a crash mid-probe leaves only what that prefix's lifecycle
+/// rule already reaps.
+pub(crate) async fn conditional_writes_enforced(storage: &dyn Storage) -> Result<bool> {
+    let key = format!(
+        "{STAGING_PREFIX}{}-{}{PROBE_SUFFIX}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos(),
+        std::process::id()
+    );
+    // Each step gets the control-I/O bound to itself: a hung bucket must not
+    // park startup, and a merely slow one must not fail it.
+    use crate::buckets::bounded_topology_io as bounded;
+    let created = bounded(storage.put_if_none_match(&key, b"1".to_vec())).await?;
+    let Some(first) = created else {
+        bail!("conditional-write probe key {key} already exists");
+    };
+    let duplicate = bounded(storage.put_if_none_match(&key, b"2".to_vec())).await?;
+    let current = bounded(storage.put_if_match(&key, &first, b"3".to_vec())).await?;
+    let stale = bounded(storage.put_if_match(&key, &first, b"4".to_vec())).await?;
+    // Best-effort: the verdict stands either way, and the prefix is reaped.
+    let _ = bounded(storage.delete_keys(std::slice::from_ref(&key))).await;
+    Ok(duplicate.is_none() && current.is_some() && stale.is_none())
+}
 
 /// Packs object_store's (e_tag, version) pair into one opaque token. Stores use
 /// differing combinations to express a conditional update (S3/Azure: ETag; GCS:
@@ -3669,6 +3813,10 @@ impl FaultInjectStorage {
     }
 
     fn count_mutation(&self, op: &str, key: &str) {
+        // The startup probe is not part of any write protocol a sweep counts.
+        if key.ends_with(PROBE_SUFFIX) {
+            return;
+        }
         let left = self
             .remaining
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

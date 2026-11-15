@@ -56,7 +56,10 @@ NO_SWEEP = [
 
 
 def _start(pypiron_bin, data_dir):
-    return _hand_start(pypiron_bin, data_dir, NO_SWEEP)
+    # Two disk nodes on one directory stand in for a cloud fleet here.
+    return _hand_start(
+        pypiron_bin, data_dir, NO_SWEEP, extra_env={"PYPIRON_TEST_SHARED_DATA_DIR": "1"}
+    )
 
 
 def _mirror_upload(base: str, dist) -> None:

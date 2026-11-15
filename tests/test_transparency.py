@@ -60,8 +60,8 @@ def _rebuild_index(bin_path: Path, data_dir: Path) -> subprocess.CompletedProces
 def _audit(bin_path: Path, data_dir: Path) -> None:
     """Exactly one live audit: boot a server on the store, wait for its boot
     audit to commit the churn as a new link, and stop it before any later sweep
-    could re-commit a tamper. A disk store has no lease, so it audits even with
-    the fixture's server still running."""
+    could re-commit a tamper. Nothing else may be serving the store: a data
+    dir takes one writer."""
     before = len(_chain_links(data_dir))
     with _serve(bin_path, data_dir, extra_args=[]):
         _wait_links(data_dir, at_least=before + 1)
@@ -129,6 +129,20 @@ def _serve(bin_path: Path, data_dir: Path, extra_args: list[str]):
             kill_process_tree(proc)
 
 
+def _new_store(tmp_path: Path) -> Path:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    return data_dir
+
+
+def _plant(bin_path: Path, data_dir: Path, wheel: Path) -> None:
+    """Upload through a short-lived server that audits nothing, so the chain
+    only moves when a test calls `_audit`. A data dir takes one server at a
+    time, so nothing else may be serving it."""
+    with _serve(bin_path, data_dir, extra_args=["--transparency", "false"]) as server:
+        _upload(server, wheel)
+
+
 def _upload(server, wheel: Path) -> None:
     upload_legacy(server["legacy"], wheel, username=server["user"], password=server["password"])
     wait_for_file_in_index(server["simple"], _pkg_from_wheel(wheel), wheel.name)
@@ -141,15 +155,15 @@ def _pkg_from_wheel(wheel: Path) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def test_verify_chain_passes_after_an_audit(disk_server, pypiron_bin, tmp_path):
+def test_verify_chain_passes_after_an_audit(pypiron_bin, tmp_path):
     """Upload, run one leader audit, verify-chain exits 0."""
-    server = disk_server
+    data_dir = _new_store(tmp_path)
     wheel = make_wheel("transchecka", "1.0.0", tmp_path)
-    _upload(server, wheel)
+    _plant(pypiron_bin, data_dir, wheel)
 
-    _audit(pypiron_bin, server["data_dir"])
+    _audit(pypiron_bin, data_dir)
 
-    cp = _verify_chain(pypiron_bin, server["data_dir"])
+    cp = _verify_chain(pypiron_bin, data_dir)
     assert cp.returncode == 0, f"expected valid exit 0:\n{cp.stdout}{cp.stderr}"
 
 
@@ -182,18 +196,18 @@ def test_no_chain_exits_0(pypiron_bin, tmp_path):
     assert "no chain" in cp.stdout, cp.stdout
 
 
-def test_consistent_artifact_rewrite_is_caught(disk_server, pypiron_bin, tmp_path):
+def test_consistent_artifact_rewrite_is_caught(pypiron_bin, tmp_path):
     """The whole point: an attacker rewrites the artifact bytes AND its sidecar
     sha256 together — consistent, so every check that trusts the sidecar passes.
     The chain committed the original sha, so verify-chain names the file and
     exits 1."""
-    server = disk_server
+    data_dir = _new_store(tmp_path)
     wheel = make_wheel("transtampa", "2.0.0", tmp_path)
-    _upload(server, wheel)
-    _audit(pypiron_bin, server["data_dir"])
-    assert _verify_chain(pypiron_bin, server["data_dir"]).returncode == 0
+    _plant(pypiron_bin, data_dir, wheel)
+    _audit(pypiron_bin, data_dir)
+    assert _verify_chain(pypiron_bin, data_dir).returncode == 0
 
-    artifact, sidecar = _artifact_and_sidecar(server["data_dir"], _pkg_from_wheel(wheel))
+    artifact, sidecar = _artifact_and_sidecar(data_dir, _pkg_from_wheel(wheel))
     # Rewrite the body and rewrite the sidecar's sha256 + size to match: a tamper
     # that is internally consistent and defeats a plain sidecar check.
     tampered = artifact.read_bytes() + b"malicious-payload"
@@ -203,14 +217,14 @@ def test_consistent_artifact_rewrite_is_caught(disk_server, pypiron_bin, tmp_pat
     meta["size"] = len(tampered)
     sidecar.write_text(json.dumps(meta))
 
-    cp = _verify_chain(pypiron_bin, server["data_dir"])
+    cp = _verify_chain(pypiron_bin, data_dir)
     assert cp.returncode == 1, f"tamper must be caught (exit 1):\n{cp.stdout}{cp.stderr}"
     assert "hash-changed" in cp.stdout, cp.stdout
     assert artifact.name in cp.stdout, cp.stdout
 
 
 def test_in_chain_fingerprint_change_is_a_reviewable_finding_not_a_default_fault(
-    disk_server, pypiron_bin, tmp_path
+    pypiron_bin, tmp_path
 ):
     """F37: a filename re-committed under new bytes — the shape a legitimate
     mirror->private supersede AND a forged re-commit both produce — must surface as
@@ -227,12 +241,12 @@ def test_in_chain_fingerprint_change_is_a_reviewable_finding_not_a_default_fault
     line and exited 0 with nothing on stdout and no count. GREEN: a
     `fingerprint-changed` row and a `fingerprint-change(s)` count on stdout.
     """
-    server = disk_server
+    data_dir = _new_store(tmp_path)
     wheel = make_wheel("transfingera", "1.0.0", tmp_path)
-    _upload(server, wheel)
-    _audit(pypiron_bin, server["data_dir"])
+    _plant(pypiron_bin, data_dir, wheel)
+    _audit(pypiron_bin, data_dir)
 
-    artifact, sidecar = _artifact_and_sidecar(server["data_dir"], _pkg_from_wheel(wheel))
+    artifact, sidecar = _artifact_and_sidecar(data_dir, _pkg_from_wheel(wheel))
     old_sha = json.loads(sidecar.read_text())["sha256"]
 
     # A consistent rewrite: new bytes + a sidecar sha that matches them, so nothing
@@ -247,11 +261,11 @@ def test_in_chain_fingerprint_change_is_a_reviewable_finding_not_a_default_fault
 
     # Re-audit: the chain now commits the same filename under the new sha at a later
     # seq, so both shas live in the chain.
-    _audit(pypiron_bin, server["data_dir"])
-    assert len(_chain_links(server["data_dir"])) >= 2, "the re-audit must append a link"
+    _audit(pypiron_bin, data_dir)
+    assert len(_chain_links(data_dir)) >= 2, "the re-audit must append a link"
 
     # Default: reported + counted on stdout, but non-fatal (exit 0).
-    cp = _verify_chain(pypiron_bin, server["data_dir"])
+    cp = _verify_chain(pypiron_bin, data_dir)
     assert cp.returncode == 0, (
         f"a fingerprint change must be non-fatal by default:\n{cp.stdout}{cp.stderr}"
     )
@@ -264,26 +278,26 @@ def test_in_chain_fingerprint_change_is_a_reviewable_finding_not_a_default_fault
     assert "0 violation(s)" in cp.stdout, f"no genuine violation here:\n{cp.stdout}"
 
     # --strict promotes it to a hard failure for operators who want a CI gate.
-    cp_strict = _cli(pypiron_bin, "verify-chain", "--data-dir", str(server["data_dir"]), "--strict")
+    cp_strict = _cli(pypiron_bin, "verify-chain", "--data-dir", str(data_dir), "--strict")
     assert cp_strict.returncode == 1, f"--strict must fault:\n{cp_strict.stdout}{cp_strict.stderr}"
     assert "fingerprint-changed" in cp_strict.stdout, cp_strict.stdout
 
 
-def test_vanished_artifact_is_caught_but_a_real_delete_is_not(disk_server, pypiron_bin, tmp_path):
+def test_vanished_artifact_is_caught_but_a_real_delete_is_not(pypiron_bin, tmp_path):
     """An artifact + sidecar deleted straight off disk (no tombstone) is a
     violation; a delete through the API leaves a tombstone and, after the next
     audit, is clean."""
-    server = disk_server
+    data_dir = _new_store(tmp_path)
 
     # An out-of-band disk delete: no tombstone, no audit → "vanished".
     victim = make_wheel("transvanisha", "3.0.0", tmp_path)
-    _upload(server, victim)
-    _audit(pypiron_bin, server["data_dir"])
-    v_art, v_side = _artifact_and_sidecar(server["data_dir"], _pkg_from_wheel(victim))
+    _plant(pypiron_bin, data_dir, victim)
+    _audit(pypiron_bin, data_dir)
+    v_art, v_side = _artifact_and_sidecar(data_dir, _pkg_from_wheel(victim))
     v_art.unlink()
     v_side.unlink()
 
-    cp = _verify_chain(pypiron_bin, server["data_dir"])
+    cp = _verify_chain(pypiron_bin, data_dir)
     assert cp.returncode == 1, f"disk delete must be caught:\n{cp.stdout}{cp.stderr}"
     assert "vanished" in cp.stdout, cp.stdout
     assert victim.name in cp.stdout, cp.stdout
@@ -291,25 +305,26 @@ def test_vanished_artifact_is_caught_but_a_real_delete_is_not(disk_server, pypir
     # A legitimate API delete: tombstone written, then the audit re-commits the
     # package without the file → verify-chain is clean again.
     keep = make_wheel("transdeleteb", "4.0.0", tmp_path)
-    _upload(server, keep)
-    code, _, _ = http_request_auth(
-        "DELETE",
-        f"{server['base_url']}/files/{_pkg_from_wheel(keep)}/{keep.name}",
-        username=server["user"],
-        password=server["password"],
-    )
-    assert code == 204, code
+    with _serve(pypiron_bin, data_dir, extra_args=["--transparency", "false"]) as server:
+        _upload(server, keep)
+        code, _, _ = http_request_auth(
+            "DELETE",
+            f"{server['base_url']}/files/{_pkg_from_wheel(keep)}/{keep.name}",
+            username=server["user"],
+            password=server["password"],
+        )
+        assert code == 204, code
     # Re-run the audit so the chain reflects the delete.
-    _audit(pypiron_bin, server["data_dir"])
+    _audit(pypiron_bin, data_dir)
 
     # The vanished victim above still fails; verify only the legit-delete package
     # in isolation by rebuilding a clean store would be overkill — instead assert
     # the deleted file is NOT among the violations named.
-    cp = _verify_chain(pypiron_bin, server["data_dir"])
+    cp = _verify_chain(pypiron_bin, data_dir)
     assert keep.name not in cp.stdout, f"a tombstoned delete must not be a violation:\n{cp.stdout}"
 
 
-def test_a_demoted_mirror_record_is_not_a_vanish(disk_server, pypiron_bin, tmp_path):
+def test_a_demoted_mirror_record_is_not_a_vanish(pypiron_bin, tmp_path):
     """A settled mirror→private supersede drops the demoted record and leaves only
     its `.mirror-quarantined` fence standing. The chain keeps committing the
     withdrawn filename until the next audit, so verify-chain must read that fence
@@ -324,15 +339,15 @@ def test_a_demoted_mirror_record_is_not_a_vanish(disk_server, pypiron_bin, tmp_p
     test_multibucket.py; what is pinned here is verify-chain's verdict on the
     state it leaves behind.
     """
-    server = disk_server
+    data_dir = _new_store(tmp_path)
     wheel = make_wheel("transdemota", "5.0.0", tmp_path)
-    _upload(server, wheel)
-    _audit(pypiron_bin, server["data_dir"])
+    _plant(pypiron_bin, data_dir, wheel)
+    _audit(pypiron_bin, data_dir)
 
     # Snapshot the audited store: everything below is offline, so the chain
     # cannot silently re-commit the package and pass the test vacuously.
     store = tmp_path / "demoted-store"
-    shutil.copytree(server["data_dir"], store)
+    shutil.copytree(data_dir, store)
     assert _verify_chain(pypiron_bin, store).returncode == 0
 
     artifact, sidecar = _artifact_and_sidecar(store, _pkg_from_wheel(wheel))
@@ -357,19 +372,20 @@ def test_chain_appends_on_churn(disk_server_fast_reconcile, pypiron_bin, tmp_pat
     """Two audits with an upload between: the chain grows, links are append-only
     and gapless (seq 0, 1, ...)."""
     server = disk_server_fast_reconcile
+    data_dir = server["data_dir"]
 
     _upload(server, make_wheel("transchurna", "1.0.0", tmp_path))
-    _wait_links(server["data_dir"], at_least=1)
-    first = _chain_links(server["data_dir"])
+    _wait_links(data_dir, at_least=1)
+    first = _chain_links(data_dir)
 
     _upload(server, make_wheel("transchurnb", "1.0.0", tmp_path))
-    _wait_links(server["data_dir"], at_least=len(first) + 1)
+    _wait_links(data_dir, at_least=len(first) + 1)
 
-    links = _chain_links(server["data_dir"])
+    links = _chain_links(data_dir)
     seqs = [int(p.stem) for p in links]
     assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), f"non-gapless chain: {seqs}"
     assert seqs[0] == 0, f"chain must start at seq 0: {seqs}"
-    assert _verify_chain(pypiron_bin, server["data_dir"]).returncode == 0
+    assert _verify_chain(pypiron_bin, data_dir).returncode == 0
 
 
 def _wait_deferrals(base_url: str, at_least: int, timeout: float = 20.0) -> None:

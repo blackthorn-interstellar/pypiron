@@ -596,6 +596,10 @@ pub(crate) struct FingerprintChange {
     pub from_seq: u64,
     /// Seq the new sha was committed at.
     pub to_seq: u64,
+    /// When each of those links was written (its `created`), so the operator
+    /// can match a change to the migration they remember by date.
+    pub from_created: String,
+    pub to_created: String,
 }
 
 /// Every in-chain fingerprint change across `links`, oldest first (an accumulate-only
@@ -609,29 +613,31 @@ pub(crate) struct FingerprintChange {
 /// Returning the changes (rather than the old buried `eprintln!`) is what lets
 /// [`run_verify_chain`] report and count them as first-class findings.
 fn in_chain_sha_changes(links: &[(u64, Vec<u8>, ChainLink)]) -> Vec<FingerprintChange> {
-    // pkg → filename → (last committed sha, the seq it was committed at). PERMANENT:
+    // pkg → filename → (last committed sha, the seq and time it was committed at). PERMANENT:
     // replay forgets a file the moment a checkpoint omits it (or empties the package
     // map), but change-detection must not — else an omit-then-reintroduce re-blesses
     // tampered bytes with no finding. History only ever accumulates; nothing removes.
-    let mut history: BTreeMap<String, BTreeMap<String, (String, u64)>> = BTreeMap::new();
+    let mut history: BTreeMap<String, BTreeMap<String, (&str, u64, &str)>> = BTreeMap::new();
     let mut changes = Vec::new();
     for (seq, _, link) in links {
         for (pkg, files) in &link.packages {
             let seen = history.entry(pkg.clone()).or_default();
             for (filename, sha) in files {
-                if let Some((old_sha, from_seq)) = seen.get(filename) {
+                if let Some(&(old_sha, from_seq, from_created)) = seen.get(filename) {
                     if old_sha != sha {
                         changes.push(FingerprintChange {
                             package: pkg.clone(),
                             filename: filename.clone(),
-                            old_sha: old_sha.clone(),
+                            old_sha: old_sha.to_string(),
                             new_sha: sha.clone(),
-                            from_seq: *from_seq,
+                            from_seq,
                             to_seq: *seq,
+                            from_created: from_created.to_string(),
+                            to_created: link.created.clone(),
                         });
                     }
                 }
-                seen.insert(filename.clone(), (sha.clone(), *seq));
+                seen.insert(filename.clone(), (sha, *seq, &link.created));
             }
         }
     }
@@ -916,8 +922,15 @@ fn print_fingerprint_changes(changes: &[FingerprintChange], strict: bool) {
     );
     for c in changes {
         println!(
-            "fingerprint-changed\t{}\t{}\t{} -> {} (seq {} -> {})",
-            c.package, c.filename, c.old_sha, c.new_sha, c.from_seq, c.to_seq
+            "fingerprint-changed\t{}\t{}\t{} -> {} (seq {} at {} -> seq {} at {})",
+            c.package,
+            c.filename,
+            c.old_sha,
+            c.new_sha,
+            c.from_seq,
+            c.from_created,
+            c.to_seq,
+            c.to_created
         );
     }
 }
@@ -1559,6 +1572,7 @@ mod tests {
         });
         let b1 = link_bytes(&l1).unwrap();
 
+        let (l0c, l1c) = (l0.created.clone(), l1.created.clone());
         let changes = in_chain_sha_changes(&[(0, b0, l0), (1, b1, l1)]);
         assert_eq!(changes.len(), 1, "the re-commit must be reported once");
         let c = &changes[0];
@@ -1568,6 +1582,7 @@ mod tests {
         assert_eq!(c.new_sha, "pppp");
         assert_eq!(c.from_seq, 0, "old sha was committed at seq 0");
         assert_eq!(c.to_seq, 1, "new sha lands at seq 1");
+        assert_eq!((&c.from_created, &c.to_created), (&l0c, &l1c));
     }
 
     /// A chain that only ever *adds* files (never re-commits an existing filename

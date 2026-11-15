@@ -88,6 +88,8 @@ def disk_node(bin_path: Path, data_dir: Path, log_path: Path) -> Iterator[Dict]:
     env = os.environ.copy()
     env.setdefault("RUST_LOG", "info,pypiron=debug")
     env.setdefault("PYPIRON_ADVISORY_FEED", "")
+    # Disk nodes sharing a directory stand in for a cloud fleet here.
+    env["PYPIRON_TEST_SHARED_DATA_DIR"] = "1"
     with open(log_path, "w") as log_file:
         proc = subprocess.Popen(args, env=env, stdout=log_file, stderr=subprocess.STDOUT)
         try:

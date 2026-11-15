@@ -348,7 +348,7 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
                     Some(handle) => matches!(
                         timeout(
                             BUCKET_HEALTH_IO_TIMEOUT,
-                            crate::format::verify_format(
+                            crate::format::reverify_format(
                                 std::slice::from_ref(handle),
                                 topology_availability_error,
                             ),

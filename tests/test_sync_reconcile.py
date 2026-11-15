@@ -636,3 +636,59 @@ def test_quarantine_status_propagates_without_mass_removal(source_dest, pypiron_
     # quarantine's empty listing — its sidecar still reads not-yanked.
     sidecar = json.loads((dest["data_dir"] / "packages" / pkg / f"{w1.name}.meta.json").read_text())
     assert sidecar["yanked"] is False
+
+
+def test_a_file_deleted_on_the_dest_is_refilled_by_the_next_run(source_dest, pypiron_bin, tmp_path):
+    """An unchanged upstream (304) is only a reason to skip while the destination
+    still holds what the last run left there. A mirrored file an admin deleted
+    comes back on the next ordinary run, without `--full`."""
+    source, dest = source_dest["source"], source_dest["dest"]
+    lists = _seeded(source, tmp_path, "refill")
+    rc, out, err = _run_sync(pypiron_bin, source, dest, lists["refill"])
+    assert rc == 0, out + err
+    (filename,) = _dest_filenames(source, "refill")
+    wait_for_file_in_index(dest["simple"], "refill", filename)
+
+    code, _, _ = http_request_auth(
+        "DELETE", f"{dest['base_url']}/files/refill/{filename}", **_admin(dest)
+    )
+    assert code == 204
+
+    rc, out, err = _run_sync(pypiron_bin, source, dest, lists["refill"])
+    assert rc == 0, out + err
+    assert f"uploading {filename}" in out + err, out + err
+    wait_for_file_in_index(dest["simple"], "refill", filename)
+
+    # Whole again, so the shortcut is back.
+    rc, out, err = _run_sync(pypiron_bin, source, dest, lists["refill"])
+    assert rc == 0, out + err
+    assert "upstream unchanged since last sync (304)" in out + err, out + err
+
+
+def test_different_bytes_under_a_mirrored_filename_fail_the_sync(
+    source_dest, pypiron_bin, tmp_path
+):
+    """The destination never overwrites a file, so a source that now serves
+    other bytes under a name the destination already holds cannot be mirrored.
+    That is a failed package named in the summary, not "already present"."""
+    source, dest = source_dest["source"], source_dest["dest"]
+    pkg = "samenameotherbytes"
+    (tmp_path / "src").mkdir()
+    (tmp_path / "dst").mkdir()
+    theirs = make_wheel(pkg, "1.0", tmp_path / "src")
+    ours = make_wheel(pkg, "1.0", tmp_path / "dst", description="not the same wheel")
+    assert theirs.name == ours.name and theirs.read_bytes() != ours.read_bytes()
+    upload_legacy(source["legacy"], theirs, **_admin(source))
+    upload_legacy(dest["legacy"], ours, **_admin(dest))
+    wait_for_file_in_index(source["simple"], pkg, theirs.name)
+    wait_for_file_in_index(dest["simple"], pkg, ours.name)
+    pkg_list = tmp_path / "packages.txt"
+    pkg_list.write_text(f"{pkg}\n")
+
+    rc, out, err = _run_sync(pypiron_bin, source, dest, pkg_list, "--as-private")
+    combined = out + err
+    assert rc != 0, combined
+    assert "the destination holds different bytes under this filename" in combined, combined
+    assert "1 pkgs failed" in combined, combined
+    assert f"1 package(s) failed to sync: {pkg}" in combined, combined
+    assert (dest["data_dir"] / "packages" / pkg / ours.name).read_bytes() == ours.read_bytes()

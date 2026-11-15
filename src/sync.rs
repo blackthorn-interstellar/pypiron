@@ -1523,6 +1523,26 @@ struct CursorEntry {
     /// so this outlives a config change. Absent = never read; that forces a 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deps: Option<DepsMemo>,
+    /// [`dest_tag`] of the files the destination held when this cursor was
+    /// written. A 304 only says upstream is unchanged; this is what notices the
+    /// destination losing a file since (an admin delete, a restored backup), so
+    /// the ETag is replayed only while the destination still lists that set.
+    /// `None` = the destination has no `/sync/local-index` to ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dest: Option<String>,
+}
+
+/// A fingerprint of the set of filenames a destination lists for a project.
+fn dest_tag<'a>(filenames: impl IntoIterator<Item = &'a str>) -> String {
+    let names: std::collections::BTreeSet<&str> = filenames.into_iter().collect();
+    let mut h = Sha256::new();
+    for name in names {
+        h.update(name.as_bytes());
+        h.update([0]);
+    }
+    let mut tag = format!("{:x}", h.finalize());
+    tag.truncate(16);
+    tag
 }
 
 /// project name -> its cursor.
@@ -1539,7 +1559,8 @@ fn config_key(resolved: &Resolved, job: &Job) -> String {
     // Bump when the *meaning* of a filter changes, so cursors keyed on the old
     // semantics re-fetch instead of 304-skipping files they now select. v2: tag
     // excludes need every tag on an axis to match; tag filters never gate sdists.
-    h.update(b"filters-v2\0");
+    // v3: a tag filter's `*` is anchored (it matches the whole tag).
+    h.update(b"filters-v3\0");
     h.update(resolved.src_base.as_bytes());
     h.update([0]);
     h.update([match resolved.source_kind {
@@ -2014,7 +2035,11 @@ struct Progress {
     legacy_skipped: AtomicU64,
     /// Releases whose dependencies couldn't be read: no metadata file.
     no_metadata: AtomicU64,
+    /// Selected files the cooldown could not place in time (no upload-time).
+    undated: AtomicU64,
     errors: AtomicU64,
+    /// Packages that failed outright; `errors` counts files only.
+    pkgs_failed: AtomicU64,
     /// Signalled when the run is over so the ticker stops immediately instead of
     /// sleeping out its interval.
     done: tokio::sync::Notify,
@@ -2033,6 +2058,8 @@ impl Progress {
             skipped: AtomicU64::new(0),
             legacy_skipped: AtomicU64::new(0),
             no_metadata: AtomicU64::new(0),
+            undated: AtomicU64::new(0),
+            pkgs_failed: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             done: tokio::sync::Notify::new(),
         }
@@ -2053,6 +2080,9 @@ impl Progress {
     fn no_metadata(&self) {
         self.no_metadata.fetch_add(1, Ordering::Relaxed);
     }
+    fn undated(&self) {
+        self.undated.fetch_add(1, Ordering::Relaxed);
+    }
     fn add_packages(&self, n: usize) {
         self.pkgs_total.fetch_add(n, Ordering::Relaxed);
     }
@@ -2071,6 +2101,9 @@ impl Progress {
     }
     fn package_done(&self) {
         self.pkgs_done.fetch_add(1, Ordering::Relaxed);
+    }
+    fn package_failed(&self) {
+        self.pkgs_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The live status line; `final_` swaps the running prefix for a summary.
@@ -2099,8 +2132,19 @@ impl Progress {
                 0 => String::new(),
                 n => format!(" · {} releases without dependency metadata", fmt_count(n)),
             };
+            let undated = match self.undated.load(Ordering::Relaxed) {
+                0 => String::new(),
+                n => format!(
+                    " · {} files with no upload time, not held by the cooldown",
+                    fmt_count(n)
+                ),
+            };
+            let failed = match self.pkgs_failed.load(Ordering::Relaxed) {
+                0 => String::new(),
+                n => format!(" · {} pkgs failed", fmt_count(n)),
+            };
             return format!(
-                "sync done: {pkgs_done}/{pkgs_total} pkgs · {} files · {} in {} (avg {}/s) · {} already present{legacy}{no_metadata} · {errors} errors",
+                "sync done: {pkgs_done}/{pkgs_total} pkgs · {} files · {} in {} (avg {}/s) · {} already present{legacy}{no_metadata}{undated} · {errors} errors{failed}",
                 fmt_count(files_done),
                 human_bytes(bytes_done),
                 human_dur(el),
@@ -2368,7 +2412,7 @@ pub async fn run_sync(
     let mut done: HashSet<(String, Want)> = HashSet::new();
     let progress = Arc::new(Progress::new(0));
     let ticker = (!args.no_progress).then(|| spawn_progress(progress.clone()));
-    let mut failures = 0usize;
+    let mut failures: Vec<String> = Vec::new();
     let mut refreshed = CursorUpdates::new();
     loop {
         let jobs = deps::pending(
@@ -2403,7 +2447,8 @@ pub async fn run_sync(
                 Ok(outcome) => finished.push((job.name.clone(), outcome)),
                 Err(e) => {
                     error!(package=%job.name, error=?e, "package sync failed");
-                    failures += 1;
+                    progress.package_failed();
+                    failures.push(job.name.clone());
                     failed.push(job.name.clone());
                 }
             }
@@ -2442,8 +2487,15 @@ pub async fn run_sync(
         eprintln!("(--list-legacy-skips names the skipped non-PEP-440 files)");
     }
 
-    if failures > 0 {
-        bail!("{failures} package(s) failed to sync");
+    if !failures.is_empty() {
+        // Named here, after the summary: mid-run they are single lines among
+        // thousands, and these are what the operator has to retry.
+        failures.sort();
+        bail!(
+            "{} package(s) failed to sync: {}",
+            failures.len(),
+            failures.join(", ")
+        );
     }
     Ok(())
 }
@@ -2484,6 +2536,14 @@ async fn sync_one_package(
         });
     }
 
+    // The destination's own index, read first: a 304 from upstream is only a
+    // reason to skip while the destination still holds what the cursor saw.
+    let local_fetch = fetch_local_index(client, resolved, pkg).await;
+    let dest_held = match &local_fetch {
+        Ok(Some((local, _))) => Some(dest_tag(local.files.iter().map(|f| f.filename.as_str()))),
+        _ => None,
+    };
+
     // Conditional fetch: replay last run's ETag (unless its config differs, or
     // this is a dry run that wants the full picture). A 304 means nothing
     // changed upstream — no files to add, nothing to reconcile — so skip.
@@ -2495,6 +2555,9 @@ async fn sync_one_package(
             // The config gate MUST come first: only when the run config is
             // unchanged is the prior ETag (and its watermark) meaningful.
             .filter(|c| c.config == cfg_key)
+            // Destination gate: a file the destination lost since (an admin
+            // delete, a restored backup) is a gap no upstream ETag can see.
+            .filter(|c| c.dest == dest_held)
             // Watermark gate: a relative `--exclude-newer` hashes stably (so the
             // config matches run to run), so the cursor itself must notice when a
             // held-back file ages in. Replay the ETag only while the *current*
@@ -2599,7 +2662,7 @@ async fn sync_one_package(
     // stripped or blanked it, or a newer pypiron naming a state this build
     // doesn't know. That case is *not* the same as `Some(Unclaimed)`, and the
     // skip below is what makes the difference matter.
-    let (local, dest_origin) = match fetch_local_index(client, resolved, pkg).await {
+    let (local, dest_origin) = match local_fetch {
         Ok(Some((local, dest_origin))) => (Some(local), dest_origin),
         Ok(None) => (None, None),
         Err(e) => {
@@ -2659,6 +2722,42 @@ async fn sync_one_package(
         local.as_ref()
     };
 
+    // A file the destination holds under the same name with a different sha256
+    // is not "already mirrored": the source replaced its bytes (pypicloud,
+    // devpi and Artifactory allow that) and the destination, which never
+    // overwrites, still serves the old ones. Both digests are in hand; fail the
+    // package instead of counting a mirror that differs from its source as done.
+    let selected: Vec<Selected> = match &local {
+        Some(local) => {
+            let held: HashMap<&str, &str> = local
+                .files
+                .iter()
+                .filter_map(|f| Some((f.filename.as_str(), f.sha256()?)))
+                .collect();
+            selected
+                .into_iter()
+                .filter(|s| {
+                    let name = s.file.filename.as_str();
+                    match (held.get(name), s.file.sha256()) {
+                        (Some(have), Some(want)) if !have.eq_ignore_ascii_case(want) => {
+                            error!(
+                                package=%pkg,
+                                "{name}: the destination holds different bytes under this \
+                                 filename (sha256 {have}, source has {want}); it is never \
+                                 overwritten — delete it on the destination to take the source's"
+                            );
+                            progress.file_err();
+                            errors += 1;
+                            false
+                        }
+                        _ => true,
+                    }
+                })
+                .collect()
+        }
+        None => selected,
+    };
+
     // Skip files the destination already holds: re-uploading one only earns a
     // 409 after a wasted download. The server keys that 409 on the filename (the
     // storage key), so a filename match is exactly "already present".
@@ -2702,25 +2801,37 @@ async fn sync_one_package(
     selected.sort_by_key(|s| std::cmp::Reverse(s.file.size.unwrap_or(0)));
     // Sized to the global pool, so one big package can fill every free slot;
     // `file_slots` inside `upload_via_http` is the actual bound.
-    let results: Vec<Result<bool>> = stream::iter(selected)
+    let results: Vec<(String, Result<bool>)> = stream::iter(selected)
         .map(|s| async move {
             let r = upload_via_http(client, resolved, endpoint, pkg, &s, progress).await;
             match &r {
                 Ok(_) => progress.file_done(),
                 Err(_) => progress.file_err(),
             }
-            r
+            (s.file.filename, r)
         })
         .buffer_unordered(resolved.concurrency)
         .collect()
         .await;
 
-    for r in &results {
+    for (_, r) in &results {
         if let Err(e) = r {
             error!(package=%pkg, error=?e, "file failed");
             errors += 1;
         }
     }
+    // What the destination lists once this run's uploads are indexed: what it
+    // listed before plus what landed. A file answered "already exists" is left
+    // out — were it listed, it would have been skipped above.
+    let dest = local.as_ref().map(|local| {
+        dest_tag(
+            local.files.iter().map(|f| f.filename.as_str()).chain(
+                results
+                    .iter()
+                    .filter_map(|(name, r)| matches!(r, Ok(true)).then_some(name.as_str())),
+            ),
+        )
+    });
 
     // Upstream's authoritative PEP 792 verdict for this run. A status we couldn't
     // parse is NOT a verdict — it is neither of these, and nothing is relayed for
@@ -2816,6 +2927,7 @@ async fn sync_one_package(
             serial: last_serial,
             next_eligible_at,
             deps,
+            dest,
         })
     };
     Ok(PackageOutcome {
@@ -3174,6 +3286,9 @@ fn select_from_index(
                     })
                 });
         if matches_mirror_fix(&file, &resolved.mirror, security_fix) {
+            if cooldown_blind(&file, &resolved.mirror) {
+                progress.undated();
+            }
             file.url = resolve(&file.url);
             file.provenance = file.provenance.as_deref().map(resolve);
             selected.push(Selected { version, file });
@@ -3683,6 +3798,14 @@ pub(crate) fn uploaded_at(file: &SimpleFile) -> Option<OffsetDateTime> {
         .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())
 }
 
+/// Whether the dependency cooldown is on but cannot act on `file`: its listing
+/// carries no parseable upload-time, so [`matches_mirror`] keeps it however new
+/// it is. Callers count these — an upstream that omits PEP 700 upload times
+/// turns the cooldown off without anyone being told.
+pub(crate) fn cooldown_blind(file: &SimpleFile, m: &ResolvedMirror) -> bool {
+    m.exclude_newer.is_some() && uploaded_at(file).is_none()
+}
+
 /// [`matches_mirror`] for a file that may be an advisory-named `security_fix`.
 pub(crate) fn matches_mirror_fix(
     file: &SimpleFile,
@@ -3913,31 +4036,11 @@ fn tokens_match_any(tokens: &[String], filters: &[String]) -> bool {
     false
 }
 
-/// Supports exact match or glob-like '*' anywhere in the filter (matches ordered substrings).
+/// `*` matches any run of characters and the filter must match the whole tag —
+/// the same anchored wildcard private-name patterns use, so `linux_*` is
+/// `linux_x86_64` and never `manylinux_2_17_x86_64`.
 fn tag_matches(tag: &str, filter: &str) -> bool {
-    if filter == "*" {
-        return true;
-    }
-    if !filter.contains('*') {
-        return tag == filter;
-    }
-    glob_like_contains(tag, filter)
-}
-
-/// Simple glob-like matching: '*' matches any substring, parts must appear in order.
-fn glob_like_contains(haystack: &str, pattern: &str) -> bool {
-    let mut rest = haystack;
-    for part in pattern.split('*') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(idx) = rest.find(part) {
-            rest = &rest[idx + part.len()..];
-        } else {
-            return false;
-        }
-    }
-    true
+    crate::names::wildcard_match(tag.as_bytes(), filter.as_bytes())
 }
 
 /// True if every one of a wheel's platform tags is Windows. Wheel platform tags are a fixed
@@ -4073,6 +4176,7 @@ mod tests {
             serial: None,
             next_eligible_at: None,
             deps: None,
+            dest: None,
         };
         let updates = CursorUpdates::from([
             ("updated".to_string(), Some(entry)),
@@ -4495,6 +4599,34 @@ mod tests {
             &by_abi
         ));
         assert!(matches_mirror(&named_file("foo-1.0.tar.gz"), &by_abi));
+    }
+
+    #[test]
+    fn tag_filter_star_is_anchored_to_the_whole_tag() {
+        let manylinux = named_file("foo-1.0-cp311-cp311-manylinux_2_17_x86_64.whl");
+        let bare_linux = named_file("foo-1.0-cp311-cp311-linux_x86_64.whl");
+        let no_bare_linux = ResolvedMirror {
+            exclude_platform_tag: vec!["linux_*".into()],
+            ..base_filter()
+        };
+        assert!(matches_mirror(&manylinux, &no_bare_linux));
+        assert!(!matches_mirror(&bare_linux, &no_bare_linux));
+        let no_linux = ResolvedMirror {
+            exclude_platform_tag: vec!["*linux*".into()],
+            ..base_filter()
+        };
+        assert!(!matches_mirror(&manylinux, &no_linux));
+        assert!(!matches_mirror(&bare_linux, &no_linux));
+    }
+
+    #[test]
+    fn dest_tag_tracks_the_filename_set_not_its_order() {
+        assert_eq!(
+            dest_tag(["b.whl", "a.whl"]),
+            dest_tag(["a.whl", "b.whl", "a.whl"])
+        );
+        assert_ne!(dest_tag(["a.whl", "b.whl"]), dest_tag(["a.whl"]));
+        assert_ne!(dest_tag(["ab", "c"]), dest_tag(["a", "bc"]));
     }
 
     #[test]

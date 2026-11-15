@@ -2,10 +2,11 @@
 //! fresh tree is format 1 and carries no stamp. A future format bump ships the
 //! new number in `_format/stamp.json`, and this gate makes an older binary
 //! refuse to start against a newer tree instead of writing format-N-1 shapes
-//! into it. Read-only and startup-only: nothing here ever writes the stamp (the
-//! stamp-creation and CAS-bump tooling arrives with format 2), and the gate is
-//! wired at every write-open boundary — serve startup and the headless
-//! maintenance commands — never on a read-only path.
+//! into it. Nothing here ever writes the stamp (the stamp-creation and CAS-bump
+//! tooling arrives with format 2), and the gate is wired at every write-open
+//! boundary — serve startup and the headless maintenance commands — never on a
+//! read-only path. Being the one place every writer passes, it also probes that
+//! the store enforces conditional writes.
 //!
 //! See dev/DESIGN.md for the bump policy the format number obeys.
 
@@ -13,7 +14,7 @@ use anyhow::{bail, Context as _, Result};
 use tracing::warn;
 
 use crate::buckets::{bounded_topology_io, BucketHandle};
-use crate::storage::{is_not_found, Storage};
+use crate::storage::{conditional_writes_enforced, is_not_found, Storage};
 
 /// Storage key of the format stamp. Absent means format 1 — a permanent rule,
 /// never written while the tree is at format 1.
@@ -65,15 +66,30 @@ pub async fn verify_format<F>(handles: &[BucketHandle], is_availability: F) -> R
 where
     F: Fn(usize, &anyhow::Error) -> bool,
 {
+    gate(handles, is_availability, true).await
+}
+
+/// [`verify_format`] without the conditional-write probe, for re-gating a
+/// bucket that healed mid-run: that check runs under the one-second
+/// bucket-health bound, which six round-trips to a distant bucket would never
+/// meet. Whether a store enforces preconditions does not change while it is
+/// away; startup is where it is probed.
+pub async fn reverify_format<F>(handles: &[BucketHandle], is_availability: F) -> Result<Vec<usize>>
+where
+    F: Fn(usize, &anyhow::Error) -> bool,
+{
+    gate(handles, is_availability, false).await
+}
+
+async fn gate<F>(handles: &[BucketHandle], is_availability: F, probe: bool) -> Result<Vec<usize>>
+where
+    F: Fn(usize, &anyhow::Error) -> bool,
+{
     let mut cleared = 0usize;
     let mut skipped: Vec<usize> = Vec::new();
     for (index, handle) in handles.iter().enumerate() {
-        let bytes = match read_stamp(handle.storage.as_ref()).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                cleared += 1;
-                continue;
-            }
+        let stamp = match read_stamp(handle.storage.as_ref()).await {
+            Ok(stamp) => stamp,
             Err(error) if is_availability(index, &error) => {
                 warn!(bucket=%handle.name, error=%error, "bucket unavailable during storage-format check; skipping");
                 skipped.push(index);
@@ -87,13 +103,21 @@ where
         };
         // A stamp is written atomically on every backend, so a byte that will
         // not parse is foreign interference, never a torn write we may recreate.
-        let stamp: FormatStamp = serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "corrupt storage format stamp {FORMAT_STAMP_KEY} in bucket '{}': remove the \
-                 object and restart; an absent stamp is valid and means format {CURRENT_FORMAT}",
-                handle.name
-            )
-        })?;
+        // An absent stamp is the valid format-1 state.
+        let stamp: FormatStamp = match stamp {
+            Some(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "corrupt storage format stamp {FORMAT_STAMP_KEY} in bucket '{}': remove \
+                     the object and restart; an absent stamp is valid and means format \
+                     {CURRENT_FORMAT}",
+                    handle.name
+                )
+            })?,
+            None => FormatStamp {
+                format: CURRENT_FORMAT,
+                writer: None,
+            },
+        };
         if stamp.format > CURRENT_FORMAT {
             let by = match &stamp.writer {
                 Some(writer) => format!(" (stamped by {writer})"),
@@ -106,6 +130,33 @@ where
                 handle.name,
                 stamp.format
             );
+        }
+        // The other thing a writer has to know before its first write: that the
+        // store enforces the preconditions immutability, origin claims and the
+        // leader lease rest on. A store that accepts `If-None-Match` / `If-Match`
+        // and ignores them answers 200 to every write, so nothing else would
+        // ever notice. Disk has no such headers; its guard is the data-dir lock.
+        if probe && handle.storage.supports_leases() {
+            match conditional_writes_enforced(handle.storage.as_ref()).await {
+                Ok(true) => {}
+                Ok(false) => bail!(
+                    "bucket '{}' does not honour conditional writes (If-None-Match / \
+                     If-Match): a write that had to lose was accepted. pypiron's immutability, \
+                     origin claims and leader lease all rest on those preconditions, so it will \
+                     not write to this store",
+                    handle.name
+                ),
+                Err(error) if is_availability(index, &error) => {
+                    warn!(bucket=%handle.name, error=%error, "bucket unavailable during conditional-write probe; skipping");
+                    skipped.push(index);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("probe conditional writes on bucket '{}'", handle.name)
+                    })
+                }
+            }
         }
         cleared += 1;
     }

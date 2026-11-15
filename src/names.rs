@@ -177,7 +177,7 @@ impl PrivatePattern {
 /// Anchored shell-style `*` matching over ASCII normalized package names.
 /// The greedy fallback is the standard linear wildcard matcher: a pattern must
 /// consume the whole name, so `acme-*` never matches `other-acme-tool`.
-fn wildcard_match(value: &[u8], pattern: &[u8]) -> bool {
+pub(crate) fn wildcard_match(value: &[u8], pattern: &[u8]) -> bool {
     let (mut value_i, mut pattern_i) = (0, 0);
     let (mut star_i, mut star_value_i) = (None, 0);
     while value_i < value.len() {

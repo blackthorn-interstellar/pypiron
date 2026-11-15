@@ -74,6 +74,9 @@ def _proxy(pypiron_bin, data_dir, upstream_base_url, *extra_args, env_extra=None
     env = os.environ.copy()
     env.setdefault("RUST_LOG", "info,pypiron=debug")
     env.setdefault("PYPIRON_ADVISORY_FEED", "")
+    # The rolling-restart test runs two proxies on one directory, standing in
+    # for a cloud fleet.
+    env["PYPIRON_TEST_SHARED_DATA_DIR"] = "1"
     if env_extra:
         env.update(env_extra)
     log_file = open(data_dir.parent / f"{data_dir.name}-proxy.log", "w")

@@ -109,7 +109,7 @@ These apply to every bucket of the same backend:
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `--s3-endpoint-url URL` | `PYPIRON_S3_ENDPOINT_URL` | none | S3-compatible endpoint (MinIO et al.); every `s3://` bucket. Set `AWS_DISABLE_BULK_DELETE=true` if the store lacks multi-object delete. |
+| `--s3-endpoint-url URL` | `PYPIRON_S3_ENDPOINT_URL` | none | S3-compatible endpoint (MinIO et al.); every `s3://` bucket. The store must enforce conditional writes (`If-None-Match`, `If-Match`); the server checks at startup and refuses one that ignores them. Set `AWS_DISABLE_BULK_DELETE=true` if the store lacks multi-object delete. |
 | `--s3-force-path-style` | `PYPIRON_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing; every `s3://` bucket. |
 | `--gcs-service-account-path PATH` | `PYPIRON_GCS_SERVICE_ACCOUNT_PATH` | none | GCS service-account JSON key. Enables presigned redirects. |
 | `--gcs-endpoint-url URL` | `PYPIRON_GCS_ENDPOINT_URL` | none | GCS local emulator or custom endpoint. |
@@ -486,7 +486,9 @@ Rules:
   metadata file of every wheel you keep, which PyPI provides for wheels. Old releases that
   only have an sdist are skipped, and `sync` counts them in its summary.
 - `include-format` accepts `wheel`, `sdist`, and `other`.
-- Tag filters match wheel tags and support `*`. They never drop sdists; use
+- Tag filters match wheel tags and support `*`. A filter must match the whole
+  tag: `linux_*` matches `linux_x86_64` but not `manylinux_2_17_x86_64`; write
+  `*linux*` for every Linux wheel. They never drop sdists; use
   `include-format = ["wheel"]` for a wheels-only mirror.
 - An exclude tag filter drops a wheel only when none of its tags survive. A
   universal2 macOS wheel stays under `exclude-platform-tag = ["macosx_*_x86_64"]`
@@ -609,7 +611,10 @@ set a new `--token-signing-key` on every server.
 | `pypiron origin release PACKAGE` | Release an empty package name for deliberate private/public repurposing — the only way to flip a mirror-owned name to private; there is no in-place reclaim. Every configured bucket must be reachable and empty for that package. Safe to run again: it releases only buckets still claimed, and succeeds when all are already released. |
 
 Maintenance commands use the same storage flags and `[serve]` configuration as
-the server. Like the server, `verify-index` and `rebuild-index` hide malware-blocked
+the server. A data directory takes one writer at a time: stop the server before
+running `rebuild-index` or `origin release` against its `--data-dir`, or the
+command refuses to start. `verify-index` and `verify-chain` only read and can
+run beside it. Buckets have no such limit. Like the server, `verify-index` and `rebuild-index` hide malware-blocked
 public files from listings, using the stored advisory snapshot; they read
 `--malware-block` and `--advisory-feed` from `PYPIRON_MALWARE_BLOCK`,
 `PYPIRON_ADVISORY_FEED`, or `[serve]`.

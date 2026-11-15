@@ -1409,7 +1409,7 @@ async fn run_serve(
     let metrics = Arc::new(metrics::Metrics::new());
     let raw_storages: Vec<Arc<dyn Storage>> = cli
         .storage
-        .build_all()
+        .build_all_exclusive()
         .await?
         .into_iter()
         .map(|s| {

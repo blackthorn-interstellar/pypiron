@@ -160,6 +160,10 @@ pub struct Metrics {
     /// the download. The request log shows these as 200s (the status went out
     /// before the body ran), so this counter is the only place they surface.
     pub proxy_stream_aborts: AtomicU64,
+    /// Files the proxy listed with the dependency cooldown on but no upstream
+    /// upload time to apply it to. Non-zero means the cooldown is not holding
+    /// those files back.
+    pub proxy_cooldown_undated_files: AtomicU64,
     /// Download-count segments the rollup deleted unsummed because their day
     /// was already totalled: a node flushed over a day late (lost counts), or a
     /// rollup crashed before its sweep (already counted).
@@ -562,6 +566,11 @@ impl Metrics {
                 "pypiron_proxy_stream_aborts_total",
                 "Streamed cold-miss downloads cut off mid-body after the 200.",
                 &self.proxy_stream_aborts,
+            ),
+            (
+                "pypiron_proxy_cooldown_undated_files_total",
+                "Files listed with the dependency cooldown on but no upstream upload time, so the cooldown could not hold them back.",
+                &self.proxy_cooldown_undated_files,
             ),
             (
                 "pypiron_counter_segments_discarded_total",

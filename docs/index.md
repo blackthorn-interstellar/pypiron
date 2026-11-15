@@ -207,7 +207,7 @@ docker run -p 8080:8080 -e PYPIRON_ADMIN_PASS='your-admin-password' ghcr.io/blac
     </tr>
     <tr>
       <td>AWS S3</td>
-      <td align="center"><abbr title="Plus any S3-compatible store (MinIO, R2, Ceph, …).">✅</abbr></td>
+      <td align="center"><abbr title="Plus any S3-compatible store that enforces conditional writes (MinIO, R2, Ceph, …).">✅</abbr></td>
       <td align="center">✅</td>
       <td align="center">—</td>
       <td align="center">✅</td>

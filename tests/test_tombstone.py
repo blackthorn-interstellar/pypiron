@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import make_wheel, upload_legacy, wait_for_file_in_index
+from .helpers import kill_process_tree, make_wheel, upload_legacy, wait_for_file_in_index
 
 pytestmark = pytest.mark.integration
 
@@ -54,6 +54,8 @@ def _strand_companions(server, tmp_path: Path, pkg: str) -> tuple[Path, list[Pat
     companions = [p for p in pkg_dir.iterdir() if p.name.startswith(wheel.name) and p != artifact]
     assert companions, f"upload must leave companions beside {wheel.name}"
     artifact.unlink()
+    # The sweep under test is `rebuild-index`, and a data dir takes one writer.
+    kill_process_tree(server["proc"])
     return artifact, companions
 
 

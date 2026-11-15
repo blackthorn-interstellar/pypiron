@@ -157,6 +157,7 @@ class _FaultHandler(http.server.BaseHTTPRequestHandler):
                         "upload-time": info["upload_time"],
                     }
                 ],
+                **({"project-status": info["status"]} if "status" in info else {}),
             }
         ).encode()
         self.send_response(200)
@@ -857,3 +858,28 @@ def test_concurrent_listing_misses_share_one_fetch(proxy_over_fault, tmp_path):
         t.join()
     assert all(r is not None and r[0] == 200 and filename in r[1].decode() for r in results)
     assert upstream.index_hits(pkg) == 1
+
+
+def test_an_unreadable_upstream_status_never_clears_a_stored_quarantine(proxy_over_fault, tmp_path):
+    """A `project-status` this build cannot parse (a future PEP 792 value,
+    another spelling, garbage) is no verdict. It used to read as "active", so
+    one such listing rewrote a stored quarantine and listed the files again."""
+    proxy, upstream = proxy_over_fault
+    pkg = "heldfreeze"
+    upstream.register(pkg, make_wheel(pkg, "1.0", tmp_path))
+    upstream.httpd.registry[pkg]["status"] = {"status": "Quarantined"}
+    stored = {"status": "quarantined", "pypiron-epoch": 1, "pypiron-origin": "mirror"}
+    marker = _pkg_dir(proxy, pkg) / ".project-status.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps(stored))
+
+    code, body, _ = http_get(
+        f"{proxy['base_url']}/simple/{pkg}/",
+        headers={"Accept": ACCEPT_PEP691},
+        timeout=FAULT_GET_TIMEOUT,
+    )
+    assert code == 200, body
+    doc = json.loads(body)
+    assert doc["project-status"]["status"] == "quarantined", doc
+    assert doc["files"] == [], doc
+    assert json.loads(marker.read_text()) == stored

@@ -86,6 +86,15 @@ impl Yanked {
             Yanked::Flag(b) => Yanked::Flag(*b),
         }
     }
+
+    /// Whether this stored state already answers a request for `desired`
+    /// (normalized): equal, or a bare yank asked of a file yanked with a
+    /// reason. A yank without a reason never erases one already recorded.
+    pub fn settles(&self, desired: &Yanked) -> bool {
+        let stored = self.normalized();
+        stored == *desired
+            || (*desired == Yanked::Flag(true) && matches!(stored, Yanked::Reason(_)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +264,18 @@ pub fn is_artifact(filename: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_yank_never_erases_a_recorded_reason() {
+        let reason = Yanked::Reason("CVE-1 use 1.1".into());
+        assert!(reason.settles(&Yanked::Flag(true)));
+        assert!(reason.settles(&reason));
+        assert!(!reason.settles(&Yanked::Flag(false)));
+        assert!(!reason.settles(&Yanked::Reason("other".into())));
+        assert!(!Yanked::Flag(true).settles(&reason));
+        assert!(!Yanked::Flag(false).settles(&Yanked::Flag(true)));
+        assert!(Yanked::Reason(" ".into()).settles(&Yanked::Flag(true)));
+    }
 
     #[test]
     fn every_companion_of_a_new_filename_fits_name_max() {

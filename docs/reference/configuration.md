@@ -703,9 +703,9 @@ pending repairs, not bytes.
 | `/audit.json` | admin | The same audit report as JSON. |
 | `/advisories/feed` | read (GET), admin (PUT) | Advisory snapshot: readers pull it (etag-conditioned); an admin pushes a delivered one. A zip that names no PyPI advisory (empty, or another ecosystem's export) is refused with 400 and the current snapshot stays. |
 | `/tokens` | read/uploader/admin, or open reader token | Mint install tokens. |
-| `/files/.../yank` | admin | Yank a file. `404` if there is no such file. `409` if the file exists but no index lists it: deleted, frozen, quarantined, or a cached upstream copy under a name that is now private. `409` also while a replication repair is rewriting the file's details, and `503` if storage could not be read; retry both. |
+| `/files/.../yank` | admin | `POST` yanks a file, with the body as the reason; `DELETE` un-yanks it. A yank with no reason keeps a reason already recorded. On a file that came from an upstream, the upstream's yank state replaces yours at the next sync or proxy refresh; to keep a mirrored release away from installs, exclude it or set the project status. `404` if there is no such file. `409` if the file exists but no index lists it: deleted, frozen, or a cached upstream copy under a name that is now private; the message says which. `409` also while a replication repair is rewriting the file's details, and `503` if storage could not be read; retry both. |
 | `DELETE /files/<pkg>/<file>` | admin | Delete a file. Refused for mirrored files — anything that came from an upstream, cached on demand or pulled by `sync` — when you run more than one bucket. |
-| `/project/<pkg>/status` | admin | Set project status. |
+| `/project/<pkg>/status` | admin | Set project status. The `200` body is empty, or a note when the name holds no files here: check it for a typo. |
 
 File deletion returns `204` after the artifact is removed. A storage or
 replication failure returns `503` or `500`, sometimes after the file is already

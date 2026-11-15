@@ -68,6 +68,10 @@ const LISTING_MAX_STALE: Duration = Duration::from_secs(3600);
 /// there are unbounded distinct normalized names, so without a cap a stream of
 /// nonexistent-package requests grows the map until OOM.
 const MAX_LISTINGS: usize = 8192;
+/// Byte budget for the same cache. A count alone bounds nothing: one listing of
+/// a heavily-released project is megabytes, held three times (parsed, HTML,
+/// JSON).
+const MAX_LISTING_BYTES: usize = 256 * 1024 * 1024;
 
 /// The yank reason a mirror project's cached files carry while upstream
 /// answers 404 for the whole project (often a malware takedown). Display only:
@@ -232,6 +236,15 @@ struct CacheEntry {
 impl CacheEntry {
     fn served(&self) -> Listing<Arc<Found>> {
         self.listing.clone()
+    }
+
+    /// Roughly the heap this entry pins: both rendered pages, plus the parsed
+    /// files, which carry the same strings as the JSON page.
+    fn weight(&self) -> usize {
+        match &self.listing {
+            Listing::Found(found) => found.html.body.len() + 2 * found.json.body.len(),
+            Listing::Missing | Listing::Unreachable => 0,
+        }
     }
 }
 
@@ -1934,10 +1947,8 @@ impl Proxy {
             }
         };
         let served = entry.served();
-        if map.len() >= MAX_LISTINGS && !map.contains_key(pkg) {
-            evict_listings(&mut map, now);
-        }
         map.insert(pkg.to_string(), entry);
+        evict_listings(&mut map, now, pkg);
         served
     }
 
@@ -2036,8 +2047,13 @@ impl Proxy {
     /// the local index — what answers once upstream is unreachable or the proxy
     /// is turned off — withdraws what upstream withdrew. The fill captures a
     /// yank only once; this is the same reconcile `pypiron sync` runs, upstream
-    /// authoritative both ways. Best-effort like the status persist: a failure
-    /// leaves the sidecar one poll stale.
+    /// authoritative both ways, an admin's own yank of a cached file included.
+    /// Only files that came from upstream are touched ([`relay_yank`] judges
+    /// each sidecar), so a private file of the same name keeps its own state.
+    /// Best-effort like the status persist: a failure leaves the sidecar one
+    /// poll stale.
+    ///
+    /// [`relay_yank`]: crate::publish::relay_yank
     async fn persist_observed_yanks(&self, state: &AppState, pkg: &str, upstream: &[SimpleFile]) {
         if state.mutations_fenced() {
             return;
@@ -2061,11 +2077,11 @@ impl Proxy {
                 continue;
             };
             let desired = seen.yanked.normalized();
-            if file.yanked.normalized() == desired {
+            if file.yanked.settles(&desired) {
                 continue;
             }
             if let Err((_, e)) =
-                crate::publish::set_yank(state, &pinned, pkg, &file.filename, desired).await
+                crate::publish::relay_yank(state, &pinned, pkg, &file.filename, desired).await
             {
                 warn!(%pkg, filename = %file.filename, error = %e, "proxy: failed to persist upstream yank");
             }
@@ -2154,9 +2170,9 @@ impl Proxy {
         if self.name_fully_denied(pkg) {
             return;
         }
-        match origin::read_origin(state.pin().storage.as_ref(), pkg).await {
-            Ok(Some(owner)) if owner == origin::PRIVATE => return,
-            Ok(_) => {}
+        match is_private(state.pin().storage.as_ref(), pkg).await {
+            Ok(true) => return,
+            Ok(false) => {}
             Err(e) => {
                 warn!(%pkg, error=?e, "proxy: could not read the origin of a dependency; skipping it this pass");
                 return;
@@ -2337,8 +2353,17 @@ impl Proxy {
         };
         // Relay the upstream PEP 792 status verbatim (default active). An
         // upstream-quarantined project returns no files anyway, so the marker
-        // rides along with a naturally empty listing.
-        let status = index.project_status.clone().unwrap_or_default();
+        // rides along with a naturally empty listing. A status we cannot parse
+        // is no verdict, never "active": hold whatever is stored, so the relay
+        // below writes nothing and a stored freeze keeps rendering.
+        let status = match index.upstream_status() {
+            simple::UpstreamStatus::Known(doc) => doc,
+            simple::UpstreamStatus::Absent => Default::default(),
+            simple::UpstreamStatus::Unparseable => {
+                warn!(%pkg, upstream = %self.upstream, "proxy: upstream sent a project-status this build cannot read; holding the stored status");
+                crate::status::read_status(state.pin().storage.as_ref(), pkg).await?
+            }
+        };
         let fixes = self
             .mirror
             .fix_lifts_cooldown()
@@ -2711,20 +2736,37 @@ async fn adopt_standing_sidecar(
         .is_some())
 }
 
-/// Keep the listings cache bounded: first drop everything expired (those
-/// would be re-fetched anyway), and if that didn't free a slot, evict the
-/// soonest-expiring entries down to half the cap so this stays amortized O(1)
-/// per insert.
-fn evict_listings(map: &mut HashMap<String, CacheEntry>, now: Instant) {
-    map.retain(|_, e| e.expires > now);
-    if map.len() < MAX_LISTINGS {
+/// Keep the listings cache inside [`MAX_LISTINGS`] and [`MAX_LISTING_BYTES`]:
+/// first drop everything expired (those would be re-fetched anyway), and if
+/// that wasn't enough, evict the soonest-expiring entries down to half of both
+/// bounds so this stays amortized O(1) per insert. `keep` is the entry just
+/// inserted: it is being served now, and alone it may exceed the byte budget.
+fn evict_listings(map: &mut HashMap<String, CacheEntry>, now: Instant, keep: &str) {
+    let over = |map: &HashMap<String, CacheEntry>, count: usize, bytes: usize| {
+        map.len() > count || map.values().map(CacheEntry::weight).sum::<usize>() > bytes
+    };
+    if !over(map, MAX_LISTINGS, MAX_LISTING_BYTES) {
         return;
     }
-    let mut by_age: Vec<(String, Instant)> =
-        map.iter().map(|(k, e)| (k.clone(), e.expires)).collect();
-    by_age.sort_by_key(|(_, expires)| *expires);
-    for (k, _) in by_age.into_iter().take(MAX_LISTINGS / 2) {
+    map.retain(|k, e| e.expires > now || k == keep);
+    if !over(map, MAX_LISTINGS, MAX_LISTING_BYTES) {
+        return;
+    }
+    let mut by_age: Vec<(String, Instant, usize)> = map
+        .iter()
+        .filter(|(k, _)| *k != keep)
+        .map(|(k, e)| (k.clone(), e.expires, e.weight()))
+        .collect();
+    by_age.sort_by_key(|(_, expires, _)| *expires);
+    let mut count = map.len();
+    let mut bytes: usize = map.values().map(CacheEntry::weight).sum();
+    for (k, _, weight) in by_age {
+        if count <= MAX_LISTINGS / 2 && bytes <= MAX_LISTING_BYTES / 2 {
+            break;
+        }
         map.remove(&k);
+        count -= 1;
+        bytes -= weight;
     }
 }
 
@@ -2750,6 +2792,34 @@ mod tests {
         matches!(entry.listing, Listing::Unreachable)
             && entry.fetched == now
             && entry.expires == now + LISTING_ERROR_TTL
+    }
+
+    #[test]
+    fn the_listing_cache_is_bounded_by_bytes_not_only_by_count() {
+        let now = Instant::now();
+        let big = |expires: Instant| CacheEntry {
+            listing: Listing::Found(Arc::new(Found {
+                files: Vec::new(),
+                html: rendered(String::new()),
+                json: rendered("x".repeat(MAX_LISTING_BYTES / 8)),
+                status: crate::status::ProjectStatusDoc::default(),
+            })),
+            fetched: now,
+            expires,
+        };
+        let mut map = HashMap::new();
+        // Each weighs a quarter of the budget: four fit, the fifth does not.
+        for i in 0..4u64 {
+            map.insert(format!("p{i}"), big(now + Duration::from_secs(10 + i)));
+            evict_listings(&mut map, now, &format!("p{i}"));
+        }
+        assert_eq!(map.len(), 4);
+        map.insert("new".to_string(), big(now + Duration::from_secs(60)));
+        evict_listings(&mut map, now, "new");
+        // Soonest-expiring go first, down to half the budget; the new entry stays.
+        let mut left: Vec<&str> = map.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["new", "p3"]);
     }
 
     #[test]

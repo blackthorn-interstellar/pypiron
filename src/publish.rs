@@ -29,8 +29,8 @@ use crate::sidecar::{
 };
 use crate::storage::Storage;
 use crate::{
-    buckets, markers, names, origin, replicate, sidecar, status, storage, tombstone, upload, wheel,
-    worker,
+    buckets, coremeta, markers, names, origin, replicate, sidecar, status, storage, tombstone,
+    upload, wheel, worker,
 };
 
 /// Concurrent wheel central-directory parses allowed process-wide.
@@ -510,6 +510,36 @@ pub(crate) async fn legacy_upload(
         Some(parsed) => parsed.ok(),
         None => None,
     };
+    // The form's name, version and Requires-Python are the client's word; the
+    // METADATA is what an installer reads. A wheel whose METADATA names another
+    // distribution is refused at install by pip and uv alike, and an immutable
+    // upload can't be fixed, so judge the artifact here, not the form.
+    let mut requires_python = fields.get("requires_python").cloned();
+    if let (Some(bytes), false) = (&wheel_metadata, is_mirror || is_migration) {
+        let meta = coremeta::parse(bytes);
+        let name_ok = meta
+            .name
+            .as_deref()
+            .is_some_and(|name| normalize_pkg_name(name) == pkg_norm);
+        let version_ok = meta.version.as_deref().is_some_and(|v| {
+            names::fold_version(v) == names::fold_version(&version)
+                || matches!(
+                    (v.parse::<pep440_rs::Version>(), version.parse::<pep440_rs::Version>()),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        });
+        if !name_ok || !version_ok {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "'{filename}' holds the metadata of '{} {}', not '{pkg_norm} {version}'",
+                    meta.name.as_deref().unwrap_or("?"),
+                    meta.version.as_deref().unwrap_or("?"),
+                ),
+            ));
+        }
+        requires_python = meta.requires_python;
+    }
 
     let upload_time = match fields.get("upload_time") {
         Some(ts) => {
@@ -547,7 +577,7 @@ pub(crate) async fn legacy_upload(
         sha256,
         size: spooled.size,
         version,
-        requires_python: fields.get("requires_python").cloned(),
+        requires_python,
         is_mirror,
         upload_time,
         yanked,
@@ -1078,10 +1108,10 @@ pub async fn publish_record(
         storage.head_exists(&frozen_key(&key)),
     )
     .await
-    .map(|(tombstoned, frozen)| replicate::fenced_by_markers(tombstoned, frozen));
+    .map(|(tombstoned, frozen)| (replicate::fenced_by_markers(tombstoned, frozen), frozen));
     match filename_fenced {
-        Ok(false) => {}
-        Ok(true) => {
+        Ok((false, _)) => {}
+        Ok((true, frozen)) => {
             if !state.buckets.is_multi() {
                 let _ = storage.delete_keys(std::slice::from_ref(&key)).await;
             }
@@ -1090,7 +1120,15 @@ pub async fn publish_record(
             }
             return Err((
                 StatusCode::CONFLICT,
-                format!("File '{filename}' is {FILENAME_FENCED} and cannot be reused"),
+                format!(
+                    "File '{filename}' is {FILENAME_FENCED} and cannot be reused: {}",
+                    if frozen {
+                        "it is frozen, because two buckets held different files under \
+                         this name; an operator must resolve it"
+                    } else {
+                        "it was deleted; publish a new version"
+                    }
+                ),
             ));
         }
         // The HEAD never answered, so "fenced" is a guess — and freeing an
@@ -1218,13 +1256,18 @@ pub async fn publish_record(
 /// bytes: no sidecar names it, and it holds `sha256` at `size`. One HEAD on an
 /// ordinary duplicate (the sidecar is there); the body is hashed only when it
 /// is unnamed, which a completed upload never is.
+///
+/// A zero-length sidecar names nothing: it is what a power cut leaves on the
+/// disk backend when the rename survived and the unsynced data did not. The
+/// rebuild omits such a file and never fabricates over it, so this retry is
+/// its only repair short of deleting the sidecar by hand.
 async fn own_unfinished_write(
     storage: &dyn Storage,
     key: &str,
     sha256: &str,
     size: u64,
 ) -> Result<bool> {
-    if storage.head_exists(&sidecar_key(key)).await? {
+    if storage.stored_size(&sidecar_key(key)).await?.unwrap_or(0) > 0 {
         return Ok(false);
     }
     let (stored_sha, stored_size) = storage::stream_sha256(storage, key).await?;
@@ -1678,6 +1721,7 @@ pub(crate) async fn upload_time_set(
             sha256: repair.sha256,
             upload_time,
         },
+        false,
     )
     .await
 }
@@ -1705,6 +1749,28 @@ pub(crate) async fn set_yank(
         pkg,
         filename,
         SidecarEdit::Yank(yanked.normalized()),
+        false,
+    )
+    .await
+}
+
+/// [`set_yank`] for an upstream's yank state: applied only to a file that came
+/// from upstream. The sidecar's own origin is judged on the same read the CAS
+/// guards, so a private file that took the name mid-relay is left alone.
+pub(crate) async fn relay_yank(
+    state: &AppState,
+    pinned: &buckets::Pinned,
+    pkg: &str,
+    filename: &str,
+    yanked: Yanked,
+) -> Result<StatusCode, (StatusCode, String)> {
+    edit_sidecar(
+        state,
+        pinned,
+        pkg,
+        filename,
+        SidecarEdit::Yank(yanked.normalized()),
+        true,
     )
     .await
 }
@@ -1770,9 +1836,14 @@ pub(crate) fn edit_refusal(
             RecordState::Absent { .. } | RecordState::Bare => {
                 (StatusCode::NOT_FOUND, "No such file".into())
             }
+            RecordState::Tombstoned { .. } => (StatusCode::CONFLICT, "file is deleted".into()),
+            RecordState::Frozen { .. } => (
+                StatusCode::CONFLICT,
+                "file is frozen: two buckets held different files under this name".into(),
+            ),
             _ => (
                 StatusCode::CONFLICT,
-                "file is deleted, frozen or quarantined".into(),
+                "file is a cached upstream copy under a name that is now private".into(),
             ),
         });
     }
@@ -1812,6 +1883,7 @@ async fn edit_sidecar(
     pkg: &str,
     filename: &str,
     edit: SidecarEdit,
+    mirror_only: bool,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mutation = match &edit {
         SidecarEdit::Yank(_) => Mutation::Yank,
@@ -1857,13 +1929,19 @@ async fn edit_sidecar(
                     format!("bad sidecar: {e}"),
                 )
             })?;
+            if mirror_only && sc.origin.as_deref() != Some(origin::MIRROR) {
+                return Ok(false);
+            }
             // Checked against truth on every CAS attempt, not just the
             // caller's possibly stale index.
             check_editable(storage, pkg, &key, &sc, &edit).await?;
             let changed = match &edit {
+                // A bare re-yank keeps the reason already recorded.
                 SidecarEdit::Yank(desired) => {
-                    let changed = sc.yanked.normalized() != *desired;
-                    sc.yanked = desired.clone();
+                    let changed = !sc.yanked.settles(desired);
+                    if changed {
+                        sc.yanked = desired.clone();
+                    }
                     changed
                 }
                 SidecarEdit::UploadTime {
@@ -2046,7 +2124,7 @@ async fn write_project_status(
     state: &AppState,
     package: &str,
     doc: status::ProjectStatusDoc,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<(StatusCode, String), (StatusCode, String)> {
     let Some(pkg) = checked_pkg_name(package) else {
         return Err((StatusCode::NOT_FOUND, "no such package".to_string()));
     };
@@ -2065,32 +2143,24 @@ async fn write_project_status(
     } else {
         markers::Intent::open_best_effort(state, &pinned.storage, &pkg).await
     };
-    let status_origin = if state.buckets.is_multi() {
-        let observed = origin::read_origin_observation(storage, &pkg)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("storage error reading origin for replication: {e}"),
-                )
-            })?;
-        observed
-            .as_ref()
-            .map(|value| value.state)
-            .and_then(|state| replicate::Origin::try_from(state).ok())
-    } else {
-        None
-    };
-    let result = if state.buckets.is_multi() {
-        status::advance_status(storage, &pkg, &doc, status_origin)
-            .await
-            .map(|_| ())
-    } else if doc.status.is_active() {
-        status::clear_status(storage, &pkg).await
-    } else {
-        status::write_status(storage, &pkg, &doc).await
-    };
-    result.map_err(|e| internal("write", e))?;
+    // The epoch envelope whatever the bucket count: a fleet evacuated to one
+    // bucket and grown back merges by epoch, and a plain marker written in
+    // between would lose to the older event it replaced.
+    let observed = origin::read_origin_observation(storage, &pkg)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("storage error reading origin for replication: {e}"),
+            )
+        })?;
+    let status_origin = observed
+        .as_ref()
+        .map(|value| value.state)
+        .and_then(|state| replicate::Origin::try_from(state).ok());
+    status::advance_status(storage, &pkg, &doc, status_origin)
+        .await
+        .map_err(|e| internal("write", e))?;
 
     // Fold the change into the byte gate NOW: arm this node in memory, and publish
     // the one-name increment so every other node adopts it on its next quarantine
@@ -2130,7 +2200,23 @@ async fn write_project_status(
     replicate::fanout_sync(state, &pinned, &pkg, replicate::PROJECT_STATUS_MARKER, None)
         .await
         .map_err(unrecorded_replication_gap(Mutation::StatusChange))?;
-    Ok(StatusCode::OK)
+    // A status on a name that holds nothing is legitimate (freezing an upstream
+    // project before anyone fetches it) and is also what a typo looks like, so
+    // say so rather than answer exactly as a hit would.
+    let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
+    let holds_files = storage.list_dir_entries(&prefix).await.map(|entries| {
+        entries.iter().any(|entry| {
+            entry
+                .key
+                .strip_prefix(&prefix)
+                .is_some_and(sidecar::is_artifact)
+        })
+    });
+    let note = match holds_files {
+        Ok(false) => format!("status recorded; note that '{pkg}' holds no files on this server\n"),
+        _ => String::new(),
+    };
+    Ok((StatusCode::OK, note))
 }
 
 /// A filename usable as an artifact key: no path separators, not a dotfile,

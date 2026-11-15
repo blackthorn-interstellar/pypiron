@@ -3080,7 +3080,7 @@ async fn reconcile_yanks(
     let base = resolved.dst_base.trim_end_matches('/');
     for file in &local.files {
         let desired = upstream.desired(&file.filename);
-        if file.yanked != desired {
+        if !file.yanked.settles(&desired) {
             apply_yank_http(client, resolved, base, pkg, &file.filename, &desired).await?;
         }
     }

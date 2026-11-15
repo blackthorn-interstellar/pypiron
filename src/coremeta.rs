@@ -11,6 +11,7 @@
 /// Every field is optional — legacy and minimal artifacts omit most of them.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CoreMetadata {
+    pub name: Option<String>,
     pub version: Option<String>,
     pub summary: Option<String>,
     pub author: Option<String>,
@@ -117,6 +118,7 @@ pub fn parse(bytes: &[u8]) -> CoreMetadata {
             continue;
         }
         match key.to_ascii_lowercase().as_str() {
+            "name" => m.name = Some(v.to_string()),
             "version" => m.version = Some(v.to_string()),
             "summary" => m.summary = Some(v.to_string()),
             "author" => m.author = Some(v.to_string()),

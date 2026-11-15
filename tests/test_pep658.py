@@ -35,7 +35,6 @@ def metadata_server(disk_server_access_log, tmp_path):
         wheel_path,
         username=disk_server["user"],
         password=disk_server["password"],
-        fields={"requires_python": ">=2.7"},
     )
     index = wait_for_file_in_index(disk_server["simple"], PACKAGE, wheel_path.name)
     return {**disk_server, "wheel_path": wheel_path, "package_index": index}
@@ -67,13 +66,14 @@ def test_index_advertises_core_metadata_and_requires_python(metadata_server):
     assert entry["core-metadata"] == {"sha256": digest}
     # PEP 714: JSON drops the old name, which pip 22.3–23.1 crash on.
     assert "dist-info-metadata" not in entry
-    assert entry["requires-python"] == ">=2.7"
+    # The wheel's own Requires-Python, read from its METADATA at upload.
+    assert entry["requires-python"].startswith(">=2.7, !=3.0.*"), entry
 
     _, body, _ = http_get(f"{metadata_server['simple']}{PACKAGE}/")
     html = body.decode("utf-8")
     assert f'data-core-metadata="sha256={digest}"' in html
     assert f'data-dist-info-metadata="sha256={digest}"' in html
-    assert 'data-requires-python="&gt;=2.7"' in html
+    assert 'data-requires-python="&gt;=2.7, !=3.0.*' in html
 
 
 @pytest.mark.compat("uv", "pep658-metadata")

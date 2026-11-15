@@ -79,6 +79,34 @@ def test_upload_with_version_disagreeing_with_filename_rejected(disk_server, tmp
     wait_for_file_in_index(disk_server["simple"], PACKAGE, wheel_path.name)
 
 
+def test_a_wheel_is_judged_by_its_own_metadata_not_the_form(disk_server, tmp_path):
+    """The form's name, version and Requires-Python are the client's word; the
+    wheel's METADATA is what an installer reads. A wheel built as another
+    distribution used to publish under any name — immutable, and refused by pip
+    and uv at install — and a form `requires_python` could hide a file from
+    every resolver (or drop the gate the wheel declares)."""
+    built = make_wheel("other", "9.9", tmp_path)
+    renamed = "zed-2.0-py3-none-any.whl"
+    _, body = _upload(
+        disk_server,
+        built,
+        filename=renamed,
+        fields={"name": "zed", "version": "2.0"},
+        expect_status=400,
+    )
+    assert b"holds the metadata of 'other 9.9'" in body, body
+    assert not (disk_server["data_dir"] / "packages" / "zed" / renamed).exists()
+
+    gated = make_wheel("zed", "1.0", tmp_path, metadata_extra="Requires-Python: >=3.8\n")
+    _upload(disk_server, gated, fields={"requires_python": ">=99"})
+    plain = make_wheel("zed", "1.1", tmp_path)
+    _upload(disk_server, plain, fields={"requires_python": ">=99"})
+    index = wait_for_file_in_index(disk_server["simple"], "zed", plain.name)
+    by_name = {f["filename"]: f for f in index["files"]}
+    assert by_name[gated.name].get("requires-python") == ">=3.8", by_name
+    assert "requires-python" not in by_name[plain.name], by_name
+
+
 def test_sidecar_backfilled_for_legacy_files(disk_server, tmp_path):
     # A file that predates sidecars: dropped straight into the packages tree.
     legacy_wheel = download_pypi_wheel(PACKAGE, OLD_VERSION, tmp_path)
@@ -177,8 +205,8 @@ def test_a_same_length_sidecar_rewrite_within_one_tick_is_re_read(disk_server, t
     On disk that was mtime + size, so a same-length rewrite inside one
     timestamp tick (a whole second on HFS+) kept serving the old parse. Disk
     rewrites are tmp+rename, so the new inode gives it away."""
-    first = make_wheel("ticksame", "1.0.0", tmp_path)
-    _upload(disk_server, first, fields={"requires_python": ">=3.9"})
+    first = make_wheel("ticksame", "1.0.0", tmp_path, metadata_extra="Requires-Python: >=3.9\n")
+    _upload(disk_server, first)
     wait_for_file_in_index(disk_server["simple"], "ticksame", first.name)
 
     sidecar = disk_server["data_dir"] / "packages" / "ticksame" / f"{first.name}.meta.json"

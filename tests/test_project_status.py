@@ -175,8 +175,9 @@ def test_admin_status_endpoint_sets_and_clears(disk_server, tmp_path):
     assert code == 400
 
     # Admin sets quarantine → the index hides the files but keeps the marker.
-    code, _, _ = http_request_auth("POST", status_url, data=b'{"status":"quarantined"}', **admin)
+    code, body, _ = http_request_auth("POST", status_url, data=b'{"status":"quarantined"}', **admin)
     assert code == 200
+    assert body == b"", "a name that holds files gets no note"
     index = _wait_for_status(server["simple"], pkg)
     assert index["project-status"]["status"] == "quarantined"
     assert index["files"] == []
@@ -186,6 +187,24 @@ def test_admin_status_endpoint_sets_and_clears(disk_server, tmp_path):
     # Admin clears → back to active (marker gone, file restored).
     code, _, _ = http_request_auth("DELETE", status_url, **admin)
     assert code == 200
+    # Stored as epoch-bearing events, the clear included: a fleet evacuated to
+    # one bucket and grown back merges by epoch, so a plain marker (or a deleted
+    # one) written meanwhile would lose to the older event it replaced.
+    stored = json.loads(
+        (server["data_dir"] / "packages" / pkg / ".project-status.json").read_text()
+    )
+    assert stored == {"status": "active", "pypiron-epoch": 2, "pypiron-origin": "mirror"}, stored
+
+    # A status on a name that holds nothing is accepted, and says so: it is
+    # also what a typo looks like.
+    code, body, _ = http_request_auth(
+        "POST",
+        f"{server['base_url']}/project/endpointdem0/status",
+        data=b'{"status":"quarantined"}',
+        **admin,
+    )
+    assert code == 200
+    assert b"'endpointdem0' holds no files" in body, body
     deadline = time.time() + 30.0
     while time.time() < deadline:
         doc = get_index_json(server["simple"], pkg)

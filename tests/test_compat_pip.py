@@ -34,7 +34,6 @@ def pip_six_server(disk_server_access_log, tmp_path):
         wheel_path,
         username=disk_server["user"],
         password=disk_server["password"],
-        fields={"requires_python": ">=2.7"},
     )
     index = wait_for_file_in_index(disk_server["simple"], PACKAGE, wheel_path.name)
     return {**disk_server, "wheel_path": wheel_path, "package_index": index}
@@ -171,7 +170,6 @@ def test_pip_versions_install(disk_server, tmp_path, python, pip_spec: str | Non
             wheel,
             username=disk_server["user"],
             password=disk_server["password"],
-            fields={"requires_python": requires},
         )
         wait_for_file_in_index(disk_server["simple"], pkg, wheel.name)
 

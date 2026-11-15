@@ -3,7 +3,6 @@ pattern) policy."""
 
 from __future__ import annotations
 
-import shutil
 import time
 
 import pytest
@@ -62,13 +61,11 @@ def test_private_prefix_policy(disk_server_prefixed, tmp_path):
     # Outside the reserved namespace: rejected.
     upload_legacy(server["legacy"], six_wheel, expect_status=403, **creds)
     # Prefix is namespace-shaped, not a string prefix: acmefoo is outside.
-    impostor = tmp_path / "acmefoo-1.0-py3-none-any.whl"
-    shutil.copyfile(six_wheel, impostor)
+    impostor = make_wheel("acmefoo", "1.0", tmp_path)
     upload_legacy(server["legacy"], impostor, expect_status=403, **creds)
 
     # Inside the namespace: accepted and claimed private.
-    private = tmp_path / "acme_foo-1.0-py3-none-any.whl"
-    shutil.copyfile(six_wheel, private)
+    private = make_wheel("acme_foo", "1.0", tmp_path)
     upload_legacy(server["legacy"], private, **creds)
     wait_for_file_in_index(server["simple"], "acme-foo", private.name)
     assert (

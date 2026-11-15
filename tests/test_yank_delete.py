@@ -278,5 +278,44 @@ def test_frozen_filename_cannot_be_uploaded_on_one_bucket(disk_server, tmp_path)
     status, body = upload_legacy(server["legacy"], wheel, expect_status=409, **creds)
     assert status == 409
     assert b"frozen or deleted" in body, body
+    assert b"it is frozen" in body, body
     assert not (pkg_dir / wheel.name).exists(), "the refused upload must not leave its body"
     assert http_get(f"{server['base_url']}/files/{pkg}/{wheel.name}")[0] == 404
+
+
+def test_refusals_say_which_state_the_file_is_in(disk_server, tmp_path):
+    """A deleted filename wants a new version; a frozen one wants an operator.
+    Both used to answer "frozen or deleted"."""
+    server = disk_server
+    creds = {"username": server["user"], "password": server["password"]}
+    pkg = "whichstate"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    upload_legacy(server["legacy"], wheel, **creds)
+    wait_for_file_in_index(server["simple"], pkg, wheel.name)
+    url = f"{server['base_url']}/files/{pkg}/{wheel.name}"
+    assert http_request_auth("DELETE", url, **creds)[0] == 204
+    _, body = upload_legacy(server["legacy"], wheel, expect_status=409, **creds)
+    assert b"frozen or deleted" in body, body  # what older `sync` builds match on
+    assert b"it was deleted; publish a new version" in body, body
+
+
+def test_a_yank_without_a_reason_keeps_the_recorded_one(disk_server, tmp_path):
+    """Re-asserting a yank with an empty body used to erase its reason."""
+    server = disk_server
+    creds = {"username": server["user"], "password": server["password"]}
+    pkg = "keepreason"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    upload_legacy(server["legacy"], wheel, **creds)
+    wait_for_file_in_index(server["simple"], pkg, wheel.name)
+    url = f"{server['base_url']}/files/{pkg}/{wheel.name}/yank"
+    sidecar = server["data_dir"] / "packages" / pkg / f"{wheel.name}.meta.json"
+    assert http_request_auth("POST", url, data=b"CVE-1 use 1.1", **creds)[0] == 200
+    before = sidecar.read_text()
+    assert '"CVE-1 use 1.1"' in before, before
+    assert http_request_auth("POST", url, data=b"", **creds)[0] == 200
+    assert sidecar.read_text() == before
+    # A different reason, and an un-yank, still replace it.
+    assert http_request_auth("POST", url, data=b"use 1.2", **creds)[0] == 200
+    assert '"use 1.2"' in sidecar.read_text()
+    assert http_request_auth("DELETE", url, **creds)[0] == 200
+    assert '"yanked":false' in sidecar.read_text().replace(" ", "")

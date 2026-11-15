@@ -412,8 +412,11 @@ ENDPOINTS: list = [
         # +1 read: the worker's re-derive when it drains this write's marker
         # confirms the set (a GET, no write) — the retry had the publish failed.
         # +1 read: the tick's used-by refresh reads the requires shard.
-        cold_ops={"read": 7, "write": 6, "list": 2, "delete": 1},
-        warm_ops={"read": 7, "write": 6, "list": 2, "delete": 1},
+        # +2 reads: the status is an epoch event with one bucket too (the origin
+        # claim that tags it, and the CAS read of the current event). +1 list:
+        # the response notes a name that holds no files.
+        cold_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
+        warm_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
         bytes_range=(0, 100),
     ),
     _e(
@@ -431,8 +434,10 @@ ENDPOINTS: list = [
         # change again, so the same read/write pair and, for the same reason, no
         # etag-adopting LIST. +1 read for the worker's confirming re-derive.
         # +1 read: the tick's used-by refresh reads the requires shard.
-        cold_ops={"read": 7, "write": 5, "list": 2, "delete": 2},
-        warm_ops={"read": 7, "write": 5, "list": 2, "delete": 2},
+        # The same +2 reads and +1 list as project-status-set, and the clear is
+        # a write of an `active` event, no longer a delete of the marker.
+        cold_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
+        warm_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
         bytes_range=(0, 100),
     ),
     _e(

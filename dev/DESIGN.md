@@ -44,8 +44,12 @@ architectural work:
 - **Events cannot be lost.** Markers are unique create-only keys written around
   every truth change (intent before, commit after) and only consumed after the
   work they announce is done. At-least-once processing is free because rebuilds
-  derive from truth; crash anywhere and the replay converges. Proven by the
-  crash-point sweep in tests/test_crash_consistency.py.
+  derive from truth; kill the process anywhere and the replay converges. Proven
+  by the crash-point sweep in tests/test_crash_consistency.py. That is process
+  death, not power loss: the disk backend does not fsync sidecars, markers, or
+  directories, so a power cut or kernel panic inside the writeback window can
+  lose an acked write. `pypiron verify-index` reports what it finds; a
+  zero-length sidecar is repaired by re-uploading the same file.
 - **Recovery is trivial.** Worst case, `pypiron rebuild-index` regenerates every view
   from truth.
 
@@ -919,8 +923,8 @@ packages/<pkg>/<filename>.superseding    # a replication supersede is mid-flight
                                          #   Never suppresses the name; the record is live throughout.
 packages/<pkg>/.origin                   # nonce-bearing {origin, nonce} NEVER-DELETED claim
                                          #   (private|mirror|unclaimed); legacy plaintext still reads
-packages/<pkg>/.project-status.json      # PEP 792 {status, reason?}; multi-bucket events also carry
-                                         #   pypiron-epoch + pypiron-origin. Absent == active@0.
+packages/<pkg>/.project-status.json      # PEP 792 {status, reason?} plus pypiron-epoch +
+                                         #   pypiron-origin. Absent == active@0.
 simple/index.html                        # materialized views (regenerable)
 simple/index.json
 simple/<pkg>/index.html
@@ -1346,13 +1350,13 @@ per-file multi-bucket cache purge; a fail-closed "purge across all reachable
 buckets" operation, the same shape as `origin release`, is a parked follow-up
 (`private/ROADMAP.md`).
 
-**Project-status lifecycle.** In multi-bucket mode the stored PEP 792 fields
-stay at the top level; `pypiron-epoch` is a monotonic local event counter and
+**Project-status lifecycle.** The stored PEP 792 fields stay at the top level; `pypiron-epoch` is a monotonic local event counter and
 `pypiron-origin` records the private or mirror world that authored it. Legacy
-files omit both and read as epoch zero. Every multi-bucket set or clear
-CAS-bumps the epoch, and a clear persists an explicit `active` event instead of
-deleting the file. Single-bucket mode keeps the original plain-document PUT and
-active-marker DELETE. Mirror-tagged status — a proxy's relay of upstream —
+files omit both and read as epoch zero. Every set or clear CAS-bumps the epoch,
+and a clear persists an explicit `active` event instead of deleting the file —
+with one bucket too, or a status changed while a fleet was evacuated to one
+bucket would lose the merge to the older event when the fleet grew back.
+Mirror-tagged status — a proxy's relay of upstream —
 ranks below anything an operator wrote, private-tagged or untagged; among
 those, cross-bucket merge takes the greater epoch, then the more restrictive
 state, then private over untagged, then the canonical record sha256 as a

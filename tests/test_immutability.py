@@ -30,9 +30,8 @@ def test_reupload_same_filename_rejected(disk_server, tmp_path):
 
     # Different bytes under an existing filename: rejected — nobody can swap
     # bytes under a published version.
-    impostor = tmp_path / "impostor" / wheel_path.name
-    impostor.parent.mkdir()
-    impostor.write_bytes(download_pypi_wheel(PACKAGE, OLD_VERSION, tmp_path).read_bytes())
+    impostor = make_wheel(PACKAGE, NEW_VERSION, tmp_path / "impostor", python_tag="py2.py3")
+    assert impostor.name == wheel_path.name
     upload_legacy(disk_server["legacy"], impostor, expect_status=409, **creds)
 
 
@@ -44,17 +43,26 @@ def test_a_retry_finishes_an_upload_interrupted_after_its_bytes_landed(disk_serv
     creds = {"username": disk_server["user"], "password": disk_server["password"]}
     data_dir = disk_server["data_dir"]
 
-    wheel = make_wheel("retryresume", "1.0.0", tmp_path)
+    wheel = make_wheel("retryresume", "1.0.0", tmp_path, metadata_extra="Requires-Python: >=3.9\n")
     pkg_dir = data_dir / "packages" / "retryresume"
     pkg_dir.mkdir(parents=True)
     shutil.copyfile(wheel, pkg_dir / wheel.name)  # the bytes landed; nothing else did
 
-    upload_legacy(disk_server["legacy"], wheel, fields={"requires_python": ">=3.9"}, **creds)
+    upload_legacy(disk_server["legacy"], wheel, **creds)
     wait_for_file_in_index(disk_server["simple"], "retryresume", wheel.name)
     sidecar = json.loads((pkg_dir / f"{wheel.name}.meta.json").read_text())
     assert sidecar["requires-python"] == ">=3.9", sidecar  # the upload's, not a backfill's
     # Finished means finished: the next identical upload is an ordinary duplicate.
     upload_legacy(disk_server["legacy"], wheel, expect_status=409, **creds)
+
+    # A power cut can leave the sidecar renamed into place with no data. It
+    # names nothing, so the same retry repairs it instead of a permanent 409.
+    (pkg_dir / f"{wheel.name}.meta.json").write_bytes(b"")
+    upload_legacy(disk_server["legacy"], wheel, **creds)
+    assert (
+        json.loads((pkg_dir / f"{wheel.name}.meta.json").read_text())["size"]
+        == wheel.stat().st_size
+    )
 
     other = make_wheel("retryresumeb", "1.0.0", tmp_path)
     other_dir = data_dir / "packages" / "retryresumeb"

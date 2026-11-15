@@ -136,9 +136,10 @@ pub async fn read_status(storage: &dyn Storage, pkg: &str) -> Result<ProjectStat
     }
 }
 
-/// Legacy single-bucket write: one unconditional PUT of the plain PEP 792
-/// document. Multi-bucket mode uses [`advance_status`] instead because it needs
-/// the epoch/origin envelope for deterministic reconciliation.
+/// The marker older builds wrote in single-bucket mode: one unconditional PUT
+/// of the plain PEP 792 document. Every writer now uses [`advance_status`]; this
+/// stays so tests can plant the legacy body readers must still accept.
+#[cfg(test)]
 pub async fn write_status(storage: &dyn Storage, pkg: &str, doc: &ProjectStatusDoc) -> Result<()> {
     storage
         .put_bytes(
@@ -149,8 +150,8 @@ pub async fn write_status(storage: &dyn Storage, pkg: &str, doc: &ProjectStatusD
         .await
 }
 
-/// Legacy single-bucket clear: absence is the active default and preserves the
-/// pre-multi-bucket request count and storage layout.
+/// The legacy single-bucket clear: absence is the active default.
+#[cfg(test)]
 pub async fn clear_status(storage: &dyn Storage, pkg: &str) -> Result<()> {
     storage.delete_keys(&[status_key(pkg)]).await
 }

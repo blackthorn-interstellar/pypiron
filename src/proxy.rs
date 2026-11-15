@@ -1914,6 +1914,7 @@ impl Proxy {
             // quarantined set by the audit sweep, blocks those bytes.
             self.persist_observed_status(state, pkg, &found.status)
                 .await;
+            self.persist_observed_yanks(state, pkg, &found.files).await;
         }
         let mut map = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -2015,6 +2016,46 @@ impl Proxy {
             }
             Ok(false) => {}
             Err(e) => warn!(%pkg, error=?e, "proxy: failed to persist upstream project status"),
+        }
+    }
+
+    /// Write upstream's yank state (PEP 592) onto the files already cached, so
+    /// the local index — what answers once upstream is unreachable or the proxy
+    /// is turned off — withdraws what upstream withdrew. The fill captures a
+    /// yank only once; this is the same reconcile `pypiron sync` runs, upstream
+    /// authoritative both ways. Best-effort like the status persist: a failure
+    /// leaves the sidecar one poll stale.
+    async fn persist_observed_yanks(&self, state: &AppState, pkg: &str, upstream: &[SimpleFile]) {
+        if state.mutations_fenced() {
+            return;
+        }
+        let pinned = state.pin();
+        let local = match crate::worker::list_artifacts_readonly(
+            pinned.storage.as_ref(),
+            &state.sidecar_cache,
+            pkg,
+        )
+        .await
+        {
+            Ok((local, _)) => local,
+            Err(e) => {
+                warn!(%pkg, error=?e, "proxy: could not list cached files to persist upstream yanks");
+                return;
+            }
+        };
+        for file in &local {
+            let Some(seen) = upstream.iter().find(|f| f.filename == file.filename) else {
+                continue;
+            };
+            let desired = seen.yanked.normalized();
+            if file.yanked.normalized() == desired {
+                continue;
+            }
+            if let Err((_, e)) =
+                crate::publish::set_yank(state, &pinned, pkg, &file.filename, desired).await
+            {
+                warn!(%pkg, filename = %file.filename, error = %e, "proxy: failed to persist upstream yank");
+            }
         }
     }
 

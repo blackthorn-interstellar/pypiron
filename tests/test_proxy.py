@@ -196,6 +196,14 @@ def test_yanked_upstream_file_stays_listed_and_serves_a_pin(
             )
             assert code == 200
             assert b"Metadata-Version" in md
+
+        # The yank was written down, not just rendered: with upstream gone the
+        # page comes from the local index, and it must not re-list a withdrawn
+        # file as installable.
+        kill_process_tree(upstream["proc"])
+        with _relaunched_proxy(pypiron_bin, proxy["data_dir"], upstream["base_url"]) as offline:
+            # The index is rebuilt from the sidecar by the worker, a tick later.
+            _wait_yanked_upstream(offline, "yankedpin", wheel.name, "broken release")
     finally:
         gen.close()
 

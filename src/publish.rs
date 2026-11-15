@@ -2081,7 +2081,6 @@ async fn write_project_status(
     } else {
         None
     };
-    let replicate_private = status_origin == Some(replicate::Origin::Private);
     let result = if state.buckets.is_multi() {
         status::advance_status(storage, &pkg, &doc, status_origin)
             .await
@@ -2128,11 +2127,9 @@ async fn write_project_status(
             ));
         }
     }
-    if replicate_private {
-        replicate::fanout_sync(state, &pinned, &pkg, replicate::PROJECT_STATUS_MARKER, None)
-            .await
-            .map_err(unrecorded_replication_gap(Mutation::StatusChange))?;
-    }
+    replicate::fanout_sync(state, &pinned, &pkg, replicate::PROJECT_STATUS_MARKER, None)
+        .await
+        .map_err(unrecorded_replication_gap(Mutation::StatusChange))?;
     Ok(StatusCode::OK)
 }
 

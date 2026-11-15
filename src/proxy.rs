@@ -2013,6 +2013,19 @@ impl Proxy {
                 if let Err(e) = crate::markers::mark_dirty(pinned.storage.as_ref(), pkg).await {
                     warn!(%pkg, error=?e, "proxy: could not mark the package dirty after publishing its status; the audit sweep repairs the set");
                 }
+                // The cached bytes replicate, so the status gating them must
+                // too: a peer without it would serve them after a failover.
+                if let Err(e) = crate::replicate::fanout_sync(
+                    state,
+                    &pinned,
+                    pkg,
+                    crate::replicate::PROJECT_STATUS_MARKER,
+                    None,
+                )
+                .await
+                {
+                    warn!(%pkg, error=?e, "proxy: could not record the upstream status for replication; the daily reconcile copies it");
+                }
             }
             Ok(false) => {}
             Err(e) => warn!(%pkg, error=?e, "proxy: failed to persist upstream project status"),

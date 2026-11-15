@@ -2833,9 +2833,7 @@ async fn replicate_record(
         return Ok(Convergence::Converged);
     }
     if filename == PROJECT_STATUS_MARKER {
-        if src_origin == Some(Origin::Private) || dst_origin == Some(Origin::Private) {
-            reconcile_project_status(state, src, dst, pkg).await?;
-        }
+        reconcile_project_status(state, src, dst, pkg).await?;
         return Ok(Convergence::Converged);
     }
     let mut a = read_record(src, pkg, filename).await?;
@@ -3853,9 +3851,10 @@ async fn converge_package(
         b_names = package_member_names(b, pkg).await?;
     }
 
-    if a_origin == Some(Origin::Private) || b_origin == Some(Origin::Private) {
-        reconcile_project_status(state, a, b, pkg).await?;
-    }
+    // Every status converges, a mirror's relay of upstream included: the bytes
+    // replicate, so the status that gates them must too, or a failover serves
+    // what upstream froze.
+    reconcile_project_status(state, a, b, pkg).await?;
 
     let mut converged = None;
     for _ in 0..3 {
@@ -7095,15 +7094,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirror_project_status_stays_bucket_local() {
+    async fn mirror_project_status_replicates() {
         let a = Arc::new(InMemStorage::default());
         let b = Arc::new(InMemStorage::default());
         a.insert(&crate::origin::origin_key("pkg"), b"mirror".to_vec());
-        let archived = status::ProjectStatusDoc {
-            status: status::ProjectStatus::Archived,
+        let quarantined = status::ProjectStatusDoc {
+            status: status::ProjectStatus::Quarantined,
             reason: None,
         };
-        status::advance_status(a.as_ref(), "pkg", &archived, Some(Origin::Mirror))
+        status::advance_status(a.as_ref(), "pkg", &quarantined, Some(Origin::Mirror))
             .await
             .unwrap();
         let state = two_bucket_state(a.clone(), b.clone());
@@ -7119,15 +7118,17 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            status::read_status(b.as_ref(), "pkg").await.unwrap(),
-            status::ProjectStatusDoc::default()
-        );
-        assert!(b
-            .get_with_etag(&status::status_key("pkg"))
+        let copied = status::read_status_versioned(b.as_ref(), "pkg")
             .await
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(copied.doc, quarantined);
+        assert_eq!(copied.origin, Some(Origin::Mirror));
+        assert!(!b
+            .list_all(crate::app::DIRTY_PREFIX)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     fn art(pkg: &str, ver: &str) -> String {

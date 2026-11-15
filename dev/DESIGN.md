@@ -1364,9 +1364,10 @@ read failures never default to active.
 A proxy relay is a conditional advance: its never-over-private and no-op guards
 are re-judged against every CAS read, so a private event that lands mid-relay
 is never overwritten.
-Mirror status stays local. When a private claim supersedes a mirror one, the
-copy path reconciles status directly (`reconcile_project_status`, run whenever
-either side is private): reconciliation normalizes a tagged mirror event found
+Mirror status replicates like any other status: the cached bytes replicate, so
+the status that gates them must too, or a failover would serve what upstream
+froze. When a private claim supersedes a mirror one, the copy path
+(`reconcile_project_status`) normalizes a tagged mirror event found
 under a private claim to private `active@0`, so a mirror-authored status can
 never become fleet private truth. Tagged private history is never overwritten by
 a mirror event. There is no staged manifest and no source read needed for

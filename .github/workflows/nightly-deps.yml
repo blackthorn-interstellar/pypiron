@@ -3,9 +3,8 @@
 # All three lockfiles move, but only onto releases that have been public for a
 # fortnight — a freshly published wheel or crate is where a supply-chain
 # compromise gets caught, so the lane never installs one. `uv lock --upgrade`
-# gets the window natively from pyproject.toml's `[tool.uv] exclude-newer`;
-# cargo has no equivalent, so dev/scripts/bump_deps.py post-processes a
-# `cargo update` against crates.io publish dates and fails closed. Green -> a
+# gets the window from pyproject.toml's `[tool.uv] exclude-newer`, `cargo
+# update` from .cargo/config.toml's `[registry] global-min-publish-age`. Green -> a
 # lockfile PR that merges itself once the checks pass. Broken -> a Grok agent
 # fixes the fallout and a PR carries the fix. Still red after its one
 # attempt -> the PR is labeled needs-human.
@@ -71,9 +70,10 @@ env:
   # then merge itself:
   #
   #   .github/          the workflows and their pinned actions
-  #   .cargo/           config.toml sets rustflags and target runners for every
-  #                     build — including the release and signing jobs
-  #   dev/scripts/      bump_deps.py is this lane's own cooldown enforcement
+  #   .cargo/           config.toml governs every build — including the release
+  #                     and signing jobs — and holds cargo's release-age cooldown
+  #   dev/scripts/      bump_deps.py checks the cooldown config and expired
+  #                     security exceptions
   #   dev/ops/          the soak bundle, which every fleet box runs as root
   #                     under an OIDC role
   #   GNUmakefile       make PREFERS it over Makefile, so an added GNUmakefile
@@ -173,9 +173,9 @@ jobs:
           [ -n "$cooldown" ] || { echo "::error::no exclude-newer window in pyproject.toml [tool.uv]"; exit 1; }
           echo "release-age cooldown: $cooldown days"
           uv lock --upgrade 2>&1 | tee "$RUNNER_TEMP/deps/uv-lock.log"
-          # Cargo has no exclude-newer: bump everything, then the script keeps
-          # only the bumps published outside the window (checking crates.io
-          # publish dates, failing closed) and writes the two-ecosystem PR report.
+          # Cargo applies the same window itself ([registry]
+          # global-min-publish-age in .cargo/config.toml, Rust 1.100+). The
+          # script fails if the two windows disagree, then writes the PR report.
           cargo update 2>&1 | tee "$RUNNER_TEMP/deps/cargo-update.log"
           cargo update --manifest-path fuzz/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/deps/fuzz-update.log"
           python3 dev/scripts/bump_deps.py cooldown --days "$cooldown" --report "$RUNNER_TEMP/deps/report.md"

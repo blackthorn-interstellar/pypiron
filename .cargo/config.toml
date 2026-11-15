@@ -1,0 +1,7 @@
+# Release-age cooldown: `cargo update` and `cargo add` skip any crate version
+# published in the last fortnight (needs Rust 1.100+; older cargo ignores it).
+# Versions already in Cargo.lock are unaffected. Keep the window equal to
+# `[tool.uv] exclude-newer` in pyproject.toml. A security fix that cannot wait:
+#   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>
+[registry]
+global-min-publish-age = "14 days"

@@ -91,6 +91,9 @@ overnight — it has happened here, 26 trees deep.
   - Reads never depend on writes. A read path may not gain a storage write, a
     lookup on the write bucket or leader, or an upstream call that fails the
     request. Booting may not require a write to succeed.
+  - Every side of a partition acts as the master. No path may wait for, or
+    refuse without, a peer, a quorum, the leader, or a specific bucket; diverge
+    now and merge on heal.
   - "Could not check" is not "bad". When a refresh fails, keep serving on the
     last known answer and alarm; refuse only on a recorded verdict.
   - A new per-request storage round trip, timeout, or size/rate limit is a

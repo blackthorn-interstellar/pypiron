@@ -27,10 +27,7 @@ use crate::app::AppState;
 use crate::deps::parse_requirement;
 use crate::layout::PACKAGES_PREFIX;
 use crate::names::infer_version_from_filename;
-use crate::sidecar::{
-    is_artifact, metadata_key, FROZEN_SUFFIX, METADATA_SUFFIX, MIRROR_QUARANTINED_SUFFIX,
-    TOMBSTONE_SUFFIX,
-};
+use crate::sidecar::{is_artifact, metadata_key, METADATA_SUFFIX};
 use crate::storage::{is_not_found, Storage, SHARD_CHARS};
 use crate::worker::STATE_PREFIX;
 
@@ -96,7 +93,7 @@ pub(crate) fn newest_listed(
     newest(members.iter().copied().filter(|name| {
         is_artifact(name)
             && has(name, METADATA_SUFFIX)
-            && ![TOMBSTONE_SUFFIX, FROZEN_SUFFIX, MIRROR_QUARANTINED_SUFFIX]
+            && !crate::sidecar::FENCE_SUFFIXES
                 .iter()
                 .any(|suffix| has(name, suffix))
             && !state

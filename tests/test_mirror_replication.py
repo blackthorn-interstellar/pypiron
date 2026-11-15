@@ -1,9 +1,9 @@
 """Mirror content replicates as truth across buckets.
 
-`sync --to` uploads (``mirror=true``, sidecar ``snapshot=true``) are the
+`sync --to` uploads (``mirror=true``) are the
 operator's chosen corpus, replicated exactly like private truth: fan-out before
 ack, then any single bucket serves the whole mirror index. Proxy-cache fills
-(``snapshot=false``) also replicate now — asynchronously, via a post-serve
+also replicate now — asynchronously, via a post-serve
 ``_repl/`` note the sweep drains — so the fleet converges on cached bytes too.
 Assertions inspect each bucket directly through `mc`, independent of what a
 server reports.
@@ -102,10 +102,10 @@ def _seed_mirror_cache_record(minio, bucket, pkg, filename, body: str) -> None:
 
 
 def _seed_mirror_snapshot_record(minio, bucket, pkg, filename, body: str) -> None:
-    """Seed a `sync --to` snapshot record — a mirror sidecar carrying
-    ``snapshot=true`` — directly into one bucket, the way an existing
-    single-bucket mirror corpus already holds it. It rides the replicator, so a
-    bucket added later backfills it."""
+    """Seed a `sync --to` record directly into one bucket, the way an existing
+    single-bucket mirror corpus already holds it — including the retired
+    ``snapshot`` bit older servers wrote, which must be ignored. It rides the
+    replicator, so a bucket added later backfills it."""
     key = f"packages/{pkg}/{filename}"
     sidecar = {
         "sha256": hashlib.sha256(body.encode()).hexdigest(),
@@ -142,7 +142,7 @@ def test_mirror_snapshot_replicates_and_survives_write_bucket_loss(
     minio_two, s3_server_multi, tmp_path
 ):
     """The archetype: a `sync --to` snapshot lands in BOTH buckets (origin
-    mirror, snapshot=true), so killing the write bucket still serves the
+    mirror), so killing the write bucket still serves the
     mirror bytes from the peer — what multi-region.md promised but the old
     bucket-local mirror could never deliver."""
     server = s3_server_multi
@@ -167,7 +167,6 @@ def test_mirror_snapshot_replicates_and_survives_write_bucket_loss(
     for bucket in (a, b):
         sidecar = json.loads(minio_get_key_in(minio, bucket, f"{akey}.meta.json"))
         assert sidecar["origin"] == "mirror", bucket
-        assert sidecar["snapshot"] is True, bucket
         claim = json.loads(minio_get_key_in(minio, bucket, f"packages/{pkg}/.origin"))
         assert claim["origin"] == "mirror", bucket
 
@@ -215,11 +214,9 @@ def test_proxy_cache_mirror_record_replicates_to_the_peer(minio_two, s3_server_m
         what="proxy cache converges to the peer bucket",
     )
     assert minio_object_sha256(minio, b, cache_key) == minio_object_sha256(minio, a, cache_key)
-    # It arrives as a mirror record (origin mirror, no snapshot bit): a cache, not
-    # promoted to a `sync --to` snapshot.
+    # It arrives as a mirror record.
     peer_sidecar = json.loads(minio_get_key_in(minio, b, cache_meta))
     assert peer_sidecar["origin"] == "mirror"
-    assert peer_sidecar.get("snapshot", False) is False
     assert origin_owner(minio_get_key_in(minio, b, "packages/cachelocal/.origin")) == "mirror"
 
 
@@ -277,7 +274,7 @@ def test_existing_mirror_corpus_backfills_onto_an_added_bucket(
       * leave the pre-seeded package intact (reconcile degrades to a verify pass,
         never a duplicate or a corruption),
 
-    then a fresh `sync --to` upload of a new package stamps ``snapshot=true`` and
+    then a fresh `sync --to` upload of a new package
     fans out to both buckets — the re-sync path the migration guide points at.
     """
     server = s3_server_multi
@@ -302,13 +299,13 @@ def test_existing_mirror_corpus_backfills_onto_an_added_bucket(
         what="existing corpus backfilled onto the added bucket",
     )
     assert minio_object_sha256(minio, b, bf_key) == minio_object_sha256(minio, a, bf_key)
-    assert json.loads(minio_get_key_in(minio, b, f"{bf_key}.meta.json"))["snapshot"] is True
+    assert json.loads(minio_get_key_in(minio, b, f"{bf_key}.meta.json"))["origin"] == "mirror"
 
     # The pre-seeded package is untouched and still matches a.
     assert minio_object_sha256(minio, b, ps_key) == minio_object_sha256(minio, a, ps_key)
 
-    # Re-run `sync --to`: a fresh mirror upload on the fleet stamps snapshot=true
-    # and fans out to both buckets.
+    # Re-run `sync --to`: a fresh mirror upload on the fleet fans out to both
+    # buckets.
     fresh = make_wheel("corpusfresh", "2.0", tmp_path)
     _mirror_upload(server, fresh)
     wait_for_file_in_index(server["simple"], "corpusfresh", fresh.name)
@@ -320,10 +317,6 @@ def test_existing_mirror_corpus_backfills_onto_an_added_bucket(
             what=f"fresh re-sync upload fanned out to {bucket}",
         )
         assert minio_object_sha256(minio, bucket, fresh_key) == fresh_sha, bucket
-        assert (
-            json.loads(minio_get_key_in(minio, bucket, f"{fresh_key}.meta.json"))["snapshot"]
-            is True
-        ), bucket
 
 
 def test_divergent_snapshot_bytes_freeze_both_buckets(s3_servers_multi, tmp_path):

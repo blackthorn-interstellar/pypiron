@@ -81,10 +81,6 @@ struct AbsSidecar {
     yank_epoch: u8,
     /// Server-stamped receive time (ms). `None` on mirror/backfilled sidecars.
     epoch_ms: Option<u16>,
-    /// Provenance of a mirror record: true on a `sync --to` snapshot, false on a
-    /// proxy cache and on private records. Both mirror kinds replicate now — the
-    /// merge does not arbitrate this bit; it only rides the sidecar_merge winner.
-    snapshot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -206,7 +202,6 @@ fn to_sidecar(a: &AbsSidecar) -> Sidecar {
         upload_epoch_ms: a.epoch_ms.map(u64::from),
         yank_epoch: u64::from(a.yank_epoch),
         upload_time_revision: 0,
-        snapshot: a.snapshot,
         store_checksum: None,
     }
 }
@@ -370,7 +365,7 @@ fn apply_verdict(w: &mut World, file: u8, verdict: &Verdict) {
             };
             // copy_live claims the destination ahead of the bytes: a private
             // copy runs ensure_private_origin (private is terminal, and it DOES
-            // demote a mirror claim); a mirror copy — snapshot or proxy cache —
+            // demote a mirror claim); a mirror copy
             // runs ensure_mirror_origin, which claims an absent name but never
             // demotes a destination that already holds private truth.
             match sc.origin {
@@ -538,8 +533,6 @@ fn backfill_once(w: &World, bucket: u8, file: u8) -> Option<World> {
         yanked: false,
         yank_epoch: 0,
         epoch_ms: None,
-        // A backfilled sidecar cannot prove it was a snapshot: stays a cache.
-        snapshot: false,
     });
     Some(next)
 }
@@ -604,7 +597,6 @@ fn writer_step(w: &World, idx: usize) -> Option<World> {
                 yanked: false,
                 yank_epoch: 0,
                 epoch_ms: Some(epoch),
-                snapshot: false,
             });
             next.acked.insert((file, byte));
             advance(&mut next, WriterPc::Done);
@@ -629,7 +621,6 @@ fn writer_step(w: &World, idx: usize) -> Option<World> {
                 yanked: false,
                 yank_epoch: 0,
                 epoch_ms: None,
-                snapshot: false,
             });
             advance(&mut next, WriterPc::SidecarWritten);
             Some(next)
@@ -1121,7 +1112,7 @@ fn mirror_cache_replicates_to_peer() {
 
 /// Two proxy caches of one immutable filename that disagree on bytes — the
 /// upstream-compromise signal. It used to be a silent per-bucket Noop; now the
-/// merge freezes both, exactly like two divergent snapshots, and the buckets
+/// merge freezes both, and the buckets
 /// still converge (both frozen).
 #[test]
 fn mirror_cache_byte_conflict_freezes() {
@@ -1253,16 +1244,6 @@ mod conformance {
             yanked,
             yank_epoch,
             epoch_ms,
-            // `snap` below builds the snapshot-provenance variants.
-            snapshot: false,
-        };
-        let snap = |sha_of: u8, yanked: bool, yank_epoch: u8| AbsSidecar {
-            sha_of,
-            origin: MOrigin::Mirror,
-            yanked,
-            yank_epoch,
-            epoch_ms: None,
-            snapshot: true,
         };
         vec![
             // Absent.
@@ -1305,22 +1286,10 @@ mod conformance {
                 sidecar: Some(sc(1, MOrigin::Mirror, false, 0, None)),
                 ..FileRec::default()
             },
-            // Live mirror SNAPSHOTS (snapshot=true): two byte variants and a
-            // yanked one, so the conformance pass exercises the snapshot Copy,
-            // the two-snapshot divergent Freeze, and the mirror yank merge.
+            // Live mirror, yanked at a higher epoch: the mirror yank merge.
             FileRec {
                 artifact: Some(0),
-                sidecar: Some(snap(0, false, 0)),
-                ..FileRec::default()
-            },
-            FileRec {
-                artifact: Some(1),
-                sidecar: Some(snap(1, false, 0)),
-                ..FileRec::default()
-            },
-            FileRec {
-                artifact: Some(0),
-                sidecar: Some(snap(0, true, 2)),
+                sidecar: Some(sc(0, MOrigin::Mirror, true, 2, None)),
                 ..FileRec::default()
             },
             // Bare: artifact, no sidecar (crashed writer debris).
@@ -1501,7 +1470,6 @@ mod conformance {
             sha_of,
             origin,
             yanked: !matches!(sc.yanked.normalized(), Yanked::Flag(false)),
-            snapshot: sc.snapshot,
             yank_epoch: u8::try_from(sc.yank_epoch).expect("small epochs"),
             epoch_ms: sc
                 .upload_epoch_ms
@@ -1880,7 +1848,6 @@ mod conformance {
                                 yanked: false,
                                 yank_epoch: 0,
                                 epoch_ms: None,
-                                snapshot: false,
                             }),
                             ..FileRec::default()
                         },
@@ -1973,7 +1940,6 @@ mod conformance {
             yanked: false,
             yank_epoch: 0,
             epoch_ms: Some(0),
-            snapshot: false,
         };
         let (dst, err) = run("gone-private-sidecar", |dst| {
             dst.insert(&origin_key(PKG), MIRROR.as_bytes().to_vec());
@@ -2199,7 +2165,6 @@ mod viz {
             "yanked": sc.yanked,
             "yank_epoch": sc.yank_epoch,
             "epoch_ms": sc.epoch_ms,
-            "snapshot": sc.snapshot,
         })
     }
 

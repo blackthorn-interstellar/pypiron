@@ -15,9 +15,7 @@ use tracing::{debug, error, warn};
 
 use crate::app::AppState;
 use crate::layout::PACKAGES_PREFIX;
-use crate::sidecar::{
-    frozen_key, metadata_key, mirror_quarantined_key, provenance_key, sidecar_key, tombstone_key,
-};
+use crate::sidecar::{dropped_record_keys, frozen_key, record_object_keys, tombstone_key};
 use crate::storage::Storage;
 
 /// Floor for [`drop_orphan_companions`]' age gate, independent of
@@ -51,13 +49,13 @@ pub async fn write(storage: &dyn Storage, artifact_key: &str, filename: &str) ->
 /// body. `filenames` are artifact base names the audit already observed sitting
 /// beside their own `.tombstone` in the same listing (single- and multi-bucket
 /// alike): the tombstone fences the name but the live bytes stayed downloadable
-/// by direct URL. Drop the body and its companions, keeping the tombstone — the
-/// exact tail of the ordinary delete path. Returns how many bodies were dropped.
+/// by direct URL. Drop the body, its companions and the markers the tombstone
+/// subsumes, keeping the tombstone — the exact tail of the ordinary delete path
+/// ([`dropped_record_keys`]). Returns how many filenames were finished.
 /// The tombstone HEAD is re-confirmed so a stale listing can never delete a body
-/// that is not actually fenced, and `.frozen` absence is re-confirmed so a frozen
-/// conflict (a preserved body behind a tombstone + freeze marker) is never
-/// mistaken for a crashed delete and dropped. Write ordering already keeps the
-/// two apart; this makes the invariant explicit at delete time.
+/// that is not actually fenced. A filename that is also `.frozen` is left alone:
+/// a freeze torn before its record was dropped is finished by the cross-bucket
+/// merge that created it, which first proves the `_quarantine/` copy.
 pub async fn complete_interrupted_deletes(
     storage: &dyn Storage,
     pkg: &str,
@@ -72,19 +70,12 @@ pub async fn complete_interrupted_deletes(
         if storage.head_exists(&frozen_key(&akey)).await? {
             continue;
         }
-        // The caller flags filenames whose listing shows record objects left
-        // beside a bare tombstone — a live body (crash before the artifact
-        // delete) or an orphaned sidecar/companion (crash between the artifact
-        // delete and the companion deletes). Either way the tombstone
-        // authorizes dropping whatever remains.
-        storage
-            .delete_keys(&[
-                akey.clone(),
-                sidecar_key(&akey),
-                metadata_key(&akey),
-                provenance_key(&akey),
-            ])
-            .await?;
+        // The caller flags filenames whose listing reads as an unsettled
+        // tombstone — a live body (crash before the artifact delete), an
+        // orphaned sidecar/companion (crash between the artifact delete and
+        // the companion deletes), or a demotion fence the delete landed over.
+        // Either way the tombstone authorizes dropping whatever remains.
+        storage.delete_keys(&dropped_record_keys(&akey)).await?;
         completed += 1;
     }
     Ok(completed)
@@ -112,9 +103,11 @@ pub async fn complete_interrupted_deletes(
 /// writes a live upload is indistinguishable from debris by shape alone. Three
 /// gates separate them, and all three must pass before anything is deleted:
 ///
-/// - one fresh `packages/<pkg>/` listing re-checks all four anchors (body,
-///   `.tombstone`, `.frozen`, `.mirror-quarantined`) — a stale audit listing
-///   never authorizes a delete on its own;
+/// - one fresh `packages/<pkg>/` listing re-checks the three anchors (body,
+///   `.tombstone`, `.frozen`) — a stale audit listing never authorizes a
+///   delete on its own. A `.mirror-quarantined` fence is not an anchor: a
+///   settled demotion is the bare fence, so companions under one with no body
+///   are the tail of a torn settle, and dropping them leaves the fence standing;
 /// - no companion younger than [`AGE_FLOOR`] (or `state.intent_grace`, whichever
 ///   is longer) is ever dropped. Debris is old by definition; no writer sits a
 ///   whole grace window between its sidecar and its body, so the age gate is
@@ -164,23 +157,19 @@ pub async fn drop_orphan_companions(
     for filename in filenames {
         let akey = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
         // Any anchor re-observed under a fresh read means the companions still
-        // describe real evidence (a live body, a fenced name, or quarantined
-        // canonical bytes) — leave them untouched.
+        // describe a live body, or belong to a delete or freeze that owns
+        // their removal — leave them untouched.
         if listed.contains_key(&akey)
             || listed.contains_key(&tombstone_key(&akey))
             || listed.contains_key(&frozen_key(&akey))
-            || listed.contains_key(&mirror_quarantined_key(&akey))
         {
             continue;
         }
-        let companions: Vec<String> = [
-            sidecar_key(&akey),
-            metadata_key(&akey),
-            provenance_key(&akey),
-        ]
-        .into_iter()
-        .filter(|key| listed.contains_key(key))
-        .collect();
+        let [_body, sidecar, metadata, provenance] = record_object_keys(&akey);
+        let companions: Vec<String> = [sidecar, metadata, provenance]
+            .into_iter()
+            .filter(|key| listed.contains_key(key))
+            .collect();
         if companions.is_empty() {
             continue;
         }

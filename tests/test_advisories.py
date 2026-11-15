@@ -859,6 +859,31 @@ def test_ac4_materialized_listing_scrubs_blocked_file(
         )
 
 
+def test_project_page_does_not_headline_a_blocked_newest_version(
+    tmp_path_factory, pypiron_bin, tmp_path
+):
+    """When the newest version is the MAL-blocked one, the project page shows the
+    newest version installers can resolve and links only its files, matching
+    `/simple/`. It used to headline the blocked version and link a wheel that
+    answers 403."""
+    feed = make_osv_zip(tmp_path / "osv.zip", canonical_records())
+    with advisory_server(tmp_path_factory, pypiron_bin, feed) as server:
+        base = server["base_url"]
+        assert _poll_metric(base, "pypiron_advisory_snapshot_age_seconds") is not None
+        bad = make_wheel(MAL_EXACT_PKG, MAL_EXACT_VERSION, tmp_path)
+        older = make_wheel(MAL_EXACT_PKG, "1.0.0", tmp_path)
+        for dist in (bad, older):
+            _mirror_upload(server, dist)
+        wait_for_file_in_index(server["simple"], MAL_EXACT_PKG, older.name)
+
+        code, body, _ = http_get(f"{base}/project/{MAL_EXACT_PKG}/")
+        assert code == 200, code
+        page = body.decode()
+        assert older.name in page, "the resolvable version's file is missing"
+        assert bad.name not in page, "the blocked file is still linked"
+        assert MAL_EXACT_ID in page, "the advisory panel must still name the block"
+
+
 def test_block_set_change_rescrubs_listing_and_offline_tools_agree(
     tmp_path_factory, pypiron_bin, tmp_path
 ):

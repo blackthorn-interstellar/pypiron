@@ -41,6 +41,21 @@ pub const MIRROR_QUARANTINED_SUFFIX: &str = ".mirror-quarantined";
 /// longer move the body — the supersede may still be running.
 pub const SUPERSEDING_SUFFIX: &str = ".superseding";
 
+/// Every suffix an object beside an artifact body can carry. The one list: a
+/// new companion kind is added here, and [`is_artifact`], [`record_base`] and
+/// the simulator's censuses follow.
+pub const COMPANION_SUFFIXES: [&str; 7] = [
+    SIDECAR_SUFFIX,
+    METADATA_SUFFIX,
+    PROVENANCE_SUFFIX,
+    TOMBSTONE_SUFFIX,
+    FROZEN_SUFFIX,
+    MIRROR_QUARANTINED_SUFFIX,
+    SUPERSEDING_SUFFIX,
+];
+/// The markers that keep a filename out of every index.
+pub const FENCE_SUFFIXES: [&str; 3] = [TOMBSTONE_SUFFIX, FROZEN_SUFFIX, MIRROR_QUARANTINED_SUFFIX];
+
 /// Longest artifact filename a new write may store. A disk backend bounds each
 /// path component at NAME_MAX (255 bytes on Linux and macOS), and every
 /// companion is the artifact's name plus a suffix, so the longest suffix sets
@@ -148,16 +163,6 @@ pub struct Sidecar {
         skip_serializing_if = "is_zero_epoch"
     )]
     pub upload_time_revision: u64,
-    /// Provenance of a mirror record: `true` on a `sync --to` snapshot (mirror
-    /// content the operator chose), absent (serde-default `false`) on a proxy-
-    /// cache fill and every legacy sidecar. Both replicate as truth now — the bit
-    /// records *how* a mirror record entered the fleet (which picks its
-    /// propagation mechanism at write time: pre-ack fan-out for a snapshot, an
-    /// async post-serve `_repl/` note for a cache), not *whether* it replicates.
-    /// The replication merge does not arbitrate it. Meaningless for private
-    /// records, which replicate from their origin regardless.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub snapshot: bool,
     /// A provider-native content checksum of the stored artifact, captured when
     /// the bytes were first durably written and SHA-256-verified, and tagged
     /// with its algorithm. It binds a cheap provider-dialect digest (an S3
@@ -202,12 +207,6 @@ fn is_zero_epoch(epoch: &u64) -> bool {
     *epoch == 0
 }
 
-/// Serde predicate: a cache sidecar omits the `snapshot` bit entirely, so every
-/// legacy and proxy sidecar keeps its exact on-disk bytes.
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Storage key of a companion object: the artifact key with its suffix appended.
 fn companion_key(artifact_key: &str, suffix: &str) -> String {
     format!("{artifact_key}{suffix}")
@@ -247,18 +246,48 @@ pub fn superseding_key(artifact_key: &str) -> String {
     companion_key(artifact_key, SUPERSEDING_SUFFIX)
 }
 
+/// The canonical record objects for one filename: the body and everything that
+/// describes it. Never the durable fences (`.tombstone`, `.frozen`,
+/// `.mirror-quarantined`) — those outlive the record by design.
+pub fn record_object_keys(artifact_key: &str) -> [String; 4] {
+    [
+        artifact_key.to_string(),
+        sidecar_key(artifact_key),
+        metadata_key(artifact_key),
+        provenance_key(artifact_key),
+    ]
+}
+
+/// Everything a tombstone or freeze removes from under a filename: the record
+/// objects, body first, and the two markers it subsumes. A tombstone bars the
+/// filename permanently, which strictly subsumes a demotion fence that
+/// deliberately does not; and a supersede intent over a filename that just
+/// became tombstoned or frozen has nothing left to finish. Leaving either
+/// behind strands this bucket one key apart from a peer that never held it.
+/// Every delete path — the admin delete, the replicated tombstone and freeze,
+/// the audit finishing a crashed delete — removes exactly this set.
+pub fn dropped_record_keys(artifact_key: &str) -> Vec<String> {
+    let mut keys = record_object_keys(artifact_key).to_vec();
+    keys.push(mirror_quarantined_key(artifact_key));
+    keys.push(superseding_key(artifact_key));
+    keys
+}
+
+/// The artifact filename an object name belongs to: the name with its
+/// companion suffix stripped, or the name itself when it carries none.
+pub fn record_base(name: &str) -> &str {
+    COMPANION_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name)
+}
+
 /// True if `filename` (no directory part) is an artifact, not a sidecar,
 /// tombstone, freeze marker, or dotfile.
 pub fn is_artifact(filename: &str) -> bool {
     !filename.is_empty()
         && !filename.starts_with('.')
-        && !filename.ends_with(SIDECAR_SUFFIX)
-        && !filename.ends_with(METADATA_SUFFIX)
-        && !filename.ends_with(PROVENANCE_SUFFIX)
-        && !filename.ends_with(TOMBSTONE_SUFFIX)
-        && !filename.ends_with(FROZEN_SUFFIX)
-        && !filename.ends_with(MIRROR_QUARANTINED_SUFFIX)
-        && !filename.ends_with(SUPERSEDING_SUFFIX)
+        && record_base(filename).len() == filename.len()
 }
 
 #[cfg(test)]
@@ -279,15 +308,7 @@ mod tests {
 
     #[test]
     fn every_companion_of_a_new_filename_fits_name_max() {
-        for suffix in [
-            SIDECAR_SUFFIX,
-            METADATA_SUFFIX,
-            PROVENANCE_SUFFIX,
-            TOMBSTONE_SUFFIX,
-            FROZEN_SUFFIX,
-            MIRROR_QUARANTINED_SUFFIX,
-            SUPERSEDING_SUFFIX,
-        ] {
+        for suffix in COMPANION_SUFFIXES {
             assert!(
                 MAX_NEW_ARTIFACT_FILENAME_BYTES + suffix.len() <= 255,
                 "{suffix}"
@@ -386,28 +407,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_defaults_false_for_legacy_sidecars_and_round_trips() {
-        // A legacy/proxy sidecar carries no `snapshot` field: it must default to
-        // false (a proxy cache) and never serialize the bit, so the common case
-        // stays byte-identical on disk.
-        let legacy: Sidecar =
-            serde_json::from_str(r#"{"sha256":"a","size":1,"version":"1","upload-time":"t"}"#)
-                .unwrap();
-        assert!(!legacy.snapshot);
-        let out = serde_json::to_string(&legacy).unwrap();
-        assert!(
-            !out.contains("snapshot"),
-            "a cache sidecar must not serialize the snapshot bit"
-        );
-
-        // A snapshot sidecar round-trips the bit.
-        let snapshot: Sidecar = serde_json::from_str(
+    fn retired_snapshot_bit_is_ignored_on_old_sidecars() {
+        // Sidecars written before the `snapshot` provenance bit was dropped
+        // still parse, and the bit is not written back.
+        let old: Sidecar = serde_json::from_str(
             r#"{"sha256":"a","size":1,"version":"1","upload-time":"t","origin":"mirror","snapshot":true}"#,
         )
         .unwrap();
-        assert!(snapshot.snapshot);
-        let out = serde_json::to_string(&snapshot).unwrap();
-        assert!(out.contains(r#""snapshot":true"#));
+        assert!(!serde_json::to_string(&old).unwrap().contains("snapshot"));
     }
 
     #[test]

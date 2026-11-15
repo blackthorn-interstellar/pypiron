@@ -2016,17 +2016,6 @@ fn verdict_slot(verdict: &Verdict) -> usize {
     }
 }
 
-/// Companion suffixes a record name can wear; stripping one yields the
-/// filename the merge reasons about.
-const RECORD_SUFFIXES: [&str; 6] = [
-    ".meta.json",
-    ".tombstone",
-    ".frozen",
-    ".mirror-quarantined",
-    ".metadata",
-    ".provenance",
-];
-
 /// Every (package, filename) any bucket holds a record object for.
 fn record_names(
     dumps: &[BTreeMap<String, Vec<u8>>],
@@ -2043,10 +2032,7 @@ fn record_names(
             if name.contains('/') {
                 continue;
             }
-            let base = RECORD_SUFFIXES
-                .iter()
-                .find_map(|suffix| name.strip_suffix(suffix))
-                .unwrap_or(name);
+            let base = pypiron::sidecar::record_base(name);
             if pypiron::sidecar::is_artifact(base) {
                 names.insert((pkg.to_string(), base.to_string()));
             }
@@ -3533,7 +3519,7 @@ fn marker_census(dumps: &[BTreeMap<String, Vec<u8>>], pkg: &str, fname: &str) ->
             if dump.contains_key(&akey) {
                 shape.push("body");
             }
-            for suffix in RECORD_SUFFIXES {
+            for suffix in pypiron::sidecar::COMPANION_SUFFIXES {
                 if dump.contains_key(&format!("{akey}{suffix}")) {
                     shape.push(suffix);
                 }
@@ -3961,7 +3947,7 @@ async fn op_publish(
     let req = pypiron::PublishRequest {
         pkg: pkg.clone(),
         filename: fname.clone(),
-        md5: pypiron::hash::md5_hex(&body),
+        md5: Some(pypiron::hash::md5_hex(&body)),
         sha256,
         size: body.len() as u64,
         version: format!("{}.0", file + 1),

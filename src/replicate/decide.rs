@@ -16,7 +16,7 @@
 use crate::origin::{OriginState, MIRROR, PRIVATE};
 use crate::sidecar::{
     Sidecar, Yanked, FROZEN_SUFFIX, METADATA_SUFFIX, MIRROR_QUARANTINED_SUFFIX, PROVENANCE_SUFFIX,
-    SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
+    SIDECAR_SUFFIX, SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
 };
 use crate::status::{ProjectStatusDoc, VersionedProjectStatus};
 use serde::{Deserialize, Serialize};
@@ -215,28 +215,9 @@ impl Record {
 /// demotion fence ≻ body. A freeze and a tombstone read the same whatever the
 /// sidecar says; a demotion fence yields only to a private sidecar.
 pub fn classify_record(r: &Record) -> RecordState {
-    // `.superseding` is deliberately not a leftover: the delete path removes
-    // it, but nothing reaps one beside a bare tombstone, so counting it would
-    // re-fire a settled delete forever.
-    let leftovers = r.has_artifact || r.sidecar.is_some() || r.has_metadata || r.has_provenance;
-    if r.frozen {
-        return RecordState::Frozen {
-            settled: r.tombstoned && !leftovers && !r.mirror_quarantined,
-        };
-    }
-    if r.tombstoned {
-        return RecordState::Tombstoned {
-            settled: !leftovers && !r.mirror_quarantined,
-        };
-    }
-    if r.mirror_quarantined && r.sidecar.as_ref().and_then(|s| s.origin.as_deref()) != Some(PRIVATE)
-    {
-        return RecordState::QuarantinedMirror {
-            settled: !leftovers,
-        };
-    }
-    if !r.has_artifact {
-        return RecordState::Absent { debris: leftovers };
+    let private = r.sidecar.as_ref().and_then(|s| s.origin.as_deref()) == Some(PRIVATE);
+    if let Some(state) = classify_marks(r, r.sidecar.is_some(), private) {
+        return state;
     }
     match (r.sidecar.as_ref(), r.origin()) {
         (None, _) => RecordState::Bare,
@@ -247,6 +228,43 @@ pub fn classify_record(r: &Record) -> RecordState {
             superseding: r.superseding,
         },
     }
+}
+
+/// Every state that needs nothing from the sidecar beyond whether one stands
+/// and whether it is private. `None` is a body clear of every fence, whose
+/// state is in its sidecar.
+fn classify_marks(r: &Record, has_sidecar: bool, private_sidecar: bool) -> Option<RecordState> {
+    // `.superseding` is deliberately not a leftover: the delete path removes
+    // it, but nothing reaps one beside a bare tombstone, so counting it would
+    // re-fire a settled delete forever.
+    let leftovers = r.has_artifact || has_sidecar || r.has_metadata || r.has_provenance;
+    if r.frozen {
+        return Some(RecordState::Frozen {
+            settled: r.tombstoned && !leftovers && !r.mirror_quarantined,
+        });
+    }
+    if r.tombstoned {
+        return Some(RecordState::Tombstoned {
+            settled: !leftovers && !r.mirror_quarantined,
+        });
+    }
+    if r.mirror_quarantined && !private_sidecar {
+        return Some(RecordState::QuarantinedMirror {
+            settled: !leftovers,
+        });
+    }
+    (!r.has_artifact).then_some(RecordState::Absent { debris: leftovers })
+}
+
+/// [`classify_record`] for the audit, which holds a package listing and no
+/// sidecar bodies (`has` as in [`Record::from_listing`]). `None` is an unfenced
+/// body. A sidecar is read as not private, which only matters under a
+/// `.mirror-quarantined` fence, and there the audit owes both readings the
+/// same thing: with a body the demotion scan decides, and without one the
+/// stranded sidecar goes and the fence stays.
+pub fn classify_listing(has: impl Fn(&str) -> bool) -> Option<RecordState> {
+    let has_sidecar = has(SIDECAR_SUFFIX);
+    classify_marks(&Record::from_listing(has, None, None), has_sidecar, false)
 }
 
 /// Whether a filename's `.tombstone` and `.frozen` markers alone settle it as
@@ -386,10 +404,7 @@ pub fn decide(a: &Record, b: &Record) -> Verdict {
         (Bare | Untyped, _) | (_, Bare | Untyped) => Verdict::Defer,
         (Absent { .. }, Absent { .. }) => Verdict::Noop,
         // Every live record copies to an absent peer: private truth, a `sync --to`
-        // snapshot, and a proxy-cache fill alike. The snapshot/cache distinction is
-        // write-time provenance (it picks the *propagation mechanism* — pre-ack
-        // fan-out vs an async `_repl/` note — not *whether* a mirror record
-        // replicates). The merge no longer branches on it.
+        // upload, and a proxy-cache fill alike.
         (Live { .. }, Absent { .. }) => Verdict::Copy(Side::A),
         (Absent { .. }, Live { .. }) => Verdict::Copy(Side::B),
         (
@@ -436,8 +451,7 @@ pub fn decide(a: &Record, b: &Record) -> Verdict {
                     (Origin::Private, Origin::Mirror) => Verdict::Supersede(Side::A),
                     (Origin::Mirror, Origin::Private) => Verdict::Supersede(Side::B),
                     // Two mirror bodies disagree on bytes under one immutable
-                    // PyPI filename — an upstream-compromise signal regardless of
-                    // whether either side is a snapshot or a lazy cache (both are
+                    // PyPI filename — an upstream-compromise signal (both are
                     // sha-verified against upstream before commit, so this is not
                     // transit corruption). Mirror sidecars carry no upload-epoch,
                     // so there is no trustworthy order: fail closed and freeze
@@ -588,7 +602,6 @@ pub(crate) mod tests {
             yank_epoch: epoch,
             upload_time_revision: 0,
             upload_epoch_ms: None,
-            snapshot: false,
             store_checksum: None,
         }
     }
@@ -605,19 +618,6 @@ pub(crate) mod tests {
             superseding: false,
             pkg_origin: None,
         }
-    }
-
-    /// A mirror **snapshot** record: `sync --to` content, `snapshot=true`. Both
-    /// this and a proxy cache (`live(_, MIRROR)`, `snapshot=false`) replicate as
-    /// truth now; the bit only records provenance.
-    pub(crate) fn snapshot(sha: &str) -> Record {
-        let mut record = live(sha, MIRROR);
-        record
-            .sidecar
-            .as_mut()
-            .expect("test record has a sidecar")
-            .snapshot = true;
-        record
     }
 
     fn live_at(sha: &str, upload_epoch_ms: u64) -> Record {
@@ -657,9 +657,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn listing_classification_agrees_with_the_record_one() {
+        // Every combination of a filename's objects, under a mirror and a
+        // private sidecar: the audit's listing-only reading is the merge's.
+        let suffixes = [
+            "",
+            SIDECAR_SUFFIX,
+            METADATA_SUFFIX,
+            PROVENANCE_SUFFIX,
+            TOMBSTONE_SUFFIX,
+            FROZEN_SUFFIX,
+            MIRROR_QUARANTINED_SUFFIX,
+        ];
+        for bits in 0u8..128 {
+            let has = |suffix: &str| {
+                suffixes
+                    .iter()
+                    .position(|s| *s == suffix)
+                    .is_some_and(|i| bits & (1 << i) != 0)
+            };
+            for origin in [MIRROR, PRIVATE] {
+                let sidecar = has(SIDECAR_SUFFIX).then(|| sc("x", origin, Yanked::Flag(false), 0));
+                let full = classify_record(&Record::from_listing(has, sidecar, None));
+                let listed = classify_listing(has);
+                // The one reading a listing cannot make: a private sidecar
+                // under a bare demotion fence.
+                if origin == PRIVATE
+                    && has(SIDECAR_SUFFIX)
+                    && has(MIRROR_QUARANTINED_SUFFIX)
+                    && !has(TOMBSTONE_SUFFIX)
+                    && !has(FROZEN_SUFFIX)
+                {
+                    assert_eq!(
+                        listed,
+                        Some(RecordState::QuarantinedMirror { settled: false })
+                    );
+                    continue;
+                }
+                match listed {
+                    Some(state) => assert_eq!(state, full, "bits {bits:07b}"),
+                    None => assert!(
+                        matches!(full, RecordState::Live { .. } | RecordState::Bare),
+                        "bits {bits:07b}: {full:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mirror_cache_replicates() {
-        // A proxy-cache fill (`snapshot=false`) now replicates as truth like a
-        // snapshot: it copies to an empty peer instead of staying bucket-local.
+        // A mirror record — a proxy-cache fill or a `sync --to` upload — replicates
+        // as truth: it copies to an empty peer instead of staying bucket-local.
         assert_eq!(
             decide(&live("x", MIRROR), &absent()),
             Verdict::Copy(Side::A)
@@ -685,97 +734,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mirror_snapshot_copies_to_an_empty_peer() {
-        // A `sync --to` snapshot (snapshot=true) copies to an empty peer, exactly
-        // like a cache — the merge does not distinguish them.
-        assert_eq!(decide(&snapshot("x"), &absent()), Verdict::Copy(Side::A));
-        assert_eq!(decide(&absent(), &snapshot("x")), Verdict::Copy(Side::B));
-    }
-
-    #[test]
-    fn same_bytes_never_un_yanks_across_provenance() {
-        // The fail-open trap: a snapshot (unyanked, epoch 0) meets a cache
-        // (yanked, epoch 0) of the same bytes. A "snapshot wins" pick would adopt
-        // the snapshot's sidecar verbatim and silently un-yank. `yank_merge`
-        // instead keeps the equal-epoch yanked side, so the withdrawal survives
-        // regardless of which side is the operator snapshot.
-        let mut snap = snapshot("x"); // unyanked, epoch 0, snapshot=true
-        let mut cache = live("x", MIRROR); // epoch 0, snapshot=false
-        cache.sidecar = Some(sc("x", MIRROR, Yanked::Flag(true), 0));
-        assert_eq!(decide(&snap, &cache), Verdict::AdoptSidecar(Side::B));
-        assert_eq!(decide(&cache, &snap), Verdict::AdoptSidecar(Side::A));
-        // And the symmetric arrangement: snapshot yanked, cache clear.
-        snap.sidecar = Some(sc("x", MIRROR, Yanked::Flag(true), 0));
-        snap.sidecar.as_mut().expect("snapshot sidecar").snapshot = true;
-        cache.sidecar = Some(sc("x", MIRROR, Yanked::Flag(false), 0));
-        assert_eq!(decide(&snap, &cache), Verdict::AdoptSidecar(Side::A));
-    }
-
-    #[test]
-    fn two_snapshots_same_bytes_converge_yank_state() {
-        // The higher yank epoch wins, exactly like private — this is what makes a
-        // mirror yank converge across buckets (gap 6).
-        let mut yanked = snapshot("x");
-        yanked.sidecar = Some(sc("x", MIRROR, Yanked::Flag(true), 2));
-        yanked.sidecar.as_mut().expect("snapshot sidecar").snapshot = true;
-        assert_eq!(
-            decide(&yanked, &snapshot("x")),
-            Verdict::AdoptSidecar(Side::A)
-        );
-        assert_eq!(
-            decide(&snapshot("x"), &yanked),
-            Verdict::AdoptSidecar(Side::B)
-        );
+    fn same_bytes_never_un_yanks_at_an_equal_epoch() {
+        // The fail-open trap: an unyanked mirror record meets a yanked one of
+        // the same bytes at the same epoch. `yank_merge` keeps the yanked side,
+        // so the withdrawal survives whichever bucket holds it.
+        let clear = live("x", MIRROR);
+        let mut yanked = live("x", MIRROR);
+        yanked.sidecar = Some(sc("x", MIRROR, Yanked::Flag(true), 0));
+        assert_eq!(decide(&clear, &yanked), Verdict::AdoptSidecar(Side::B));
+        assert_eq!(decide(&yanked, &clear), Verdict::AdoptSidecar(Side::A));
     }
 
     #[test]
     fn two_mirror_bodies_diverging_bytes_freeze() {
         // Two byte-sets under one immutable name, no trustworthy order (mirror
-        // sidecars carry no upload-epoch): fail closed, freeze both. Holds for
-        // any mix of snapshot and cache — the merge does not distinguish them.
-        assert_eq!(decide(&snapshot("x"), &snapshot("y")), Verdict::Freeze);
+        // sidecars carry no upload-epoch): fail closed, freeze both.
         assert_eq!(
             decide(&live("x", MIRROR), &live("y", MIRROR)),
             Verdict::Freeze
         );
-        assert_eq!(decide(&snapshot("x"), &live("y", MIRROR)), Verdict::Freeze);
     }
 
     #[test]
-    fn snapshot_paired_with_cache_converges() {
-        // The previously-Noop mixed pair now converges coherently. Same bytes
-        // differing only in the provenance bit: a deterministic, symmetric adopt
-        // (never a Noop-forever divergent fixpoint). The two calls pick opposite
-        // sides — the same physical outcome with the side swapped.
-        let ab = decide(&snapshot("x"), &live("x", MIRROR));
-        let ba = decide(&live("x", MIRROR), &snapshot("x"));
-        assert!(matches!(ab, Verdict::AdoptSidecar(_)), "{ab:?}");
+    fn private_beats_a_mirror_record() {
         assert_eq!(
-            ba,
-            match ab {
-                Verdict::AdoptSidecar(Side::A) => Verdict::AdoptSidecar(Side::B),
-                Verdict::AdoptSidecar(Side::B) => Verdict::AdoptSidecar(Side::A),
-                other => panic!("expected an AdoptSidecar, got {other:?}"),
-            }
-        );
-        // Different bytes freeze (covered by two_mirror_bodies_diverging_bytes_freeze);
-        // an absent peer just gets a copy from whichever side is live.
-        assert_eq!(decide(&snapshot("x"), &absent()), Verdict::Copy(Side::A));
-        assert_eq!(
-            decide(&absent(), &live("x", MIRROR)),
-            Verdict::Copy(Side::B)
-        );
-    }
-
-    #[test]
-    fn private_still_beats_a_mirror_snapshot() {
-        // The snapshot bit never lifts mirror above private truth.
-        assert_eq!(
-            decide(&live("x", PRIVATE), &snapshot("y")),
+            decide(&live("x", PRIVATE), &live("y", MIRROR)),
             Verdict::Supersede(Side::A)
         );
         assert_eq!(
-            decide(&live("x", PRIVATE), &snapshot("x")),
+            decide(&live("x", PRIVATE), &live("x", MIRROR)),
             Verdict::AdoptSidecar(Side::A)
         );
     }
@@ -1032,10 +1019,6 @@ pub(crate) mod tests {
         );
         assert_eq!(
             decide(&live("x", MIRROR), &demoted()),
-            Verdict::SettleMirrorQuarantine
-        );
-        assert_eq!(
-            decide(&demoted(), &snapshot("x")),
             Verdict::SettleMirrorQuarantine
         );
     }

@@ -50,7 +50,11 @@ const CT_JSON: &str = render::SIMPLE_JSON_CONTENT_TYPE;
 const CT_HTML: &str = render::SIMPLE_HTML_CONTENT_TYPE;
 /// Indexes change on every rebuild: always revalidate, never stale.
 const INDEX_CACHE_CONTROL: &str = "no-cache";
-/// Filenames are immutable, so artifact bytes can be cached forever.
+/// Filenames are immutable, so artifact bytes can be cached forever. That is a
+/// statement about the bytes, not about whether the name stays servable: a
+/// quarantine, malware block or delete is not seen by a shared cache that
+/// already holds the file, so the manual tells operators to purge it
+/// (docs/security.md).
 const ARTIFACT_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// The same, for a server whose reads are credential-gated: still immutable, but
 /// a shared cache must not store one reader's bytes and hand them to the next
@@ -660,6 +664,7 @@ async fn proxy_package_index(
     let revalidated = if_none_match(headers, &[&*rendered.etag]);
     let builder = Response::builder()
         .header(header::ETAG, &*rendered.etag)
+        .header(header::VARY, "Accept")
         .header(header::CACHE_CONTROL, INDEX_CACHE_CONTROL);
     let response = if revalidated {
         builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
@@ -772,11 +777,7 @@ fn render_index_variant(
     // Content negotiation against the precompressed variant: zero per-request
     // CPU — big indexes were NIC-bound, and gzip is a ~5-7x cut in bytes.
     // Each representation carries its own strong ETag (hence Vary).
-    let accepts_gzip = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("gzip"))
-        .unwrap_or(false);
+    let accepts_gzip = accept_q(headers, header::ACCEPT_ENCODING, &["gzip"]) > 0.0;
     let (variant, encoding) = match (gzip, accepts_gzip) {
         (Some(gz), true) => (gz, Some("gzip")),
         _ => (identity, None),
@@ -786,7 +787,9 @@ fn render_index_variant(
 
     let mut builder = Response::builder()
         .header(header::ETAG, &*variant.etag)
-        .header(header::VARY, "Accept-Encoding")
+        // One URL answers HTML or JSON by `Accept`, and either one gzipped or
+        // not: a shared cache must key on both.
+        .header(header::VARY, "Accept, Accept-Encoding")
         .header(header::CACHE_CONTROL, cache_control);
     if let Some(enc) = encoding {
         builder = builder.header(header::CONTENT_ENCODING, enc);
@@ -1459,16 +1462,50 @@ fn found_redirect(url: &str) -> Response<Body> {
 }
 
 /// --- Helpers --------------------------------------------------------------
-/// Check if the client accepts JSON response (PEP 691)
+/// The media types that select the PEP 691 JSON index, and the ones that select
+/// the HTML one. `latest` is the spec's alias for the newest version served.
+const JSON_ACCEPT: &[&str] = &[
+    "application/vnd.pypi.simple.v1+json",
+    "application/vnd.pypi.simple.latest+json",
+    "application/json",
+];
+const HTML_ACCEPT: &[&str] = &[
+    "application/vnd.pypi.simple.v1+html",
+    "application/vnd.pypi.simple.latest+html",
+    "text/html",
+];
+
+/// The highest q-value a request header (`Accept`, `Accept-Encoding`) gives any
+/// of `tokens`; `0.0` when none is named or the only mention is `;q=0`.
+/// Wildcards are not matched: they never change which default is served.
+fn accept_q(headers: &HeaderMap, name: header::HeaderName, tokens: &[&str]) -> f32 {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            let token = parts.next()?;
+            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+                return None;
+            }
+            let q = parts
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
+                .map_or(Some(1.0), |(_, v)| v.trim().parse::<f32>().ok())?;
+            Some(q.clamp(0.0, 1.0))
+        })
+        .fold(0.0, f32::max)
+}
+
+/// Whether the client prefers the PEP 691 JSON index: it names a JSON type with
+/// a non-zero q-value at least as high as any HTML type it names. Everything
+/// else — no `Accept`, `*/*`, an unsupported API version — gets HTML, the
+/// default PEP 691 allows.
 fn accepts_json(headers: &HeaderMap) -> bool {
-    if let Some(accept) = headers.get(header::ACCEPT) {
-        if let Ok(accept_str) = accept.to_str() {
-            // Check for PEP 691 media type or generic application/json
-            return accept_str.contains("application/vnd.pypi.simple.v1+json")
-                || accept_str.contains("application/json");
-        }
-    }
-    false
+    let json = accept_q(headers, header::ACCEPT, JSON_ACCEPT);
+    json > 0.0 && json >= accept_q(headers, header::ACCEPT, HTML_ACCEPT)
 }
 
 #[cfg(test)]
@@ -1476,6 +1513,40 @@ mod tests {
     use crate::buckets::{BucketHandle, BucketSet};
 
     use super::*;
+
+    fn accept(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn json_is_negotiated_by_q_value() {
+        // What pip and uv send.
+        assert!(accepts_json(&accept(
+            "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01"
+        )));
+        assert!(accepts_json(&accept("application/json")));
+        assert!(accepts_json(&accept(
+            "application/vnd.pypi.simple.latest+json"
+        )));
+        // A lower-ranked or refused JSON type does not win.
+        assert!(!accepts_json(&accept(
+            "application/vnd.pypi.simple.v1+json;q=0.1, text/html;q=0.9"
+        )));
+        assert!(!accepts_json(&accept(
+            "application/vnd.pypi.simple.v1+json;q=0"
+        )));
+        // Browsers, wildcards, an unsupported version, no header: HTML.
+        assert!(!accepts_json(&accept(
+            "text/html,application/xhtml+xml,*/*;q=0.8"
+        )));
+        assert!(!accepts_json(&accept("*/*")));
+        assert!(!accepts_json(&accept(
+            "application/vnd.pypi.simple.v2+json"
+        )));
+        assert!(!accepts_json(&HeaderMap::new()));
+    }
 
     #[tokio::test]
     async fn multi_bucket_download_rejects_freeze_and_delete_markers() {

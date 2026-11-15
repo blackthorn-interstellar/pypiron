@@ -736,14 +736,7 @@ mod tests {
     #[test]
     fn only_artifact_bodies_are_history_tracked() {
         assert!(is_canonical_artifact("packages/p/p-1.0-py3-none-any.whl"));
-        for companion in [
-            ".meta.json",
-            ".metadata",
-            ".provenance",
-            ".tombstone",
-            ".frozen",
-            ".mirror-quarantined",
-        ] {
+        for companion in crate::sidecar::COMPANION_SUFFIXES {
             let key = format!("packages/p/p-1.0-py3-none-any.whl{companion}");
             assert!(!is_canonical_artifact(&key), "{key} is not a body");
         }

@@ -47,8 +47,8 @@ use crate::render::{
 };
 use crate::replicate::{classify_record, listed, Origin, Record, RecordState};
 use crate::sidecar::{
-    is_artifact, sidecar_key, Sidecar, Yanked, FROZEN_SUFFIX, METADATA_SUFFIX, PROVENANCE_SUFFIX,
-    SIDECAR_SUFFIX, SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
+    is_artifact, sidecar_key, Sidecar, Yanked, METADATA_SUFFIX, PROVENANCE_SUFFIX, SIDECAR_SUFFIX,
+    SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
 };
 use crate::sidecar_cache::{PackageSidecars, SidecarCache};
 use crate::storage::{is_not_found, stream_sha256, FileEntry, ObjectMeta, Storage};
@@ -1892,12 +1892,51 @@ struct ShardAudit {
     newest: Vec<(String, Option<String>)>,
 }
 
-/// One package's audit inputs, derived from the flat listing in a single pass:
-/// `(name, fingerprint, truth-only fingerprint, has-live-artifacts,
-/// has-materialized-view, interrupted-deletes, orphaned-companions)`. The two
-/// trailing lists are the debris the listing flagged for repair (a crashed
-/// delete's remnants, and a companion stranded beside a vanished artifact).
-type PackageAudit = (String, String, String, bool, bool, Vec<String>, Vec<String>);
+/// One package's audit inputs, derived from the flat listing in a single pass.
+#[derive(Clone)]
+struct PackageAudit {
+    pkg: String,
+    /// Fingerprint of truth and views, and of truth alone.
+    fp: String,
+    truth_fp: String,
+    has_artifacts: bool,
+    has_package_view: bool,
+    /// Debris the listing flagged for repair: filenames whose delete crashed
+    /// mid-removal, and filenames with a companion stranded beside no body.
+    interrupted_deletes: Vec<String>,
+    orphan_companions: Vec<String>,
+}
+
+/// What one package's audit pass established. `maintenance_failed` rides
+/// beside it: a repair that failed counts as a failure and withholds a
+/// removal, but does not unsay what the rebuild proved.
+struct PackageVerdict {
+    pkg: String,
+    outcome: AuditOutcome,
+    maintenance_failed: bool,
+}
+
+enum AuditOutcome {
+    /// No verdict: neither an add nor a remove. The name keeps whatever global
+    /// membership it has, and the next sweep (or the dirty marker the failure
+    /// leaves standing) settles it.
+    Failed,
+    /// The stored fingerprint still holds; nothing was read. `live` follows
+    /// the materialized package view. `genesis_shas` only when the genesis
+    /// checkpoint asked for this package's shas and they could be read.
+    Unchanged {
+        fp: String,
+        live: bool,
+        genesis_shas: Option<FileShas>,
+    },
+    /// Rebuilt. `certified` is the new fingerprint and liveness when the view
+    /// this pass wrote is provably the one standing; `None` vouches for
+    /// nothing. `shas` when transparency deltas are collected.
+    Rebuilt {
+        certified: Option<(String, bool)>,
+        shas: Option<FileShas>,
+    },
+}
 
 /// Audit every package whose name starts with `shard`. `collect_deltas` gathers
 /// transparency-checkpoint deltas (off when `--transparency` is disabled);
@@ -2011,69 +2050,50 @@ async fn audit_shard(
         if advisory_matched && !advisory_filenames.is_empty() {
             out.inventory.push((pkg.clone(), advisory_filenames));
         }
-        // Any record object sitting beside its own bare `.tombstone` is a
-        // delete that crashed mid-removal: a live body (crash before the
-        // artifact delete — the bytes stay downloadable by direct URL) or an
-        // orphaned sidecar/companion (crash between the artifact delete and
-        // the companion deletes — permanent debris the merge would otherwise
-        // re-visit forever). A `.frozen` marker deliberately retains its
-        // record as evidence and is skipped. Detected from the listing
-        // already in hand, so the single-bucket audit stays free.
+        // Two torn states the listing alone can name, both read through the
+        // one record classifier so the audit and the merge cannot drift:
+        //
+        // - an unsettled tombstone: a delete that crashed mid-removal, leaving
+        //   a live body (still downloadable by direct URL), an orphaned
+        //   sidecar/companion, or a demotion fence the delete landed over;
+        // - companions beside no body and no tombstone: a failed upload's
+        //   rollback deleting bytes the audit had already fabricated a sidecar
+        //   for, an interrupted sidecar-first replication copy, or the tail of
+        //   a torn demotion settle. Nothing lists them and the cross-bucket
+        //   merge reads them as absent, so no diff ever converges them away.
+        //
+        // A `.frozen` filename is left to the cross-bucket merge that froze it.
+        // Only a tombstone or a body-less companion can be either state, so
+        // the common record (a body and its sidecar) costs one set probe.
+        // Sorted, so the repair order a deterministic simulation replays is stable.
         let mut interrupted_deletes: Vec<String> = Vec::new();
-        for member in &members {
-            let Some(filename) = member.strip_suffix(TOMBSTONE_SUFFIX) else {
-                continue;
-            };
-            if members.contains(format!("{filename}{FROZEN_SUFFIX}").as_str()) {
-                continue;
-            }
-            let remnants = [
-                filename.to_string(),
-                format!("{filename}{SIDECAR_SUFFIX}"),
-                format!("{filename}{METADATA_SUFFIX}"),
-                format!("{filename}{PROVENANCE_SUFFIX}"),
-            ];
-            if remnants.iter().any(|key| members.contains(key.as_str())) {
-                interrupted_deletes.push(filename.to_string());
-            }
-        }
-        // `members` is a HashSet: sort so the repair order (and therefore the
-        // storage-op order a deterministic simulation replays) is stable.
-        interrupted_deletes.sort();
-        // A companion (sidecar/metadata/provenance) sitting beside NO artifact
-        // and NO deliberate marker is stranded debris — the mirror image of the
-        // orphaned-artifact backfill above. A failed upload's own rollback
-        // deleting bytes the audit had already fabricated a sidecar for, or an
-        // interrupted sidecar-first replication copy, leaves it. With no
-        // artifact to list and no tombstone to trigger the interrupted-delete
-        // sweep, it hides from every rebuild; and the cross-bucket merge reads
-        // sidecar-without-artifact as `Absent`, so the tree diff never converges
-        // it away. Flag the base for a re-verified drop; quarantined mirror
-        // bytes keep their sidecar as canonical evidence and are excluded.
         let mut orphan_companions: Vec<String> = Vec::new();
-        for member in &members {
-            let Some(filename) = member
-                .strip_suffix(SIDECAR_SUFFIX)
-                .or_else(|| member.strip_suffix(METADATA_SUFFIX))
-                .or_else(|| member.strip_suffix(PROVENANCE_SUFFIX))
-            else {
-                continue;
-            };
-            if !is_artifact(filename) {
-                continue;
-            }
-            let anchored = members.contains(filename)
-                || members.contains(format!("{filename}{TOMBSTONE_SUFFIX}").as_str())
-                || members.contains(format!("{filename}{FROZEN_SUFFIX}").as_str())
-                || members.contains(
-                    format!("{filename}{}", crate::sidecar::MIRROR_QUARANTINED_SUFFIX).as_str(),
-                );
-            if !anchored {
-                orphan_companions.push(filename.to_string());
+        let suspects: std::collections::BTreeSet<&str> = members
+            .iter()
+            .filter(|member| {
+                let base = crate::sidecar::record_base(member);
+                base.len() != member.len()
+                    && is_artifact(base)
+                    && (member.ends_with(TOMBSTONE_SUFFIX) || !members.contains(base))
+            })
+            .map(|member| crate::sidecar::record_base(member))
+            .collect();
+        for filename in suspects {
+            use crate::replicate::RecordState;
+            let has = |suffix: &str| members.contains(format!("{filename}{suffix}").as_str());
+            match crate::replicate::classify_listing(has) {
+                Some(RecordState::Tombstoned { settled: false }) => {
+                    interrupted_deletes.push(filename.to_string());
+                }
+                Some(
+                    RecordState::Absent { debris: true }
+                    | RecordState::QuarantinedMirror { settled: false },
+                ) if !members.contains(filename) => {
+                    orphan_companions.push(filename.to_string());
+                }
+                _ => {}
             }
         }
-        orphan_companions.sort();
-        orphan_companions.dedup();
         if file_count > 0 {
             out.pkg_stats.push((
                 pkg.clone(),
@@ -2087,54 +2107,58 @@ async fn audit_shard(
         let has_package_view = v.iter().any(|object| {
             object.key.ends_with("/index.json") || object.key.ends_with("/index.html")
         });
-        packages.push((
+        packages.push(PackageAudit {
             pkg,
             fp,
             truth_fp,
-            file_count > 0,
+            has_artifacts: file_count > 0,
             has_package_view,
             interrupted_deletes,
             orphan_companions,
-        ));
+        });
     }
 
     for chunk in packages.chunks(PACKAGE_SWEEP_CONCURRENCY) {
         let jobs = chunk
             .iter()
-            .map(|(pkg, fp, truth_fp, has_artifacts, has_package_view, interrupted_deletes, orphan_companions)| {
+            .map(|package| {
             let fingerprint_unchanged = !force_deep
-                && stored.get(pkg.as_str()) == Some(fp)
-                && interrupted_deletes.is_empty()
-                && orphan_companions.is_empty();
-            let (pkg, fp, truth_fp, has_artifacts, has_package_view, interrupted_deletes, orphan_companions) = (
-                pkg.clone(),
-                fp.clone(),
-                truth_fp.clone(),
-                *has_artifacts,
-                *has_package_view,
-                interrupted_deletes.clone(),
-                orphan_companions.clone(),
-            );
+                && stored.get(package.pkg.as_str()) == Some(&package.fp)
+                && package.interrupted_deletes.is_empty()
+                && package.orphan_companions.is_empty();
+            let PackageAudit {
+                pkg,
+                fp,
+                truth_fp,
+                has_artifacts,
+                has_package_view,
+                interrupted_deletes,
+                orphan_companions,
+            } = package.clone();
             async move {
-                // Every failure return below reports `live_now = false` beside
-                // `failed = true`, which the collector reads as "no verdict":
-                // neither an add nor a remove. It must NOT report the package's
-                // physical file count instead. That count is a listing, not a
-                // rebuild — it ignores the `--exclude-package` scrub the rebuild
-                // applies, and delisting deliberately keeps the bytes — so a
-                // fully-denied package counts files it may not list. Asserting
-                // it put a delisted name back into the global index, pointing at
-                // a `simple/<pkg>/` view the delisting had deleted.
+                // Every failure below is `AuditOutcome::Failed` — no verdict.
+                // It must NOT report the package's physical file count as
+                // liveness instead. That count is a listing, not a rebuild — it
+                // ignores the `--exclude-package` scrub the rebuild applies, and
+                // delisting deliberately keeps the bytes — so a fully-denied
+                // package counts files it may not list. Asserting it put a
+                // delisted name back into the global index, pointing at a
+                // `simple/<pkg>/` view the delisting had deleted.
+                let failed = |pkg| PackageVerdict {
+                    pkg,
+                    outcome: AuditOutcome::Failed,
+                    maintenance_failed: false,
+                };
                 if let Err(e) = require_generation(state, generation) {
                     error!(package=%pkg, error=?e, "audit: selection changed before package batch");
-                    return (pkg, None, false, false, true, None);
+                    return failed(pkg);
                 }
                 if state.buckets.is_multi() {
                     match crate::origin::read_origin_observation(storage, &pkg).await {
                         Ok(_) => {}
                         Err(e) => {
                             error!(package=%pkg, error=?e, "audit: origin unreadable; deferring maintenance");
-                            return (pkg, None, false, false, true, None);
+                            return failed(pkg);
                         }
                     }
                 }
@@ -2215,7 +2239,7 @@ async fn audit_shard(
                     // A genesis read that fails yields no delta, and the
                     // collector then drops this package's fingerprint so the
                     // next audit rebuilds it and commits it as churn.
-                    let delta = if collect_deltas && need_full_shas && !maintenance_failed {
+                    let genesis_shas = if collect_deltas && need_full_shas && !maintenance_failed {
                         match current_package_shas(storage, &state.sidecar_cache, &pkg).await {
                             Ok(shas) => Some(shas),
                             Err(e) => {
@@ -2226,14 +2250,15 @@ async fn audit_shard(
                     } else {
                         None
                     };
-                    return (
+                    return PackageVerdict {
                         pkg,
-                        Some(fp),
-                        has_package_view,
-                        false,
+                        outcome: AuditOutcome::Unchanged {
+                            fp,
+                            live: has_package_view,
+                            genesis_shas,
+                        },
                         maintenance_failed,
-                        delta,
-                    );
+                    };
                 }
                 match rebuild_selected_package(state, storage, &pkg, None, OnFailure::Rearm).await {
                     Ok(rebuilt) => {
@@ -2244,20 +2269,20 @@ async fn audit_shard(
                         if collect_deltas {
                             report_hash_changes(state, &pkg, &rebuilt);
                         }
-                        let delta = collect_deltas.then_some(rebuilt.file_shas);
-                        match certify_audit_rebuild(storage, &pkg, &truth_fp, &rebuilt.views).await {
-                            Some(new_fp) => {
-                                (pkg, Some(new_fp), rebuilt.still_live, true, maintenance_failed, delta)
-                            }
-                            // The view this pass wrote may already be stale
-                            // (truth moved under it) or overwritten by another
-                            // writer: vouch for nothing. No fingerprint means
-                            // the next audit rebuilds it, and "dead, no
-                            // fingerprint" never removes — the tail re-arms the
-                            // package's dirty marker so the tick re-renders it
-                            // from fresh truth. Not `live` either: that liveness
-                            // came from the truth that may have moved.
-                            None => (pkg, None, false, true, maintenance_failed, delta),
+                        let shas = collect_deltas.then_some(rebuilt.file_shas);
+                        // Uncertified: the view this pass wrote may already be
+                        // stale (truth moved under it) or overwritten by
+                        // another writer, so it vouches for nothing — not a
+                        // fingerprint, and not the liveness that came from the
+                        // truth that may have moved.
+                        let certified =
+                            certify_audit_rebuild(storage, &pkg, &truth_fp, &rebuilt.views)
+                                .await
+                                .map(|new_fp| (new_fp, rebuilt.still_live));
+                        PackageVerdict {
+                            pkg,
+                            outcome: AuditOutcome::Rebuilt { certified, shas },
+                            maintenance_failed,
                         }
                     }
                     Err(e) => {
@@ -2266,54 +2291,88 @@ async fn audit_shard(
                         // on a bad observation — and, per the note above,
                         // without asserting a liveness this pass never proved.
                         error!(package=%pkg, error=?e, "audit: package rebuild failed");
-                        (pkg, None, false, false, true, None)
+                        failed(pkg)
                     }
                 }
             }
         });
-        for (pkg, fp, live_now, was_rebuilt, failed, delta) in futures::future::join_all(jobs).await
-        {
-            // A stored fingerprint vouches that the chain has committed the
-            // state it names. A rebuilt package's delta is not committed yet, so
-            // the shard keeps its previous fingerprint (the next audit rebuilds
-            // it again unless the checkpoint lands and `audit` records the new
-            // one). A genesis package whose shas could not be read is left out
-            // of the shard altogether, for the same reason.
-            let genesis_unread =
-                collect_deltas && need_full_shas && !was_rebuilt && !failed && delta.is_none();
-            match &fp {
-                Some(fp) if was_rebuilt && delta.is_some() => {
-                    if let Some(previous) = stored.get(&pkg) {
-                        fresh.insert(pkg.clone(), previous.clone());
-                    }
-                    out.pending_fps.push((pkg.clone(), fp.clone()));
-                }
-                Some(_) if genesis_unread => {}
-                Some(fp) => {
-                    fresh.insert(pkg.clone(), fp.clone());
-                }
-                None => {}
-            }
-            if let Some(shas) = delta {
-                out.deltas.push((pkg.clone(), shas));
-            }
+        for verdict in futures::future::join_all(jobs).await {
+            let PackageVerdict {
+                pkg,
+                outcome,
+                maintenance_failed,
+            } = verdict;
+            out.failures +=
+                (maintenance_failed || matches!(outcome, AuditOutcome::Failed)) as usize;
             // `live` is an assertion the global index applies; `dead` is a
-            // removal it re-proves. A pass that failed has earned neither. It
-            // used to earn an *add* (`live_now || failed`), which is how a
-            // package the operator had delisted walked back into the global
-            // index the moment its rebuild hit an I/O error — the failure
-            // fallback answered from the physical file count, and the `||`
-            // asserted it regardless. Say nothing instead: the name keeps
-            // whatever membership it already has, and the next sweep (or the
-            // dirty marker the failure leaves standing) settles it.
-            if live_now {
+            // removal the sweep tail re-proves against the fingerprint it
+            // carries. Each arm names which of the two its pass earned.
+            let (live, fp) = match outcome {
+                // A pass that failed has earned neither. It used to earn an
+                // *add*, which is how a package the operator had delisted
+                // walked back into the global index the moment its rebuild hit
+                // an I/O error.
+                AuditOutcome::Failed => continue,
+                AuditOutcome::Unchanged {
+                    fp,
+                    live,
+                    genesis_shas,
+                } => {
+                    out.skipped += !maintenance_failed as usize;
+                    // A stored fingerprint vouches that the chain has committed
+                    // the state it names. A genesis package whose shas could
+                    // not be read is left out of the shard, so the next audit
+                    // rebuilds it and commits it as churn.
+                    let genesis_unread = collect_deltas
+                        && need_full_shas
+                        && !maintenance_failed
+                        && genesis_shas.is_none();
+                    if !genesis_unread {
+                        fresh.insert(pkg.clone(), fp.clone());
+                    }
+                    if let Some(shas) = genesis_shas {
+                        out.deltas.push((pkg.clone(), shas));
+                    }
+                    (live, Some(fp))
+                }
+                AuditOutcome::Rebuilt { certified, shas } => {
+                    out.rebuilt += 1;
+                    match (&certified, &shas) {
+                        // A rebuilt package's delta is not committed yet, so
+                        // the shard keeps its previous fingerprint (the next
+                        // audit rebuilds it again unless the checkpoint lands
+                        // and `audit` records the new one).
+                        (Some((fp, _)), Some(_)) => {
+                            if let Some(previous) = stored.get(&pkg) {
+                                fresh.insert(pkg.clone(), previous.clone());
+                            }
+                            out.pending_fps.push((pkg.clone(), fp.clone()));
+                        }
+                        (Some((fp, _)), None) => {
+                            fresh.insert(pkg.clone(), fp.clone());
+                        }
+                        // No fingerprint: the next audit rebuilds it.
+                        (None, _) => {}
+                    }
+                    // Even an uncertified pass's map is a real past state; the
+                    // next pass commits the newer one.
+                    if let Some(shas) = shas {
+                        out.deltas.push((pkg.clone(), shas));
+                    }
+                    // Uncertified reads as dead with no fingerprint, which
+                    // never removes: the tail re-arms the package's dirty
+                    // marker so the tick re-renders it from fresh truth.
+                    match certified {
+                        Some((fp, live)) => (live, Some(fp)),
+                        None => (false, None),
+                    }
+                }
+            };
+            if live {
                 out.live.push(pkg);
-            } else if !failed {
+            } else if !maintenance_failed {
                 out.dead.push((pkg, fp));
             }
-            out.rebuilt += was_rebuilt as usize;
-            out.skipped += (!was_rebuilt && !failed) as usize;
-            out.failures += failed as usize;
         }
     }
 
@@ -4592,10 +4651,6 @@ async fn backfill_sidecar(
         upload_epoch_ms: None,
         yank_epoch: 0,
         upload_time_revision: 0,
-        // A backfilled sidecar cannot prove it was a `sync --to` snapshot, so its
-        // provenance stays "cache" until a real sync re-stamps snapshot=true.
-        // (Both replicate; the bit is provenance only.)
-        snapshot: false,
         // Backfill re-reads the body to recover its sha256; a provider checksum
         // would need a native metadata read, so it stays size-only for now.
         store_checksum: None,
@@ -4716,7 +4771,7 @@ pub(crate) fn scrub_blocked_files(
 /// blocked-file hit; the common package is a pure hash probe. Fail-open on the
 /// origin read: a listing we couldn't prove mirror is left intact, and the gate
 /// still 403s the download.
-async fn malware_scrubbed_files(
+pub(crate) async fn malware_scrubbed_files(
     state: &AppState,
     storage: &dyn Storage,
     pkg: &str,
@@ -4933,7 +4988,6 @@ mod tests {
             upload_epoch_ms: None,
             yank_epoch: 0,
             upload_time_revision: 0,
-            snapshot: false,
             store_checksum: None,
         }
     }
@@ -5452,7 +5506,10 @@ mod tests {
         let filename = "frozenpkg-1.0.whl";
         seed_private_artifact(storage.as_ref(), pkg, filename);
         let artifact = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
-        storage.insert(&format!("{artifact}{FROZEN_SUFFIX}"), b"{}".to_vec());
+        storage.insert(
+            &format!("{artifact}{}", crate::sidecar::FROZEN_SUFFIX),
+            b"{}".to_vec(),
+        );
         storage.insert(&format!("{artifact}{TOMBSTONE_SUFFIX}"), b"{}".to_vec());
         let fp = package_fingerprint(storage.as_ref(), pkg).await.unwrap();
         storage.insert(

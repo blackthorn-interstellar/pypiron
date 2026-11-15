@@ -227,6 +227,11 @@ pypiron does not protect against:
 - **A malicious but valid upstream release.** Hash and provenance verification
   prove integrity and signing identity, not safety. The cooldown and advisory
   feed add separate defenses.
+- **Files a cache in front of pypiron already holds.** Package files are
+  served as cacheable for a year, because a filename's bytes never change.
+  After a quarantine, a malware block, or a delete, pypiron refuses the file,
+  but a CDN or caching proxy that already stored it keeps serving it without
+  asking. Purge the affected files from that cache.
 - **Volumetric denial of service.** Put request-rate limits at your reverse
   proxy or load balancer. pypiron throttles failed logins, not general traffic.
 

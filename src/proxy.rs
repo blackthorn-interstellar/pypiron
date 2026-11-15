@@ -42,8 +42,8 @@ use crate::names::infer_version_from_filename;
 use crate::origin;
 use crate::render::{self, FileMetadata};
 use crate::sidecar::{
-    frozen_key, metadata_key, provenance_key, sidecar_key, Sidecar, FROZEN_SUFFIX, METADATA_SUFFIX,
-    MIRROR_QUARANTINED_SUFFIX, PROVENANCE_SUFFIX, TOMBSTONE_SUFFIX,
+    frozen_key, metadata_key, provenance_key, sidecar_key, Sidecar, METADATA_SUFFIX,
+    PROVENANCE_SUFFIX,
 };
 use crate::simple::{self, SimpleFile};
 use crate::ssrf::{self, Guard, SsrfGuardResolver};
@@ -1176,7 +1176,7 @@ impl Proxy {
             .files
             .iter()
             .filter(|file| {
-                ![TOMBSTONE_SUFFIX, FROZEN_SUFFIX, MIRROR_QUARANTINED_SUFFIX]
+                !crate::sidecar::FENCE_SUFFIXES
                     .iter()
                     .any(|suffix| names.contains(&format!("{}{suffix}", file.filename)))
             })
@@ -1615,11 +1615,8 @@ impl Proxy {
             yank_epoch: 0,
             upload_time_revision: 0,
             upload_epoch_ms: None,
-            // A proxy fill is a cache, not a `sync --to` snapshot — but it still
-            // replicates, asynchronously via a post-serve `_repl/` note (the
-            // handler schedules them once this fill commits). The bit is only
-            // provenance now, not a replication carve-out.
-            snapshot: false,
+            // A proxy fill replicates asynchronously, via a post-serve `_repl/`
+            // note the handler schedules once this fill commits.
             // A proxy cache fill replicates asynchronously (a `_repl/` note),
             // whose copy leg keeps its size-only check; capturing the provider
             // checksum here is a later refinement.

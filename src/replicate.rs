@@ -44,9 +44,9 @@ use crate::origin::{
     claim_origin, read_origin_observation, ClaimRequest, OriginState, MIRROR, PRIVATE,
 };
 use crate::sidecar::{
-    frozen_key, metadata_key, mirror_quarantined_key, provenance_key, sidecar_key, superseding_key,
-    tombstone_key, Sidecar, FROZEN_SUFFIX, MIRROR_QUARANTINED_SUFFIX, SIDECAR_SUFFIX,
-    SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
+    dropped_record_keys, frozen_key, metadata_key, mirror_quarantined_key, provenance_key,
+    record_object_keys, sidecar_key, superseding_key, tombstone_key, Sidecar, SIDECAR_SUFFIX,
+    SUPERSEDING_SUFFIX,
 };
 use crate::status::{self, StatusConvergence};
 use crate::storage::{
@@ -476,7 +476,7 @@ async fn adopt_sidecar_cas(
         let left_origin = sidecar_origin(&left, left_claim)?;
         let right_origin = sidecar_origin(&right, right_claim)?;
         // The same merge `same_bytes` decided by, recomputed on the current
-        // sidecars; the snapshot bit rides the winner's sidecar.
+        // sidecars.
         match sidecar_merge(&left, Some(left_origin), &right, Some(right_origin)) {
             MergeChoice::Equal => return Ok((false, false)),
             MergeChoice::A => {
@@ -1809,10 +1809,8 @@ async fn ensure_mirror_origin(dst: &dyn Storage, pkg: &str) -> Result<Origin> {
     bail!("could not make '{pkg}' mirror on the destination after {ORIGIN_ATTEMPTS} attempts")
 }
 
-/// Install a mirror record's sidecar under CAS. Any mirror sidecar is accepted —
-/// a `sync --to` snapshot and a proxy-cache fill alike (unlike
-/// [`install_or_verify_sidecar`], which is private-only) — because both replicate
-/// now; the snapshot bit is provenance the copy carries verbatim, not a gate.
+/// Install a mirror record's sidecar under CAS. Any mirror sidecar is accepted
+/// (unlike [`install_or_verify_sidecar`], which is private-only).
 /// Private truth on the destination is NEVER overwritten — private outranks
 /// mirror everywhere. Same-sha crash debris is repaired in place; a different-sha
 /// mirror body is a split-brain resolved by the freeze path, not here. Returns
@@ -2250,25 +2248,15 @@ async fn tombstone_side(storage: &dyn Storage, pkg: &str, filename: &str) -> Res
         // the job — otherwise `decide` re-fires Tombstone on every diff and
         // this early return would starve the cleanup forever. Report change
         // only when debris existed.
-        let (sidecar_left, metadata_left, provenance_left, demotion_fence_left) =
-            futures::future::try_join4(
-                storage.head_exists(&sidecar_key(&akey)),
-                storage.head_exists(&metadata_key(&akey)),
-                storage.head_exists(&provenance_key(&akey)),
-                storage.head_exists(&mirror_quarantined_key(&akey)),
-            )
-            .await?;
-        if !sidecar_left && !metadata_left && !provenance_left && !demotion_fence_left {
+        let [_body, sidecar, metadata, provenance] = record_object_keys(&akey);
+        let leftovers = [sidecar, metadata, provenance, mirror_quarantined_key(&akey)];
+        let left =
+            futures::future::try_join_all(leftovers.iter().map(|key| storage.head_exists(key)))
+                .await?;
+        if !left.contains(&true) {
             return Ok(false);
         }
-        storage
-            .delete_keys(&[
-                sidecar_key(&akey),
-                metadata_key(&akey),
-                provenance_key(&akey),
-                mirror_quarantined_key(&akey),
-            ])
-            .await?;
+        storage.delete_keys(&leftovers).await?;
         return Ok(true);
     }
     tombstone::write(storage, &akey, filename).await?;
@@ -2276,33 +2264,15 @@ async fn tombstone_side(storage: &dyn Storage, pkg: &str, filename: &str) -> Res
     Ok(true)
 }
 
-/// The canonical record objects for one filename: the body and everything that
-/// describes it. Never the durable fences (`.tombstone`, `.frozen`,
-/// `.mirror-quarantined`) — those outlive the record by design.
-fn record_object_keys(akey: &str) -> [String; 4] {
-    [
-        akey.to_string(),
-        sidecar_key(akey),
-        metadata_key(akey),
-        provenance_key(akey),
-    ]
-}
-
 /// Remove a filename's artifact + sidecar + companions after its durable
-/// tombstone/freeze record is in place — and the mirror-quarantine fence with
-/// them. A tombstone bars the filename permanently, which strictly subsumes a
-/// demotion fence that deliberately does not, so leaving the marker behind
-/// would strand this bucket one key apart from a peer that never demoted.
-/// (`.frozen` is kept instead: it is the richer diagnostic, and it replicates.)
-/// Errors propagate so the marker remains and the next sweep retries cleanup.
+/// tombstone/freeze record is in place — and the markers it subsumes with them
+/// ([`dropped_record_keys`]). (`.frozen` is kept instead: it is the richer
+/// diagnostic, and it replicates.) Errors propagate so the marker remains and
+/// the next sweep retries cleanup.
 async fn drop_record_objects(storage: &dyn Storage, pkg: &str, filename: &str) -> Result<()> {
-    let akey = artifact_key(pkg, filename);
-    let mut keys = record_object_keys(&akey).to_vec();
-    keys.push(mirror_quarantined_key(&akey));
-    // A supersede intent over a filename that just became tombstoned or frozen
-    // has nothing left to finish; the same one-key-apart argument applies.
-    keys.push(superseding_key(&akey));
-    storage.delete_keys(&keys).await
+    storage
+        .delete_keys(&dropped_record_keys(&artifact_key(pkg, filename)))
+        .await
 }
 
 /// Audit repair for an impossible within-bucket state: a package claim is
@@ -3286,13 +3256,9 @@ pub async fn artifacts_unique_to_removed(
         after = page.last().map(|obj| obj.key.clone());
         for obj in &page {
             let filename = obj.key.rsplit('/').next().unwrap_or("");
-            let fence = [
-                crate::sidecar::TOMBSTONE_SUFFIX,
-                crate::sidecar::FROZEN_SUFFIX,
-                crate::sidecar::MIRROR_QUARANTINED_SUFFIX,
-            ]
-            .iter()
-            .any(|suffix| filename.ends_with(suffix));
+            let fence = crate::sidecar::FENCE_SUFFIXES
+                .iter()
+                .any(|suffix| filename.ends_with(suffix));
             if !fence && !crate::sidecar::is_artifact(filename) {
                 continue;
             }
@@ -3727,14 +3693,13 @@ impl<'a> PackageScan<'a> {
 fn candidate_filenames(names: &HashSet<String>) -> HashSet<String> {
     let mut out = HashSet::new();
     for name in names {
-        if let Some(base) = name.strip_suffix(TOMBSTONE_SUFFIX) {
-            out.insert(base.to_string());
-        } else if let Some(base) = name.strip_suffix(FROZEN_SUFFIX) {
-            out.insert(base.to_string());
-        } else if let Some(base) = name.strip_suffix(MIRROR_QUARANTINED_SUFFIX) {
-            // A settled demotion is a bare fence — no body, no sidecar. Without
-            // this it is not a diff candidate at all and the fence, which is
-            // truth and must replicate, can never reach a peer.
+        // A fence's base is a candidate even with no body: a deleted or frozen
+        // file is still reconciled, and a settled demotion is a bare fence —
+        // truth that must replicate, and no diff candidate at all without this.
+        if let Some(base) = crate::sidecar::FENCE_SUFFIXES
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+        {
             out.insert(base.to_string());
         } else if crate::sidecar::is_artifact(name) {
             out.insert(name.clone());
@@ -6887,25 +6852,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_mirror_sidecar_accepts_snapshot_and_cache_but_yields_to_private() {
+    async fn install_mirror_sidecar_accepts_mirror_but_yields_to_private() {
         let akey = artifact_key("pkg", "pkg-1.0-py3-none-any.whl");
         let key = sidecar_key(&akey);
-        let mut snapshot = decide::tests::sc("abc", MIRROR, crate::sidecar::Yanked::Flag(false), 0);
-        snapshot.snapshot = true;
-        let cache = decide::tests::sc("abc", MIRROR, crate::sidecar::Yanked::Flag(false), 0);
+        let mirror = decide::tests::sc("abc", MIRROR, crate::sidecar::Yanked::Flag(false), 0);
 
-        // Both a snapshot and a proxy-cache sidecar install on this path now —
-        // both are mirror truth that replicates.
-        for source in [&snapshot, &cache] {
-            let s = InMemStorage::default();
-            assert!(install_or_verify_mirror_sidecar(&s, &key, source)
-                .await
-                .unwrap());
-            // Idempotent second pass.
-            assert!(!install_or_verify_mirror_sidecar(&s, &key, source)
-                .await
-                .unwrap());
-        }
+        let s = InMemStorage::default();
+        assert!(install_or_verify_mirror_sidecar(&s, &key, &mirror)
+            .await
+            .unwrap());
+        // Idempotent second pass.
+        assert!(!install_or_verify_mirror_sidecar(&s, &key, &mirror)
+            .await
+            .unwrap());
 
         // A private-origin source is still rejected: this path is mirror-only.
         let s = InMemStorage::default();
@@ -6918,7 +6877,7 @@ mod tests {
         let s2 = InMemStorage::default();
         let private = decide::tests::sc("abc", PRIVATE, crate::sidecar::Yanked::Flag(false), 0);
         s2.insert(&key, serde_json::to_vec(&private).unwrap());
-        assert!(!install_or_verify_mirror_sidecar(&s2, &key, &snapshot)
+        assert!(!install_or_verify_mirror_sidecar(&s2, &key, &mirror)
             .await
             .unwrap());
         let stored: Sidecar = serde_json::from_slice(&s2.get_bytes(&key).await.unwrap()).unwrap();

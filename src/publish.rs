@@ -86,11 +86,12 @@ pub struct PublishRequest {
     pub body: PublishBody,
     /// SHA-256 of `body`, already verified against any client-supplied digest.
     pub sha256: String,
-    /// Content MD5 of `body`, computed in the same spooling pass. Bound to the
+    /// Content MD5 of `body`, computed in the same spooling pass on a
+    /// multi-bucket fleet only (`None` otherwise). Bound to the
     /// SHA-256-verified bytes as the sidecar's `store_checksum` on the
     /// multi-bucket path, so a later server-side copy can be verified against
     /// the provider's own reported digest without re-reading the artifact.
-    pub md5: String,
+    pub md5: Option<String>,
     /// Byte length of `body`.
     pub size: u64,
     /// Version string as the handler derived it (form field or filename).
@@ -217,6 +218,7 @@ pub(crate) async fn legacy_upload(
                 // chunk-sized no matter how big the wheel is (see upload.rs).
                 let mut spool = upload::UploadSpool::new(&state.spool_dir)
                     .await
+                    .map(|spool| spool.with_md5(state.buckets.is_multi()))
                     .map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -943,8 +945,8 @@ pub async fn publish_record(
     // fails the upload. The sidecar is built here, after the bytes, so it can
     // carry the checksum (its other fields do not change between here and the
     // pre-write point it used to be built at).
-    let store_checksum = if state.buckets.is_multi() {
-        match storage.store_content_checksum(&key, &md5).await {
+    let store_checksum = if let Some(md5) = md5.as_deref().filter(|_| state.buckets.is_multi()) {
+        match storage.store_content_checksum(&key, md5).await {
             Ok(checksum) => checksum,
             Err(e) => {
                 if let Some(corrupt) = e.downcast_ref::<storage::HomeWriteCorrupt>() {
@@ -1002,10 +1004,6 @@ pub async fn publish_record(
         upload_epoch_ms: (!is_mirror).then(now_epoch_millis),
         yank_epoch: 0,
         upload_time_revision: 0,
-        // A `sync --to` upload is a snapshot: mirror content the operator chose,
-        // tagged so its origin reads honestly (a proxy cache carries this false).
-        // Provenance only — both snapshot and cache replicate; private stays false.
-        snapshot: is_mirror,
         store_checksum,
     };
     let sc_bytes = serde_json::to_vec(&sc).map_err(|_| {
@@ -1615,13 +1613,16 @@ pub async fn delete_record(
     // it as a private package (the dependency-confusion direction). Re-purposing
     // a name from private to mirror is an operator action gated on storage
     // access — `pypiron origin release <package>` performs a checked CAS.
-    let _ = storage
-        .delete_keys(&[
-            sidecar_key(&key),
-            sidecar::metadata_key(&key),
-            sidecar::provenance_key(&key),
-        ])
-        .await;
+    // The body went above, checked; the rest is best-effort. A tombstoned
+    // delete takes the same set the replicated tombstone does, so it leaves no
+    // marker a peer (or this bucket's own audit) would read as unfinished. A
+    // mirror eviction has no tombstone to subsume its fences, so they stay.
+    let leftovers = if replicate_delete {
+        sidecar::dropped_record_keys(&key)
+    } else {
+        sidecar::record_object_keys(&key).to_vec()
+    };
+    let _ = storage.delete_keys(&leftovers[1..]).await;
 
     // Worker confirms from truth and prunes global membership if needed.
     if let Err(e) = intent.commit().await {
@@ -2553,7 +2554,7 @@ mod tests {
         PublishRequest {
             pkg: pkg.to_string(),
             filename: filename.to_string(),
-            md5: crate::hash::md5_hex(&body),
+            md5: Some(crate::hash::md5_hex(&body)),
             sha256: format!("{:x}", hasher.finalize()),
             size: body.len() as u64,
             version: "1.0".to_string(),

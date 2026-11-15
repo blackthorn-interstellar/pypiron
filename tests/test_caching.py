@@ -50,6 +50,10 @@ def test_index_etag_roundtrips_304(server):
         code, body, headers = http_get(url, headers=req_headers)
         assert code == 200
         assert headers["cache-control"] == "no-cache"
+        # One URL answers HTML or JSON: a shared cache must key on Accept.
+        assert "accept" in [v.strip() for v in headers["vary"].lower().split(",")]
+        is_json = "json" in headers["content-type"]
+        assert is_json == bool(accept), headers["content-type"]
         etag = headers["etag"]
         assert etag.startswith('"') and etag.endswith('"')
 
@@ -128,3 +132,18 @@ def test_accept_ranges_and_head_get_parity(server):
     assert code == 206
     assert body == server["wheel_path"].read_bytes()[:100]
     assert headers["content-range"] == f"bytes 0-99/{size}"
+
+
+def test_json_index_is_negotiated_by_q_value(server):
+    """A JSON type the client ranks below HTML, or refuses with q=0, does not
+    select the JSON index."""
+    url = f"{server['simple']}{PACKAGE}/"
+    for accept, want_json in [
+        (f"{ACCEPT_PEP691};q=0.1, text/html;q=0.9", False),
+        (f"{ACCEPT_PEP691};q=0", False),
+        (f"{ACCEPT_PEP691}, text/html;q=0.01", True),
+        ("application/vnd.pypi.simple.latest+json", True),
+    ]:
+        code, _, headers = http_get(url, headers={"Accept": accept})
+        assert code == 200
+        assert ("json" in headers["content-type"]) == want_json, (accept, headers["content-type"])

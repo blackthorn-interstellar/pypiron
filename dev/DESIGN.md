@@ -633,18 +633,16 @@ periodic backstop (`--repl-sweep-interval-secs`, default 300, decoupled from the
 etags) is the lost-note backstop. Every node may sweep and diff — both paths are
 conditional and idempotent, and selected-bucket leadership must not discard a
 different node's only working path to a warm bucket. Per-bucket leases still
-deduplicate index/audit work. `sync --to` mirror snapshots (sidecar
-`snapshot=true`) replicate as truth on the same three tiers as private — the
-operator's chosen corpus. Proxy-cache fills (sidecar `snapshot` absent/false)
-replicate too, but **asynchronously**: the fill is served the instant it commits
+deduplicate index/audit work. `sync --to` mirror uploads replicate as truth on the same three tiers as
+private — the operator's chosen corpus. Proxy-cache fills replicate too, but **asynchronously**: the fill is served the instant it commits
 to the write bucket, then — after the response, off the request's critical path —
 one durable `_repl/<peer>/…` note per peer is written in that bucket, and the
 ordinary sweep drains it over the same copy path. A crash before the note is
 written is healed by the tier-3 diff, which now copies a mirror cache to an absent
 peer. There is no pre-ack fan-out for a fill (zero added download latency). Only
-indexes, counters, and leases never copy. The sidecar `snapshot` bit is thus
-provenance — snapshot vs cache, which picks the *mechanism* (pre-ack fan-out vs
-async note) — not a statement of *whether* a mirror record replicates.
+indexes, counters, and leases never copy. Which mechanism a mirror record takes
+(pre-ack fan-out vs async note) is decided by the code path that writes it;
+nothing in the sidecar records it.
 
 The artifact leg of every copy (fan-out, sweep, reconcile) runs a stateless
 transport ladder: a boot-computed matrix says whether the destination can pull
@@ -706,14 +704,12 @@ The record merge has precedence
 **tombstone ≻ origin (private ≻ mirror) ≻ union ≻ freeze**: deletes beat live
 records, private beats mirror, artifact sets union, and logical yank/status
 epochs settle metadata. Two different **mirror** bodies under one immutable PyPI
-filename freeze both sides — snapshot, cache, or a mixed pair alike (both are
+filename freeze both sides (both are
 sha-verified against upstream before commit, so a byte divergence is an upstream-
 compromise signal, not transit corruption). Mirror sidecars carry no
 `upload-epoch-ms`, so there is no trustworthy order and the fail-closed freeze is
 the only safe path. Two same-byte mirror records converge their yank/metadata
-through the same merge private uses; the `snapshot` bit is provenance the merge
-does not arbitrate (it rides the yank-merge winner), so a cache and a snapshot of
-the same bytes converge deterministically rather than sitting divergent.
+through the same merge private uses.
 Different **private** bytes under one filename — possible only
 when a partition moved the serialization point — resolve **first-uploaded-wins**:
 each private sidecar carries `upload-epoch-ms` (server-stamped receive time), the
@@ -1111,7 +1107,7 @@ same change. Six classes:
 
 | Prefix | Class | Replicates? |
 | --- | --- | --- |
-| `packages/` | truth-replicated | yes, per record — three-tier fan-out → `_repl/` notes → reconcile. Private truth and `sync --to` snapshots (sidecar `snapshot=true`) fan out pre-ack; proxy-cache fills (sidecar `snapshot` absent/false) replicate too but **asynchronously** — a post-serve `_repl/` note the sweep drains, healed by the reconcile diff — so any bucket serves the whole corpus, cached bytes included. No standing exceptions: a demotion loser *leaves* this tree rather than sitting in it unreplicated — its `.mirror-quarantined` fence replicates, its body moves to `_quarantine/`, and the canonical key ends empty everywhere. The one key under this prefix that is deliberately bucket-local is `<filename>.superseding`, and it is transient rather than an exception: it is not in the replicated record set, it is written and deleted inside one `supersede_record`, and one left behind is cleared by the first index rebuild whose `finish_interrupted_supersedes` sees a final answer — the body already matches, or the marker is older than the intent grace, so its writer is finished or dead (or by `drop_record_objects`, if a tombstone or freeze lands over the filename first). Deletion uses a re-listing to skip a marker another supersede rewrote meanwhile; with no conditional delete in storage, a rewrite landing in the one round trip between that re-listing and the delete is the residual. So the tree converges because the marker always goes, not because it replicates — which is why a bucket-local key can live under a truth-replicated prefix without contradicting the class |
+| `packages/` | truth-replicated | yes, per record — three-tier fan-out → `_repl/` notes → reconcile. Private truth and `sync --to` uploads fan out pre-ack; proxy-cache fills replicate too but **asynchronously** — a post-serve `_repl/` note the sweep drains, healed by the reconcile diff — so any bucket serves the whole corpus, cached bytes included. No standing exceptions: a demotion loser *leaves* this tree rather than sitting in it unreplicated — its `.mirror-quarantined` fence replicates, its body moves to `_quarantine/`, and the canonical key ends empty everywhere. The one key under this prefix that is deliberately bucket-local is `<filename>.superseding`, and it is transient rather than an exception: it is not in the replicated record set, it is written and deleted inside one `supersede_record`, and one left behind is cleared by the first index rebuild whose `finish_interrupted_supersedes` sees a final answer — the body already matches, or the marker is older than the intent grace, so its writer is finished or dead (or by `drop_record_objects`, if a tombstone or freeze lands over the filename first). Deletion uses a re-listing to skip a marker another supersede rewrote meanwhile; with no conditional delete in storage, a rewrite landing in the one round trip between that re-listing and the delete is the residual. So the tree converges because the marker always goes, not because it replicates — which is why a bucket-local key can live under a truth-replicated prefix without contradicting the class |
 | `_advisories/osv-pypi.zip`, `_advisories/quarantined.json`, `_transparency/chain/` | singleton-replicated | yes — control records written write-through to every healthy bucket + reseed-if-absent; the chain is written through so a failover continues the seq rather than restarting genesis, and `verify-chain` walks every bucket. `quarantined.json` is the one member that is a **derived view**, not authored state: truth is the per-package `.project-status.json` sidecars, and the audit sweep rebuilds the whole set from them, so deleting the key costs one sweep. It is replicated rather than re-derived per bucket because re-deriving costs a walk of the whole corpus, and a node booting onto a bucket that lacks it would come up under-blocked. Nor is it leader-only: every status write publishes its own one-name increment, so a freeze does not wait on a sweep — see below |
 | `_counters/day/` | replicated-rollup | yes — leader-authored, immutable day-rollups, each naming the bucket whose segments it summed (`<shard>@<bucket>.json`), reseeded copy-if-absent until every bucket holds the union, so a failover keeps the /audit ranking and /stats history. The reseed is a union mesh, not a push from the write pin: each bucket authors its own variants, so a peer's rollup has to reach the pin too or a read there would report a short day |
 | `_counters/seg/`, `_quarantine/` | declared-loss | no — two bounded, annotated losses. `_counters/seg/`: the current day's un-rolled-up live tallies, at most one day. `_quarantine/`: the losing byte-sets of freezes and demotions resolved on that bucket — never a byte the fleet serves, never the winner, and always announced by a fence (`.frozen` + tombstone, or `.mirror-quarantined`) that *does* replicate. Calling the quarantine tree "derived" was the comfortable lie: a preserved loser is not recomputable from anything |
@@ -1239,8 +1235,7 @@ Sidecar schema (`<filename>.meta.json`), all captured at write time:
   "requires-python": ">=3.9",
   "yanked": false,
   "origin": "private",
-  "yank-epoch": 0,
-  "snapshot": false
+  "yank-epoch": 0
 }
 ```
 
@@ -1264,12 +1259,8 @@ repair loses and must be re-run. Sidecars written before
 `upload-time-revision` existed counted repairs in `yank-epoch`, which only
 overstates their yank history. Timestamp repairs use the same CAS,
 intent/commit, and fan-out path as yanks, preserving yank state and the
-server-stamped `upload-epoch-ms`. `snapshot` records a mirror record's provenance: a
-`sync --to` snapshot (`snapshot=true`) fans out pre-ack, a proxy-cache fill (the
-bit absent/false) replicates asynchronously via a post-serve note. Both are
-truth that converges — the bit picks the mechanism, never *whether* a mirror
-record replicates, and the merge does not arbitrate it. Private replicates from
-its origin regardless. All fields default when absent, so every pre-migration
+server-stamped `upload-epoch-ms`. Old sidecars may carry a `snapshot` bit; it
+is ignored. All fields default when absent, so every pre-migration
 sidecar still parses (a legacy/proxy mirror sidecar reads as a cache). Rebuilds
 read sidecars only;
 if a sidecar is missing (legacy file), the rebuild backfills it by hashing the

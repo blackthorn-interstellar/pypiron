@@ -349,6 +349,31 @@ async fn render_project(
         // for legacy artifacts with no derivable version (still rendered).
         None => (default_display_version(&files, &versions), false),
     };
+    // Malware scrub, the same one `/simple/` applies: a file the index omits
+    // and `/files/` answers 403 for is not linked, and its version does not
+    // headline the bare page while a clean one exists. Like a quarantine, the
+    // versions and the advisory panel stay derived from the real files, so the
+    // page still shows — and badges — what is hosted.
+    let unblocked = worker::malware_scrubbed_files(state, storage.as_ref(), &pkg, &files).await;
+    let selected = match &unblocked {
+        Some(clean) if !pinned => {
+            let clean_versions: Vec<String> = versions
+                .iter()
+                .filter(|v| {
+                    clean
+                        .iter()
+                        .any(|f| html::file_version(f).as_ref() == Some(*v))
+                })
+                .cloned()
+                .collect();
+            if clean_versions.is_empty() {
+                selected
+            } else {
+                default_display_version(&files, &clean_versions)
+            }
+        }
+        _ => selected,
+    };
 
     // Representative files of the selected version — the newest carrying each
     // companion. Metadata and provenance may ride on different artifacts.
@@ -396,7 +421,11 @@ async fn render_project(
     ctx.base_url = slot.clone();
     // Quarantine omits the download links — the same parity `/simple/` keeps; the
     // byte gate is the guarantee, a link-free page is hygiene alongside it.
-    let render_files: &[render::FileMetadata] = if blocks_downloads { &[] } else { &files };
+    let render_files: &[render::FileMetadata] = if blocks_downloads {
+        &[]
+    } else {
+        unblocked.as_deref().unwrap_or(&files)
+    };
     // Strip control bytes from the uploader/mirror-controlled fields before they
     // are rendered into the cached page. Only `ctx.base_url` (the sentinel set
     // above) may legitimately carry U+0001; a filename, version, or yank reason

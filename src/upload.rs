@@ -93,16 +93,18 @@ pub struct UploadSpool {
     /// it is the checksum S3 reports as a single-part ETag and GCS as `md5Hash`,
     /// captured so a later server-side copy can be verified against the
     /// provider's own reported digest (see [`crate::sidecar::StoreChecksum`]).
-    md5: Md5,
+    /// `None` unless [`with_md5`](Self::with_md5) asked for it: only a
+    /// multi-bucket upload has a use for it, and MD5 has no hardware fast path.
+    md5: Option<Md5>,
     size: u64,
 }
 
 /// A fully spooled upload: temp file on disk (removed on drop), its SHA-256, its
-/// content MD5 (for the server-side-copy checksum), and its size.
+/// content MD5 when one was asked for (the server-side-copy checksum), and its size.
 pub struct FinishedSpool {
     pub path: TempPath,
     pub sha256: String,
-    pub md5: String,
+    pub md5: Option<String>,
     pub size: u64,
 }
 
@@ -140,7 +142,7 @@ impl UploadSpool {
                         file: BufWriter::with_capacity(SPOOL_WRITE_BUF, file),
                         path: TempPath { path },
                         hasher: Sha256::new(),
-                        md5: Md5::new(),
+                        md5: None,
                         size: 0,
                     });
                 }
@@ -157,9 +159,17 @@ impl UploadSpool {
         })
     }
 
+    /// Also compute the content MD5. Call before the first chunk.
+    pub fn with_md5(mut self, enabled: bool) -> Self {
+        self.md5 = enabled.then(Md5::new);
+        self
+    }
+
     pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         self.hasher.update(chunk);
-        self.md5.update(chunk);
+        if let Some(md5) = &mut self.md5 {
+            md5.update(chunk);
+        }
         // Top the buffer up exactly, so every write reaching the file is a full
         // SPOOL_WRITE_BUF. tokio copies each write into a buffer of its own that
         // grows to fit; ragged flushes grew it to odd sizes up to double this.
@@ -210,7 +220,9 @@ impl UploadSpool {
         Ok(FinishedSpool {
             path: self.path,
             sha256: format!("{:x}", self.hasher.finalize()),
-            md5: crate::hash::hex(self.md5.finalize().as_slice()),
+            md5: self
+                .md5
+                .map(|md5| crate::hash::hex(md5.finalize().as_slice())),
             size: self.size,
         })
     }
@@ -231,14 +243,17 @@ mod tests {
         // Uneven chunk sizes, below, at and above the write buffer: hash, size
         // and bytes must not depend on chunking.
         for size in [7919, SPOOL_WRITE_BUF, SPOOL_WRITE_BUF * 3 / 2 + 1] {
-            let mut spool = UploadSpool::new(&std::env::temp_dir()).await.unwrap();
+            let mut spool = UploadSpool::new(&std::env::temp_dir())
+                .await
+                .unwrap()
+                .with_md5(true);
             for chunk in payload.chunks(size) {
                 spool.write_chunk(chunk).await.unwrap();
             }
             let done = spool.finish(true).await.unwrap();
 
             assert_eq!(done.sha256, expected);
-            assert_eq!(done.md5, expected_md5);
+            assert_eq!(done.md5.as_deref(), Some(expected_md5.as_str()));
             assert_eq!(done.size, payload.len() as u64);
             assert_eq!(std::fs::read(done.path.path()).unwrap(), payload);
         }
@@ -249,6 +264,7 @@ mod tests {
         let mut spool = UploadSpool::new(&std::env::temp_dir()).await.unwrap();
         spool.write_chunk(b"abc").await.unwrap();
         let done = spool.finish(true).await.unwrap();
+        assert_eq!(done.md5, None, "no MD5 pass unless asked for");
         let path = done.path.path().to_path_buf();
         assert!(path.exists());
         drop(done);

@@ -8,6 +8,8 @@ Upload and delete events drop dirty markers; a single worker rebuilds marked pac
 
 Reads need zero coordination and the server is fully cache-correct — filenames can never be re-uploaded, so artifacts are served `immutable`; indexes are ETag-revalidated; on cloud backends, redirect-safe clients (uv) are 302'd to presigned URLs so the node never touches wheel bytes (default `auto`; `redirect` does this for every client, `stream` for none). Client caches, proxies, or an optional CDN compound a single node's already-sufficient capacity. Disk-backed or cloud-backed (S3, Google Cloud Storage, Azure Blob).
 
+Availability beats integrity when the two conflict. During a partition or outage the server keeps serving what it has and reconciles afterwards: stale beats down, and divergence that converges later beats refusal now. Reads never depend on writes — a node that can reach bytes serves them, whether or not it can write, reach the leader, the write bucket, upstream, or the advisory source. Being unable to refresh a verdict is not a verdict: the last known answer stands until a newer one arrives. Refusal is reserved for what is known to be bad (a recorded quarantine, a blocked version, a wrong digest) and for operator misconfiguration at startup, never for what merely could not be checked.
+
 For multi-node, only the index writer is singular: a conditional-write lease on the bucket, sloppy by design — rebuilds are idempotent, so split-brain merely duplicates work.
 
 For multi-bucket, replication is total: everything durable in one bucket belongs in every bucket, eventually — short lag is acceptable, permanent by-design divergence is not. Any single surviving bucket rebuilds the whole service.

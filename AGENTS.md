@@ -85,8 +85,21 @@ overnight — it has happened here, 26 trees deep.
   home are silent deletions.
 - No `unwrap`/`expect`/`panic!` on a request or worker path; return errors with
   `anyhow` context. Catch specific errors, never a blanket match.
-- Security is fail-closed: a half-configured credential refuses startup, secrets
-  compare in constant time, private names never fall through to upstream.
+- Availability beats integrity during a partition or outage (see
+  [dev/VISION.md](dev/VISION.md)). Before adding a check, ask what it does when
+  its dependency is unreachable:
+  - Reads never depend on writes. A read path may not gain a storage write, a
+    lookup on the write bucket or leader, or an upstream call that fails the
+    request. Booting may not require a write to succeed.
+  - "Could not check" is not "bad". When a refresh fails, keep serving on the
+    last known answer and alarm; refuse only on a recorded verdict.
+  - A new per-request storage round trip, timeout, or size/rate limit is a
+    behavior change: make it a documented knob with a default that does not
+    cut a healthy transfer, and add a blackbox test with the dependency down.
+- Security is fail-closed for configuration and secrets, not for reachability:
+  a half-configured credential refuses startup, secrets compare in constant
+  time, private names never fall through to upstream. An outage is not a
+  security event.
 - Storage mutations are write-to-tmp-then-rename on the same filesystem; keep
   them crash-safe.
 - Don't add a dependency to avoid a few lines of code.

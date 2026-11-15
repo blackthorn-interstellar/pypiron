@@ -955,17 +955,10 @@ pub(crate) async fn files_get(
     // is gated too), and the teed fill, whose first byte is emitted after this
     // returns. A blocked artifact's `.metadata`/`.provenance` describe the
     // blocked file and are refused with it; a `Range` request on the same URL
-    // always was. Origin is judged on the write home. A no-op unless blocking is
-    // armed and a snapshot is fed: the common path is a zero-I/O hash probe, so
-    // sitting this high costs the hot path nothing.
-    if let Some(resp) = advisory_byte_gate(
-        &state,
-        write_pinned.storage.as_ref(),
-        &pkg,
-        artifact_filename,
-    )
-    .await
-    {
+    // always was. Origin and the project status are judged on the write home.
+    // The common path is a hash probe plus one status read per project per
+    // [`cache::FENCE_CACHE_TTL`], so sitting this high costs the hot path little.
+    if let Some(resp) = advisory_byte_gate(&state, &write_pinned, &pkg, artifact_filename).await {
         return resp;
     }
 
@@ -1174,6 +1167,25 @@ pub(crate) async fn files_get(
 
 /// A `403 application/json` refusal with no-store caching — the malware byte
 /// gate's response shape ([`json_response`]'s 403 sibling; that one is 200-only).
+/// Whether the project's stored PEP 792 status quarantines it, remembered per
+/// project for [`crate::cache::FENCE_CACHE_TTL`] like the per-artifact fences. A
+/// status write on this node drops the entry (publish.rs); other nodes converge
+/// within the TTL.
+async fn status_quarantined(state: &AppState, pinned: &Pinned, pkg: &str) -> Result<bool> {
+    let key = crate::status::status_key(pkg);
+    if let Some(clear) = state.serve_cache.fence_verdict(&key, pinned.generation) {
+        return Ok(!clear);
+    }
+    let quarantined = crate::status::read_status(pinned.storage.as_ref(), pkg)
+        .await?
+        .status
+        .blocks_downloads();
+    state
+        .serve_cache
+        .record_fence_verdict(&key, !quarantined, pinned.generation);
+    Ok(quarantined)
+}
+
 fn blocked_response(value: serde_json::Value) -> Response<Body> {
     let bytes = serde_json::to_vec(&value).unwrap_or_default();
     simple_response(StatusCode::FORBIDDEN, "application/json", "no-store", bytes)
@@ -1185,26 +1197,36 @@ fn blocked_response(value: serde_json::Value) -> Response<Body> {
 /// fill, whose first byte is emitted after this returns. `Some(403)` refuses;
 /// `None` allows.
 ///
-/// The common path is a pure hash probe with zero I/O: disabled, unfed, or no hit
-/// all return `None` before any storage read. Only a genuine advisory/quarantine
-/// hit pays the origin read that proves the name isn't private — OSV names live in
+/// The common path is a hash probe and a remembered status verdict: disabled,
+/// unfed, or no hit all return `None` with at most one status read per project
+/// per [`crate::cache::FENCE_CACHE_TTL`]. Only a genuine advisory hit pays the
+/// origin read that proves the name isn't private — OSV names live in
 /// PyPI's namespace, and origin exclusivity is the proof that a same-named private
-/// package is not that package. `storage` is the write-pin (origin claims are
-/// judged on the write home). Fail-closed throughout: an unclaimed/mirror origin
-/// or a storage error on a hit blocks.
+/// package is not that package. `pinned` is the write-pin (origin claims and
+/// statuses are judged on the write home). Fail-closed throughout: an
+/// unclaimed/mirror origin or an origin read error on a hit blocks, and an
+/// unreadable status is a 503.
 async fn advisory_byte_gate(
     state: &AppState,
-    storage: &dyn Storage,
+    pinned: &Pinned,
     pkg: &str,
     artifact_filename: &str,
 ) -> Option<Response<Body>> {
+    let storage = pinned.storage.as_ref();
     let snap = state.advisory_snapshot();
     // Two independent protections share this chokepoint:
     //   * PEP 792 quarantine — a project whose upstream status blocks downloads.
     //     Enforced whenever a quarantine set is loaded, INDEPENDENT of the malware
     //     toggle: `--malware-block=false` disables OSV blocking, not quarantine.
     //   * OSV MAL-* advisory blocking — gated by `--malware-block`.
-    let quarantined = snap.is_quarantined(pkg);
+    // The in-memory set is a derived copy that arms a status change at once;
+    // the stored status is the truth, and is what still holds when the copy is
+    // missing, unreadable, or not yet loaded on this node.
+    let quarantined = snap.is_quarantined(pkg)
+        || match status_quarantined(state, pinned, pkg).await {
+            Ok(quarantined) => quarantined,
+            Err(e) => return Some(read_error(e)),
+        };
     let version = infer_version_from_filename(artifact_filename);
     let ids: Vec<String> = if state.malware_block {
         // Baseline block set ∪ the per-node probe overlay.

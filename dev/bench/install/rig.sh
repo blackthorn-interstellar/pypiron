@@ -17,7 +17,7 @@
 #   results  scp the results JSON back to dev/bench/install/results/
 #   down     terminate the instance (keeps bucket/IAM/key for reuse)
 #
-# Reuses the proven plumbing shape of dev/bench/aws-up.sh. Writes dev/bench/install/.rig.env.
+# Writes dev/bench/install/.rig.env.
 set -euo pipefail
 
 REGION="${RIG_REGION:-us-east-1}"

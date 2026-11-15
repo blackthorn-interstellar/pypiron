@@ -14,7 +14,7 @@ use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result};
 use pep440_rs::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use zip::ZipArchive;
@@ -81,7 +81,7 @@ const MAX_CLAUSES_PER_ADVISORY: usize = 1_000;
 // ---------------------------------------------------------------------------
 
 /// How an advisory's affected clause selects versions of one package.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VersionScope {
     /// Every version (an `introduced: "0"` range with no fix, or a bare package
     /// clause). Matches even an unparseable requested version — fail-closed, so
@@ -124,7 +124,7 @@ fn in_ranges(ranges: &[(Version, Option<RangeEnd>)], v: &Version) -> bool {
 }
 
 /// Where an affected range stops.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RangeEnd {
     /// `fixed` / `limit`: this version and later are unaffected.
     Before(Version),
@@ -142,7 +142,7 @@ impl RangeEnd {
 }
 
 /// One malware-block rule: a `MAL-*` id and the versions it condemns.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MalRule {
     pub id: String,
     pub scope: VersionScope,
@@ -193,7 +193,6 @@ pub struct AdvisoryDb {
 }
 
 impl AdvisoryDb {
-    /// Distinct package names carrying at least one malware-block rule.
     /// The baseline `MAL-*` rules for one normalized name.
     pub(crate) fn block_rules(&self, name_norm: &str) -> Option<&Vec<MalRule>> {
         self.block.get(name_norm)

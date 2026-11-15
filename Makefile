@@ -1,4 +1,4 @@
-.PHONY: init init-rust init-python build dev run test test-rust test-python test-s3-real test-gcs-real perf microbench ci-status compat check cargo-check af fmt lint audit coverage clean doc docs docs-serve docs-truth build-wheel release-notes fuzz fuzz-build vopr-soak dr-drill viz help
+.PHONY: init init-rust init-python build dev run test test-rust test-python test-s3-real test-gcs-real perf microbench ci-status compat check cargo-check af fmt lint audit coverage clean doc docs docs-serve docs-truth build-wheel malware-floor release-notes fuzz fuzz-build vopr-soak dr-drill viz help
 
 SHELL := /bin/bash
 
@@ -111,6 +111,11 @@ build-wheel:  ## Build Python wheel (local smoke-testing; releases happen in CI 
 	uv run -- maturin build --release
 
 TO ?= HEAD
+malware-floor:  ## Recompile src/assets/malware-floor.json.gz from the live OSV feed, with the server's own parser
+	mkdir -p .local
+	curl -fsSL --retry 3 -o .local/osv-pypi-all.zip https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip
+	cargo run --example malware_floor -- .local/osv-pypi-all.zip
+
 release-notes:  ## Preview release notes (TO=HEAD, optional FROM=vX.Y.Z TAG=vX.Y.Z)
 	@uv run -- python dev/scripts/release_notes.py $(if $(FROM),--from $(FROM),) --to $(TO) $(if $(TAG),--tag $(TAG),)
 

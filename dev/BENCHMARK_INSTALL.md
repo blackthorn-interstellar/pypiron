@@ -84,7 +84,7 @@ compose stacks run in both places; only the AWS run yields citable absolutes
 (per [BENCHMARKS.md](BENCHMARKS.md): disk numbers are host-dependent, a loose
 floor).
 
-- **Topology** (extends [`dev/bench/aws-up.sh`](bench/aws-up.sh)): one
+- **Topology**: one
   **server-under-test** instance + one oversized **loadgen** instance (runs
   `uv`, never the suspect), same VPC/AZ, us-east-1. **Exactly one server runs at
   a time** on the identically-sized instance; servers are torn down and the next
@@ -285,7 +285,7 @@ dev/bench/install/
   drive.py               # uv subprocess driver (A & B), Zipf/uniform sampler, metrics
   bench.py               # orchestrator: up -> seed -> warm -> offline-sanity -> measure -> emit -> teardown
   capacity.py            # oha index-read MST + install-mix builder (build_install_mix)
-  rig.sh                 # single-box AWS provisioning (Docker host; extends aws-up.sh/deploy.sh)
+  rig.sh                 # single-box AWS provisioning (Docker host)
   rig2.sh                # multi-node AWS rig (1 server + N loadgens) for the install-mix ceiling
   mn_ramp.py             # N-loadgen oha install-mix ramp -> results/cmp-*.json (chart input)
   benchmark.sh           # ONE-COMMAND repeatable per-release run (release image -> rig2 -> mn_ramp)

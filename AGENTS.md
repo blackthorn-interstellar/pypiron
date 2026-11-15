@@ -69,8 +69,8 @@ overnight — it has happened here, 26 trees deep.
   way — [dev/DOCS_STYLE.md](dev/DOCS_STYLE.md): for the user, not the builder
   (outcome over mechanism, no in-house jargon, happy-path first). A new manual
   page goes in BOTH `nav:` and the `llmstxt` plugin's `sections:` in
-  mkdocs.yml — the second list doesn't track nav and a missing page fails
-  silently. Every page carries a front-matter `description:` (≤160 chars).
+  mkdocs.yml — the second list doesn't track nav; `make docs` fails on a page
+  missing from it. Every page carries a front-matter `description:` (≤160 chars).
 - Architecture and the storage-layout contract: [dev/DESIGN.md](dev/DESIGN.md)
   ([dev/VISION.md](dev/VISION.md) is the one-pager). Don't invent storage-tree
   or sidecar variants.

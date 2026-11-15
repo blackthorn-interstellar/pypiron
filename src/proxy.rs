@@ -2687,28 +2687,13 @@ fn relay_replaces(
 /// (the timeout bounds time, not size) OOMs the node. `None` on overflow or a
 /// read error — both fall back to a local 404, which is the existing contract.
 async fn read_capped(resp: reqwest::Response, max: u64, url: &str) -> Option<bytes::Bytes> {
-    let declared = resp.content_length();
-    if declared.is_some_and(|len| len > max) {
-        warn!(%url, max, "proxy: upstream body exceeds cap (Content-Length)");
-        return None;
-    }
-    let mut buf: Vec<u8> = Vec::with_capacity(declared.map_or(0, |l| l.min(max)) as usize);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(%url, error=?e, "proxy: upstream body read failed");
-                return None;
-            }
-        };
-        if buf.len() as u64 + chunk.len() as u64 > max {
-            warn!(%url, max, "proxy: upstream body exceeds cap");
-            return None;
+    match crate::ssrf::read_capped(resp, max, url).await {
+        Ok(buf) => Some(bytes::Bytes::from(buf)),
+        Err(e) => {
+            warn!(%url, error=?e, "proxy: upstream body unreadable or over the cap");
+            None
         }
-        buf.extend_from_slice(&chunk);
     }
-    Some(bytes::Bytes::from(buf))
 }
 
 /// How long one attempt at an artifact of `expected_size` bytes may take in

@@ -750,7 +750,7 @@ Template:
 ### Run NNN — YYYY-MM-DD — <short description>
 
 - Commit: `<sha>` · Rig: <server instance> + <loadgen instance>, <region> · Corpus: <preset>
-- Suite: <meter | tier-1 | ...> · Command: `dev/bench/run.sh <suite>`
+- Suite: <meter | tier-1 | ...> · Command: <the command line that produced it>
 
 | Scenario | rps | p50 | p95 | p99 | RSS peak | Notes |
 |---|---|---|---|---|---|---|

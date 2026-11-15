@@ -120,9 +120,14 @@ jobs:
             echo "matrix=$(jq -c '.[0:2]' <<< "$full")" >> "$GITHUB_OUTPUT"
           fi
 
+  malware-floor:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/malware-floor.yml
+
   build:
     name: build (${{ matrix.id }})
-    needs: [setup, authorize]
+    needs: [setup, authorize, malware-floor]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -142,11 +147,13 @@ jobs:
         shell: bash
         run: ./.github/stamp-version.sh "$GITHUB_REF_NAME"
 
-      # A release ships the freshest malware floor it can fetch; on any failure
-      # the committed floor (at most one release old) ships instead.
-      - name: Refresh embedded malware floor
-        shell: bash
-        run: python3 dev/scripts/compile_malware_floor.py || echo "::warning::floor refresh failed; shipping the committed floor"
+      # The one floor this run compiled (malware-floor.yml), so every build
+      # of a release embeds the same block set.
+      - name: Fetch embedded malware floor
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: malware-floor
+          path: src/assets
 
       # `.git` isn't in the docker context, but build.rs reads this env directly.
       - name: Short commit hash

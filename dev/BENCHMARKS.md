@@ -180,8 +180,8 @@ scoped IAM user (EC2 + one bucket), never account root.
 - **Load gen:** 1–2 × `c7gn.4xlarge` running `oha` (plus `uv` for C2/C3).
   Scale loadgen until the *server* is the bottleneck, never assume.
 - **S3:** same region, gateway VPC endpoint (free, and removes NAT noise).
-- **Repeatability:** one `dev/bench/aws-up.sh` → instance IDs + IPs; `dev/bench/run.sh
-  <suite>` rsyncs the pinned binary, runs, pulls JSON results; `aws-down.sh`.
+- **Repeatability:** `dev/bench/install/rig.sh` (one box) and `rig2.sh` (one
+  server + N loadgens) provision, run, pull JSON results and tear down.
 - **Cost honesty:** spot c7gn.2xlarge ≈ $0.25/hr; a full Tier-1+2 session
   < $5. Seeding `large` (~3M PUTs) ≈ $15 one-time into a keep-around bucket;
   synthetic `pypi-mirror` ≈ $60, do it once, version the bucket. The real

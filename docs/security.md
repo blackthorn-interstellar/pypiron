@@ -180,6 +180,11 @@ advisories and fixed versions, ranked by downloads over the last 30 days. The
 HTML and JSON reports require an admin credential. Each project page also shows
 the advisories for that package.
 
+The report is rebuilt by the periodic consistency check (daily by default,
+`--reconcile-interval-secs`), so a new advisory or a newly cached package can
+take that long to appear in it. Download blocking and project pages do not
+wait for it.
+
 ## Login throttling
 
 pypiron serves HTTP. Terminate TLS at a reverse proxy or load balancer before

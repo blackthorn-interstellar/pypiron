@@ -360,6 +360,31 @@ where
     .into())
 }
 
+/// Read a response body into memory under `cap` bytes, so a hostile or
+/// misconfigured upstream can't OOM the process (a timeout bounds time, not
+/// size). A declared length over the cap is refused before a byte moves;
+/// an undeclared or lying one is caught as it streams. `what` names the body in
+/// errors.
+pub(crate) async fn read_capped(resp: reqwest::Response, cap: u64, what: &str) -> Result<Vec<u8>> {
+    use futures::StreamExt;
+    let declared = resp.content_length();
+    if declared.is_some_and(|len| len > cap) {
+        bail!("{what} exceeds {cap} bytes (Content-Length)");
+    }
+    // Sized up front when the length is known: growing by doubling to a ~35 MB
+    // feed allocated ~2x that, which the allocator then kept.
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(0) as usize);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("reading {what}"))?;
+        if bytes.len() as u64 + chunk.len() as u64 > cap {
+            bail!("{what} exceeds {cap} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -82,7 +82,8 @@ not_in_nav: |
 
 # Fail strict builds when a page's `description:` is missing, unparsed (an
 # unquoted `: ` breaks the YAML and mkdocs silently renders the block into the
-# page body), or over 160 chars.
+# page body), or over 160 chars, or
+# when a published page is missing from the llmstxt `sections:` below.
 hooks:
   - dev/scripts/mkdocs_check_meta.py
 
@@ -90,8 +91,8 @@ plugins:
   - search
   # Emit /llms.txt (an index) and /llms-full.txt (every page inlined) for coding
   # agents that fetch them when pointed at docs. This list does NOT track nav —
-  # every published page must be listed here by hand or it silently vanishes
-  # from llms.txt (including the off-nav pages above).
+  # every published page must be listed here by hand (including the off-nav
+  # pages above); the hook above fails the build on one that isn't.
   - llmstxt:
       full_output: llms-full.txt
       sections:

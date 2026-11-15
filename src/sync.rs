@@ -1912,31 +1912,13 @@ async fn relay_from_source(client: &Client, resolved: &Resolved) -> Option<Vec<u
         return None;
     }
     // The same ceiling the server applies to its own feed pulls.
-    match read_capped_body(resp, crate::advisories::MAX_FEED_BYTES, "advisory feed").await {
+    match crate::ssrf::read_capped(resp, crate::advisories::MAX_FEED_BYTES, "advisory feed").await {
         Ok(bytes) => Some(bytes),
         Err(e) => {
             warn!(error = %e, "advisory feed: reading the source feed failed; skipping the relay (package sync continues)");
             None
         }
     }
-}
-
-/// Read a response body into memory under `cap` bytes, so a hostile or
-/// misconfigured source can't OOM the sync host. `what` names it in errors.
-async fn read_capped_body(resp: reqwest::Response, cap: u64, what: &str) -> Result<Vec<u8>> {
-    if resp.content_length().is_some_and(|len| len > cap) {
-        bail!("{what} exceeds {cap} bytes (Content-Length)");
-    }
-    let mut bytes = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {what} body"))?;
-        if bytes.len() as u64 + chunk.len() as u64 > cap {
-            bail!("{what} exceeds {cap} bytes");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 /// Push the validated snapshot to the destination, etag-conditioned. A `HEAD`
@@ -3380,7 +3362,7 @@ async fn fetch_requires(
             )
             .await?
             .error_for_status()?;
-            read_capped_body(resp, crate::wheel::MAX_METADATA_BYTES, "metadata file").await
+            crate::ssrf::read_capped(resp, crate::wheel::MAX_METADATA_BYTES, "metadata file").await
         }
         .await;
         match fetched {
@@ -3431,29 +3413,13 @@ async fn download_provenance(
                 return None;
             }
         };
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_PROVENANCE_BYTES)
-    {
-        warn!(%url, "sync: provenance exceeds cap (Content-Length)");
-        return None;
-    }
-    let mut stream = resp.bytes_stream();
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(%url, error=?e, "sync: provenance body read failed");
-                return None;
-            }
-        };
-        if buf.len() as u64 + chunk.len() as u64 > MAX_PROVENANCE_BYTES {
-            warn!(%url, "sync: provenance exceeds cap");
+    let buf = match crate::ssrf::read_capped(resp, MAX_PROVENANCE_BYTES, "provenance").await {
+        Ok(buf) => buf,
+        Err(e) => {
+            warn!(%url, error=?e, "sync: provenance body unreadable or over the cap");
             return None;
         }
-        buf.extend_from_slice(&chunk);
-    }
+    };
     // The URL comes from the source listing; only relay what is shaped like
     // provenance (see `provenance::is_provenance`).
     if !crate::provenance::is_provenance(&buf) {

@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
-use futures::StreamExt;
+use anyhow::Result;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -286,12 +285,6 @@ const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// Read a PEP 691 JSON listing with a hard size ceiling. `resp.json()` would
 /// buffer the whole body with no bound (the timeout caps time, not size).
 async fn read_index_capped(resp: reqwest::Response) -> Result<SimpleIndex> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_INDEX_BYTES)
-    {
-        bail!("upstream index exceeds {MAX_INDEX_BYTES} bytes (Content-Length)");
-    }
     // Capture the declared type before the body is consumed. Artifactory and
     // Nexus default corporate deployments to the HTML PEP 503 simple API, and a
     // fat-fingered credential yields a 200 HTML login page — neither is JSON, so
@@ -303,16 +296,7 @@ async fn read_index_capped(resp: reqwest::Response) -> Result<SimpleIndex> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let mut buf: Vec<u8> =
-        Vec::with_capacity(resp.content_length().map_or(0, |l| l.min(MAX_INDEX_BYTES)) as usize);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if buf.len() as u64 + chunk.len() as u64 > MAX_INDEX_BYTES {
-            bail!("upstream index exceeds {MAX_INDEX_BYTES} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
+    let buf = crate::ssrf::read_capped(resp, MAX_INDEX_BYTES, "upstream index").await?;
     serde_json::from_slice(&buf).map_err(|e| match e.classify() {
         // Well-formed JSON in a shape we can't read: say which field, where.
         serde_json::error::Category::Data => {

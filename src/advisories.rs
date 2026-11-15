@@ -24,7 +24,7 @@ use crate::hash::sha256_hex;
 use crate::metrics::Metrics;
 use crate::osv::{
     advance_watermark, block_hits, fix_hit, fix_rules, mal_rules, parse_modified, FixRule, MalRule,
-    OsvAdvisory, VersionScope,
+    OsvAdvisory,
 };
 use crate::ssrf::{guarded_get, guarded_get_with, Guard, SsrfGuardResolver};
 use crate::storage::Storage;
@@ -381,20 +381,39 @@ impl AdvisoryState {
     }
 }
 
-/// On-disk shape of `assets/malware-floor.json.gz` (see
-/// `dev/scripts/compile_malware_floor.py`): per normalized name, a list of
-/// `[advisory id, "*" | [versions]]` rules.
-#[derive(Deserialize)]
+/// On-disk shape of `assets/malware-floor.json.gz`: the block rules
+/// [`osv::parse_feed`](crate::osv::parse_feed) read out of the feed, per
+/// normalized name, and when they were compiled.
+#[derive(Serialize, Deserialize)]
 struct FloorFile {
     built_unix: u64,
-    rules: HashMap<String, Vec<(String, FloorScope)>>,
+    rules: BTreeMap<String, Vec<MalRule>>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FloorScope {
-    Star(String),
-    Versions(Vec<String>),
+/// Compile the embedded floor from the OSV PyPI export (`all.zip`). The rules
+/// come from the runtime parser itself, so the floor and the first live feed
+/// read every advisory the same way. `examples/malware_floor.rs` writes the
+/// result to `src/assets/malware-floor.json.gz` (`make malware-floor`).
+pub fn compile_floor(feed_zip: &[u8], built_unix: u64) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let db = crate::osv::parse_feed(feed_zip)?;
+    let rules: BTreeMap<String, Vec<MalRule>> = db
+        .block_name_iter()
+        .filter_map(|name| Some((name.to_string(), db.block_rules(name)?.clone())))
+        .collect();
+    anyhow::ensure!(!rules.is_empty(), "the feed carries no MAL-* rules");
+    let json = serde_json::to_vec(&FloorFile { built_unix, rules })?;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&json)?;
+    Ok(gz.finish()?)
+}
+
+fn parse_floor(gz: &[u8]) -> Result<(HashMap<String, Vec<MalRule>>, u64)> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    flate2::read::GzDecoder::new(gz).read_to_end(&mut buf)?;
+    let file: FloorFile = serde_json::from_slice(&buf)?;
+    Ok((file.rules.into_iter().collect(), file.built_unix))
 }
 
 /// The malware floor baked into the binary at release build: a compiled
@@ -405,40 +424,13 @@ enum FloorScope {
 /// Returns `(overlay, built_unix)`; `None` only if the embedded asset is
 /// unreadable (never a startup failure — the floor is best-effort by design).
 pub fn embedded_floor() -> Option<(HashMap<String, Vec<MalRule>>, u64)> {
-    use std::io::Read as _;
-    let raw: &[u8] = include_bytes!("assets/malware-floor.json.gz");
-    let mut buf = Vec::new();
-    if flate2::read::GzDecoder::new(raw)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        warn!("embedded malware floor: asset failed to decompress; starting without a floor");
-        return None;
-    }
-    let file: FloorFile = match serde_json::from_slice(&buf) {
-        Ok(f) => f,
+    match parse_floor(include_bytes!("assets/malware-floor.json.gz")) {
+        Ok(floor) => Some(floor),
         Err(err) => {
-            warn!(%err, "embedded malware floor: asset failed to parse; starting without a floor");
-            return None;
-        }
-    };
-    let mut map: HashMap<String, Vec<MalRule>> = HashMap::new();
-    for (name, rules) in file.rules {
-        let mut out = Vec::new();
-        for (id, scope) in rules {
-            let scope = match scope {
-                FloorScope::Star(s) if s == "*" => VersionScope::AllVersions,
-                // Unknown marker from a future format: skip the rule, never guess.
-                FloorScope::Star(_) => continue,
-                FloorScope::Versions(v) => VersionScope::Exact(v),
-            };
-            out.push(MalRule { id, scope });
-        }
-        if !out.is_empty() {
-            map.insert(name, out);
+            warn!(%err, "embedded malware floor: asset unreadable; starting without a floor");
+            None
         }
     }
-    (!map.is_empty()).then_some((map, file.built_unix))
 }
 
 fn is_url(feed: &str) -> bool {
@@ -569,14 +561,8 @@ async fn fetch_url(
     let resp = resp
         .error_for_status()
         .with_context(|| format!("fetching {url}"))?;
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_FEED_BYTES)
-    {
-        bail!("advisory feed exceeds {MAX_FEED_BYTES} bytes (Content-Length)");
-    }
     let http_etag = response_etag(&resp);
-    let bytes = read_body_capped(resp, MAX_FEED_BYTES, url).await?;
+    let bytes = crate::ssrf::read_capped(resp, MAX_FEED_BYTES, url).await?;
     Ok(RawFetch::Bytes { bytes, http_etag })
 }
 
@@ -2028,7 +2014,7 @@ impl ProbeSource {
             .error_for_status()
             .with_context(|| format!("fetching {url}"))?;
         let etag = response_etag(&resp);
-        let bytes = read_body_capped(resp, MAX_FEED_BYTES, &url).await?;
+        let bytes = crate::ssrf::read_capped(resp, MAX_FEED_BYTES, &url).await?;
         let is_full = (bytes.len() as u64) < end;
         Ok(Some(CsvFetch {
             text: String::from_utf8_lossy(&bytes).into_owned(),
@@ -2051,7 +2037,7 @@ impl ProbeSource {
         .with_context(|| format!("fetching {url}"))?
         .error_for_status()
         .with_context(|| format!("fetching {url}"))?;
-        let bytes = read_body_capped(resp, MAX_ADVISORY_JSON_BYTES, &url).await?;
+        let bytes = crate::ssrf::read_capped(resp, MAX_ADVISORY_JSON_BYTES, &url).await?;
         serde_json::from_slice(&bytes).with_context(|| format!("parsing advisory {id}"))
     }
 }
@@ -2069,23 +2055,6 @@ fn response_etag(resp: &reqwest::Response) -> Option<String> {
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
-}
-
-/// Stream a response body into memory under a hard cap.
-async fn read_body_capped(resp: reqwest::Response, cap: u64, url: &str) -> Result<Vec<u8>> {
-    use futures::StreamExt;
-    // Sized up front when the length is known: growing by doubling to a ~35 MB
-    // feed allocated ~2x that, which the allocator then kept.
-    let mut bytes = Vec::with_capacity(resp.content_length().unwrap_or(0).min(cap) as usize);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {url}"))?;
-        if bytes.len() as u64 + chunk.len() as u64 > cap {
-            bail!("{url} exceeds {cap} bytes");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 /// Walk the CSV from its head, doubling the fetched range until the fresh window
@@ -2324,6 +2293,7 @@ pub async fn stored_report(storage: &dyn Storage) -> Result<Option<Report>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osv::VersionScope;
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
 
@@ -2404,6 +2374,42 @@ mod tests {
                 .is_empty(),
             "unlisted names stay clean"
         );
+    }
+
+    /// The floor is the runtime parser's reading, clause for clause: a GIT
+    /// range's `introduced: "0"` condemns nothing, and a version range survives
+    /// the round trip instead of being dropped.
+    #[test]
+    fn compiled_floor_is_what_the_runtime_parser_reads() {
+        let pypi = |name: &str| serde_json::json!({"ecosystem": "PyPI", "name": name});
+        let feed = osv_zip(&[
+            (
+                "MAL-1.json",
+                serde_json::json!({"id": "MAL-1", "affected": [{
+                    "package": pypi("Git_Ranged"),
+                    "ranges": [{"type": "GIT", "events": [{"introduced": "0"}]}],
+                    "versions": ["1.2.3"],
+                }]}),
+            ),
+            (
+                "MAL-2.json",
+                serde_json::json!({"id": "MAL-2", "affected": [{
+                    "package": pypi("ranged"),
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "2.0"}, {"fixed": "3.0"}]}],
+                }]}),
+            ),
+        ]);
+        let db = crate::osv::parse_feed(&feed).unwrap();
+        let (floor, built_unix) = parse_floor(&compile_floor(&feed, 42).unwrap()).unwrap();
+        assert_eq!(built_unix, 42);
+        assert_eq!(floor.len(), 2);
+        for (name, rules) in &floor {
+            assert_eq!(Some(rules), db.block_rules(name));
+        }
+        let git = &floor["git-ranged"][0].scope;
+        assert!(git.matches("1.2.3") && !git.matches("1.2.4"));
+        let ranged = &floor["ranged"][0].scope;
+        assert!(ranged.matches("2.5") && !ranged.matches("3.0"));
     }
 
     /// Build an OSV-shaped zip from `(filename, json)` members.

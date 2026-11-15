@@ -143,6 +143,18 @@ def test_quarantine_survives_restart_on_the_implicit_default(pypiron_bin, tmp_pa
     _assert_blocked_on_first_request(pypiron_bin, data_dir, file_path, [], env)
 
 
+def test_quarantine_holds_when_the_derived_set_is_gone(pypiron_bin, tmp_path):
+    """`_advisories/quarantined.json` is a regenerable copy of the per-project
+    statuses. A node booted against a store where it is missing, with no audit to
+    rebuild it, used to treat that as "nothing quarantined" and serve the frozen
+    project. The byte gate reads the status itself, so the copy can't un-block."""
+    data_dir = tmp_path / "data"
+    off = ["--advisory-feed", ""]
+    file_path = _seed_quarantined_package(pypiron_bin, data_dir, tmp_path, off, None)
+    (data_dir / _QUARANTINED_KEY).unlink()
+    _assert_blocked_on_first_request(pypiron_bin, data_dir, file_path, off, None)
+
+
 def _global_names(base: str) -> set:
     code, body, _ = http_get(f"{base}/simple/index.json")
     if code != 200:

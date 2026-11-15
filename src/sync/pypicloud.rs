@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures::StreamExt;
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -86,24 +85,7 @@ async fn parse_json<T: DeserializeOwned>(resp: Response, action: &str) -> Result
         let body = super::error_snippet(resp).await;
         bail!("{action} [{status}]: {body}");
     }
-    if resp
-        .content_length()
-        .is_some_and(|length| length > MAX_API_BODY_BYTES)
-    {
-        bail!("{action}: response exceeds {MAX_API_BODY_BYTES} bytes");
-    }
-    let mut bytes = Vec::with_capacity(
-        resp.content_length()
-            .map_or(0, |length| length.min(MAX_API_BODY_BYTES)) as usize,
-    );
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() as u64 + chunk.len() as u64 > MAX_API_BODY_BYTES {
-            bail!("{action}: response exceeds {MAX_API_BODY_BYTES} bytes");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::ssrf::read_capped(resp, MAX_API_BODY_BYTES, action).await?;
     serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "{action}: source did not return pypicloud package JSON (check --source-kind and credentials)"

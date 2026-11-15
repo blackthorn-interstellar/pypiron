@@ -962,7 +962,9 @@ _advisories/osv-pypi.zip                 # the OSV PyPI advisory export, carried
                                          #   /advisories/feed.
 _advisories/quarantined.json             # normalized names whose relayed PEP 792 status is
                                          #   `quarantined`, so the byte gate refuses their mirror-origin
-                                         #   files by a hash probe. A DERIVED view of the per-package
+                                         #   files by a hash probe the moment a status changes. The gate
+                                         #   also reads the status itself (one GET per project per 30 s),
+                                         #   so a missing or stale copy never un-blocks. A DERIVED view of the per-package
                                          #   .project-status.json sidecars, replicated like the zip
                                          #   because re-deriving it costs a whole-corpus walk.
                                          #   {"quarantined":[...],"pypiron-epoch":N}: every writer

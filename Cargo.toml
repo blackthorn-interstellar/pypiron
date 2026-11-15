@@ -50,8 +50,6 @@ md-5 = "0.11"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 ed25519-dalek = { version = "2", default-features = false }
-ecdsa = { version = "0.17", default-features = false, features = ["der"] }
-signature = { version = "2", default-features = false }
 x509-cert = { version = "0.2", default-features = false, features = ["pem"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # gzip handles upstream Simple-index/JSON responses; wheels are already

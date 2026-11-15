@@ -56,6 +56,9 @@ dev/bench/install/lock/aarch64/
 dev/bench/install/compose/bandersnatch.gen.conf
 dev/bench/install/compose/pypicloud-config-dynamo.gen.ini
 
+# Generated from README.md by `make docs` / `make docs-serve`; edit README.md.
+/docs/index.md
+
 # Transient README backup from `make build-wheel`'s transform/restore
 /README.md.orig
 

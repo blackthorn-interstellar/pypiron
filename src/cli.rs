@@ -1456,6 +1456,63 @@ pub fn merge_serve_file(
     f: &config::ServeConfig,
     m: &clap::ArgMatches,
 ) -> Result<()> {
+    // Exhaustive on purpose: a `[serve]` key added to the struct does not
+    // compile until it is folded in below (or handed to the storage helper), so
+    // one can never parse cleanly and then be ignored.
+    let config::ServeConfig {
+        bind_addr,
+        artifact_delivery,
+        require_repo,
+        access_log,
+        access_log_format,
+        trusted_proxy,
+        login_cooldown_secs,
+        proxy_upstream,
+        allow_insecure_upstream,
+        proxy_stream_threshold,
+        proxy_allow_host,
+        proxy_allow_cidr,
+        upstream_ca_cert,
+        node_region,
+        advisory_feed,
+        malware_block,
+        malware_probe_secs,
+        metrics_repo_labels,
+        spool_dir,
+        wait_on_upload,
+        wait_on_upload_secs,
+        max_concurrent_artifact_writes,
+        allow_legacy_versions,
+        worker_interval_secs,
+        bucket_leave_failures,
+        bucket_return_healthy_secs,
+        fanout_grace_secs,
+        intent_grace_secs,
+        audit_on_boot,
+        transparency,
+        reconcile_interval_secs,
+        quarantine_poll_secs,
+        repl_sweep_interval_secs,
+        lease_ttl_secs,
+        download_stats,
+        counters_resolution,
+        counters_flush_interval_secs,
+        counters_rollup_interval_secs,
+        counters_retention_days,
+        index_cache_ttl_secs,
+        // Folded by `merge_storage_file`.
+        data_dir: _,
+        storage_prefix: _,
+        buckets: _,
+        s3_endpoint_url: _,
+        s3_force_path_style: _,
+        gcs_service_account_path: _,
+        gcs_endpoint_url: _,
+        azure_account: _,
+        azure_endpoint_url: _,
+        azure_use_emulator: _,
+        bucket: _,
+    } = f;
     macro_rules! fill {
         ($field:expr, $id:literal, $val:expr) => {
             if !arg_from_cli_or_env(m, $id) {
@@ -1478,153 +1535,153 @@ pub fn merge_serve_file(
     }
 
     // Server knobs (defaulted scalars / bools / enums).
-    fill!(cli.bind_addr, "bind_addr", f.bind_addr.clone());
+    fill!(cli.bind_addr, "bind_addr", bind_addr.clone());
     fill_enum!(
         cli.artifact_delivery,
         "artifact_delivery",
         "artifact-delivery",
-        &f.artifact_delivery
+        artifact_delivery
     );
     fill_enum!(
         cli.require_repo,
         "require_repo",
         "require-repo",
-        &f.require_repo
+        require_repo
     );
-    fill!(cli.access_log, "access_log", f.access_log);
-    fill!(cli.trusted_proxy, "trusted_proxy", f.trusted_proxy);
+    fill!(cli.access_log, "access_log", *access_log);
+    fill!(cli.trusted_proxy, "trusted_proxy", *trusted_proxy);
     fill!(
         cli.login_cooldown_secs,
         "login_cooldown_secs",
-        f.login_cooldown_secs
+        *login_cooldown_secs
     );
     fill_enum!(
         cli.access_log_format,
         "access_log_format",
         "access-log-format",
-        &f.access_log_format
+        access_log_format
     );
-    fill!(cli.wait_on_upload, "wait_on_upload", f.wait_on_upload);
+    fill!(cli.wait_on_upload, "wait_on_upload", *wait_on_upload);
     fill!(
         cli.wait_on_upload_secs,
         "wait_on_upload_secs",
-        f.wait_on_upload_secs
+        *wait_on_upload_secs
     );
     fill!(
         cli.max_concurrent_artifact_writes,
         "max_concurrent_artifact_writes",
-        f.max_concurrent_artifact_writes
+        *max_concurrent_artifact_writes
     );
     fill!(
         cli.allow_legacy_versions,
         "allow_legacy_versions",
-        f.allow_legacy_versions
+        *allow_legacy_versions
     );
     fill!(
         cli.worker_interval_secs,
         "worker_interval_secs",
-        f.worker_interval_secs
+        *worker_interval_secs
     );
     fill!(
         cli.bucket_leave_failures,
         "bucket_leave_failures",
-        f.bucket_leave_failures
+        *bucket_leave_failures
     );
     fill!(
         cli.bucket_return_healthy_secs,
         "bucket_return_healthy_secs",
-        f.bucket_return_healthy_secs
+        *bucket_return_healthy_secs
     );
     fill!(
         cli.fanout_grace_secs,
         "fanout_grace_secs",
-        f.fanout_grace_secs
+        *fanout_grace_secs
     );
     fill!(
         cli.intent_grace_secs,
         "intent_grace_secs",
-        f.intent_grace_secs
+        *intent_grace_secs
     );
-    fill!(cli.audit_on_boot, "audit_on_boot", f.audit_on_boot);
-    fill!(cli.transparency, "transparency", f.transparency);
+    fill!(cli.audit_on_boot, "audit_on_boot", *audit_on_boot);
+    fill!(cli.transparency, "transparency", *transparency);
     fill!(
         cli.allow_insecure_upstream,
         "allow_insecure_upstream",
-        f.allow_insecure_upstream
+        *allow_insecure_upstream
     );
     fill!(
         cli.proxy_stream_threshold,
         "proxy_stream_threshold",
-        f.proxy_stream_threshold.clone()
+        proxy_stream_threshold.clone()
     );
     fill!(
         cli.metrics_repo_labels,
         "metrics_repo_labels",
-        f.metrics_repo_labels
+        *metrics_repo_labels
     );
     fill!(
         cli.reconcile_interval_secs,
         "reconcile_interval_secs",
-        f.reconcile_interval_secs
+        *reconcile_interval_secs
     );
     fill!(
         cli.quarantine_poll_secs,
         "quarantine_poll_secs",
-        f.quarantine_poll_secs
+        *quarantine_poll_secs
     );
     fill!(
         cli.malware_probe_secs,
         "malware_probe_secs",
-        f.malware_probe_secs
+        *malware_probe_secs
     );
     fill!(
         cli.repl_sweep_interval_secs,
         "repl_sweep_interval_secs",
-        f.repl_sweep_interval_secs
+        *repl_sweep_interval_secs
     );
-    fill!(cli.lease_ttl_secs, "lease_ttl_secs", f.lease_ttl_secs);
-    fill!(cli.download_stats, "download_stats", f.download_stats);
+    fill!(cli.lease_ttl_secs, "lease_ttl_secs", *lease_ttl_secs);
+    fill!(cli.download_stats, "download_stats", *download_stats);
     fill!(
         cli.counters_resolution,
         "counters_resolution",
-        f.counters_resolution.clone()
+        counters_resolution.clone()
     );
     fill!(
         cli.counters_flush_interval_secs,
         "counters_flush_interval_secs",
-        f.counters_flush_interval_secs
+        *counters_flush_interval_secs
     );
     fill!(
         cli.counters_rollup_interval_secs,
         "counters_rollup_interval_secs",
-        f.counters_rollup_interval_secs
+        *counters_rollup_interval_secs
     );
     fill!(
         cli.index_cache_ttl_secs,
         "index_cache_ttl_secs",
-        f.index_cache_ttl_secs
+        *index_cache_ttl_secs
     );
     fill!(
         cli.counters_retention_days,
         "counters_retention_days",
-        f.counters_retention_days
+        *counters_retention_days
     );
 
     // Server-only Option knobs: CLI/env wins when present, else the file.
-    cli.proxy_upstream = cli.proxy_upstream.take().or(f.proxy_upstream.clone());
-    cli.spool_dir = cli.spool_dir.take().or(f.spool_dir.clone());
-    cli.advisory_feed = cli.advisory_feed.take().or(f.advisory_feed.clone());
-    cli.malware_block = cli.malware_block.or(f.malware_block);
-    cli.upstream_ca_cert = cli.upstream_ca_cert.take().or(f.upstream_ca_cert.clone());
-    cli.node_region = cli.node_region.take().or(f.node_region.clone());
+    cli.proxy_upstream = cli.proxy_upstream.take().or(proxy_upstream.clone());
+    cli.spool_dir = cli.spool_dir.take().or(spool_dir.clone());
+    cli.advisory_feed = cli.advisory_feed.take().or(advisory_feed.clone());
+    cli.malware_block = cli.malware_block.or(*malware_block);
+    cli.upstream_ca_cert = cli.upstream_ca_cert.take().or(upstream_ca_cert.clone());
+    cli.node_region = cli.node_region.take().or(node_region.clone());
     // Lists: like `buckets`, the file fills in only when CLI/env gave none.
     if cli.proxy_allow_host.is_empty() {
-        if let Some(list) = &f.proxy_allow_host {
+        if let Some(list) = proxy_allow_host {
             cli.proxy_allow_host = list.clone();
         }
     }
     if cli.proxy_allow_cidr.is_empty() {
-        if let Some(list) = &f.proxy_allow_cidr {
+        if let Some(list) = proxy_allow_cidr {
             cli.proxy_allow_cidr = list.clone();
         }
     }

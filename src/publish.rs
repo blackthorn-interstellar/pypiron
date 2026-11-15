@@ -2020,8 +2020,20 @@ async fn edit_sidecar(
                 )
             })?;
             record_origin = sc.origin.clone();
+            // One bucket opens its intent here, only once there is an edit to
+            // make, but no less strictly than several do up front: an edit acked
+            // with no marker behind it is one no rebuild ever publishes.
             if intent.is_none() {
-                intent = Some(markers::Intent::open_best_effort(state, &pinned.storage, pkg).await);
+                intent = Some(
+                    markers::Intent::open(state, &pinned.storage, pkg)
+                        .await
+                        .map_err(|e| {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!("failed to reserve {}: {e}", mutation.noun()),
+                            )
+                        })?,
+                );
             }
             let out = serde_json::to_vec(&sc).map_err(|e| internal("encode", e))?;
             match storage.put_if_match(&sc_key, &etag, out).await {
@@ -2169,18 +2181,14 @@ async fn write_project_status(
 
     let pinned = state.pin();
     let storage = pinned.storage.as_ref();
-    let intent = if state.buckets.is_multi() {
-        markers::Intent::open(state, &pinned.storage, &pkg)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("failed to reserve status write: {e}"),
-                )
-            })?
-    } else {
-        markers::Intent::open_best_effort(state, &pinned.storage, &pkg).await
-    };
+    let intent = markers::Intent::open(state, &pinned.storage, &pkg)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("failed to reserve status write: {e}"),
+            )
+        })?;
     // The epoch envelope whatever the bucket count: a fleet evacuated to one
     // bucket and grown back merges by epoch, and a plain marker written in
     // between would lose to the older event it replaced.

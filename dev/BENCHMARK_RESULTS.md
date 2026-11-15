@@ -677,8 +677,8 @@ Accept-Encoding by default, which silently invalidated the first attempt):
 - Corpus: fabricated 5k tier via `dev/bench/scale.py seed --packages 5000` (realistic
   files-per-project distribution, RNG seed 42) → **5,000 packages / 104,645 files /
   219,298 objects** (209,290 truth + 10,004 views), synced with `aws s3 sync`
-- Scripts: `dev/bench/s3_cas_validate.py`, `dev/bench/s3_scale_measure.py`,
-  `dev/bench/s3_upload_during_steady.py`
+- Scripts (one-off, since deleted; in git history): `dev/bench/s3_cas_validate.py`,
+  `dev/bench/s3_scale_measure.py`, `dev/bench/s3_upload_during_steady.py`
 
 **Conditional writes — validated against the real thing.** MinIO only approximates
 S3's `If-None-Match`/`If-Match`; this confirms S3 returns the precondition errors

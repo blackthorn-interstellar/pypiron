@@ -24,7 +24,7 @@
 //! it, so a same-process rebuild is visible the instant it lands — bar a fill
 //! already in flight, which can re-insert once (see [`IndexCache::invalidate`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -200,15 +200,16 @@ struct Entries {
     /// write-pin read-through renders uncached via [`build_variants`]). One
     /// populating pin per key means an entry never mixes two buckets' bytes.
     generation: u64,
-    /// Keys with a refill in flight. When a TTL-lapsed (but not invalidated)
-    /// entry is read, exactly one task claims the key here and refills it; every
-    /// other concurrent reader is served the stale entry meanwhile. Bounded by
-    /// live request concurrency — each leader clears its key via [`RefillGuard`]
-    /// the moment its refill finishes (or fails). Absent keys don't register: a
-    /// cold miss has nothing stale to serve, so it just loads (as before), and
-    /// leaving it out keeps invalidation a hard drop — a dropped entry is absent,
-    /// so the next read reloads with no stale shortcut to gate.
-    refilling: HashSet<String>,
+    /// Fill tokens for keys with a storage load in flight, bounded by live
+    /// request concurrency. A TTL-lapsed entry is refilled by the one task that
+    /// minted its token while every other reader is served the stale entry;
+    /// cold readers share a token and each load. Only a fill whose token is
+    /// still current may insert, and [`IndexCache::invalidate`] removes the
+    /// token with the entry — so a fill that read storage before the drop can
+    /// never put the dropped bytes back. [`RefillGuard`] releases the token when
+    /// its last fill ends without inserting. Mirrors
+    /// [`crate::project_cache::ProjectCache`].
+    refilling: HashMap<String, Arc<()>>,
 }
 
 impl Entries {
@@ -325,11 +326,11 @@ impl IndexCache {
             /// another task already refills it.
             Serve(Option<(Variant, Option<Variant>)>),
             /// Load from storage. `stale` is the entry to reuse-compare against
-            /// (present only for a refill); `claimed` means this task is the
-            /// single refiller and must release its claim when done.
+            /// (present only for a refill); `token` is this fill's permission
+            /// to insert, which an invalidation revokes.
             Load {
                 stale: Option<Cached>,
-                claimed: bool,
+                token: Arc<()>,
             },
         }
 
@@ -344,40 +345,43 @@ impl IndexCache {
                 // Fresh: serve it.
                 Some((cached, true)) => Next::Serve(cached.into_pair()),
                 // Expired, someone else already refilling: serve the stale copy.
-                Some((cached, false)) if entries.refilling.contains(key) => {
+                Some((cached, false)) if entries.refilling.contains_key(key) => {
                     Next::Serve(cached.into_pair())
                 }
-                // Expired, no refill in flight: become the single refiller.
-                Some((cached, false)) => {
-                    entries.refilling.insert(key.to_string());
-                    Next::Load {
-                        stale: Some(cached),
-                        claimed: true,
-                    }
-                }
-                // Cold miss: load, as before — no stale to serve, no claim.
-                None => Next::Load {
-                    stale: None,
-                    claimed: false,
+                // Expired with no refill in flight, or a cold miss: load under
+                // the key's fill token (cold readers share one — nothing stale
+                // to serve them meanwhile).
+                state => Next::Load {
+                    stale: state.map(|(cached, _)| cached),
+                    token: entries
+                        .refilling
+                        .entry(key.to_string())
+                        .or_default()
+                        .clone(),
                 },
             }
         };
 
-        let (stale, claimed) = match next {
+        let (stale, guard) = match next {
             Next::Serve(pair) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(pair);
             }
-            Next::Load { stale, claimed } => (stale, claimed),
+            // Release the fill token however this returns — success, storage
+            // error, or unwind — so a failed load never strands the key as
+            // forever refilling (which would pin every later read to the stale
+            // entry). Declared before the lock below so its drop never re-locks
+            // a mutex this scope still holds.
+            Next::Load { stale, token } => (
+                stale,
+                RefillGuard {
+                    entries: &self.entries,
+                    key,
+                    token: Some(token),
+                },
+            ),
         };
         self.misses.fetch_add(1, Ordering::Relaxed);
-
-        // Release the refill claim however this returns — success, storage
-        // error, or unwind — so a failed load never strands the key as forever
-        // refilling (which would pin every later read to the stale entry). A
-        // cold miss claimed nothing, so it arms no guard. Declared before the
-        // lock below so it never re-locks a mutex this scope still holds.
-        let _guard = claimed.then(|| RefillGuard::new(&self.entries, key));
 
         let loaded = storage.get_bytes(key).await;
 
@@ -400,14 +404,25 @@ impl IndexCache {
 
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reconcile_generation(generation);
-        entries.insert(
-            key.to_string(),
-            Entry {
-                cached: cached.clone(),
-                fetched: Instant::now(),
-            },
-        );
-        entries.enforce_cap(self.max_bytes, self.ttl);
+        // Cache only under a token that is still current. One an invalidation
+        // (or a bucket switch) revoked means these bytes were read before the
+        // drop: this request still gets them, RAM does not.
+        if entries.refilling.get(key).is_some_and(|current| {
+            guard
+                .token
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(current, t))
+        }) {
+            entries.refilling.remove(key);
+            entries.insert(
+                key.to_string(),
+                Entry {
+                    cached: cached.clone(),
+                    fetched: Instant::now(),
+                },
+            );
+            entries.enforce_cap(self.max_bytes, self.ttl);
+        }
         drop(entries);
         Ok(cached.into_pair())
     }
@@ -415,45 +430,41 @@ impl IndexCache {
     /// Drop a key after writing or deleting its index — same-process reads are
     /// fresh immediately, without waiting out the TTL. A hard drop: the entry is
     /// gone, so the next read reloads it, and no stale-while-revalidate path
-    /// keeps serving the old bytes.
-    ///
-    /// The honest bound: a fill already in flight fetched its bytes *before*
-    /// this drop and still inserts them when it finishes, so the dropped
-    /// content can reappear once — for as long as that fill has left to run,
-    /// which is its remaining storage read plus its hash+gzip (for a multi-MB
-    /// index the compression is the larger half). It self-heals rather than
-    /// sticking: the re-inserted entry expires one TTL later and the read after
-    /// that reloads the current bytes.
+    /// keeps serving the old bytes. A fill already in flight loses its token
+    /// here, so the bytes it read before this drop cannot be cached after it.
     pub fn invalidate(&self, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.remove(key);
+        entries.refilling.remove(key);
     }
 }
 
-/// Releases a single-flight refill claim on drop, so leadership of a key is
-/// always relinquished — on success, on a storage error, or on an unwind. The
-/// remove is idempotent, and a freshly refilled entry no longer consults the
-/// claim (it reads fresh), so the brief window before this fires is harmless.
+/// Releases a fill token on drop — on success, on a storage error, or on an
+/// unwind — so a key is never left looking like it is being refilled. The last
+/// fill holding a still-current token removes it from the map; a token the
+/// insert or an invalidation already removed is just dropped.
 struct RefillGuard<'a> {
     entries: &'a Mutex<Entries>,
     key: &'a str,
-}
-
-impl<'a> RefillGuard<'a> {
-    fn new(entries: &'a Mutex<Entries>, key: &'a str) -> Self {
-        Self { entries, key }
-    }
+    token: Option<Arc<()>>,
 }
 
 impl Drop for RefillGuard<'_> {
     fn drop(&mut self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries
             .refilling
-            .remove(self.key);
+            .get(self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &token) && Arc::strong_count(current) == 2)
+        {
+            entries.refilling.remove(self.key);
+        }
+        // Release under the lock so simultaneous aborts cannot both count the
+        // other's token and leave one with no fill behind it.
+        drop(token);
     }
 }
 
@@ -1396,5 +1407,42 @@ mod tests {
             b"new",
             "a hard drop reloads fresh; no stale entry may be served after invalidate"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidate_revokes_a_fill_in_flight() {
+        // A fill that read storage before the drop must not cache what it read:
+        // an uploader told "your file is listed" would then be served the old
+        // index out of RAM for a further TTL.
+        let storage = std::sync::Arc::new(InMemStorage::default());
+        storage.insert("simple/foo/index.json", b"old".to_vec());
+        storage.set_get_delay(Duration::from_millis(100));
+        let cache = std::sync::Arc::new(IndexCache::new(Duration::from_secs(60)));
+
+        let fill = {
+            let (c, s) = (cache.clone(), storage.clone());
+            tokio::spawn(async move { c.get(s.as_ref(), "simple/foo/index.json", 0).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cache.invalidate("simple/foo/index.json");
+        fill.await.unwrap().unwrap();
+        assert_eq!(storage.get_count(), 1);
+
+        storage.set_get_delay(Duration::ZERO);
+        cache
+            .get(storage.as_ref(), "simple/foo/index.json", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_count(),
+            2,
+            "the revoked fill must not have populated the cache"
+        );
+        // ...and the read after it is cached as usual.
+        cache
+            .get(storage.as_ref(), "simple/foo/index.json", 0)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_count(), 2);
     }
 }

@@ -65,6 +65,8 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
 - 2026-09-26 Bug (red CI): nightly `fuzz_coremeta` failed five nights running ("parse fabricated project_urls"). Harness bug: `parse` strips control bytes before reading headers, so `Project-U\0RL:` is a `Project-URL` header, but the harness counted headers over the unstripped text. It now counts over `strip_control_chars` output. New seed `nul-in-header-key` panicked first.
 - 2026-09-26 Bug (red CI): nightly three-bucket vopr seed 1036100824 failed `AUDIT_PREMATURE_CONSUMPTION` — a rebuild rendered another bucket's sidecar (upload-time 00:04:31 vs 00:06:01) and consumed the marker, leaving the view wrong until the audit. The node-wide parsed-sidecar memo was keyed by package only, and an etag detects change only within one store; two buckets listed the same etag over different bytes. The memo is now keyed by (storage handle, package). Seed red first; ~150k seeds across every nightly profile clean.
 - 2026-09-27 Bug (partitioned vopr seeds 5036212411, 5036216135): a demotion settle on one bucket read the mirror body, a concurrent supersede replaced it with private truth, and the settle's blind delete then took the private bytes (`UNTYPED_DISAPPEARANCE`, self-healed by a later sweep). The settle now also yields when a `.superseding` intent stands, shrinking the window from one write to three; 212k partitioned seeds 2 -> 0 failures. Unit test red first; shrunk seed pinned in CI.
+- 2026-11-14 Bug (red CI): Nightly deps (its `sca (osv-scanner)` gate on the bump PR) and Dependabot Updates were red, with 3 open Dependabot alerts, all `soupsieve` in `uv.lock` (GHSA-6655-6qjp-jx7x, GHSA-7g44-g9rc-x53w, GHSA-mmhr-3c5m-f64f). The fix (4.0, 2026-11-03) sat inside the 14-day cooldown and needs Python >=3.11.5, so the lock kept 3.0.4 plus a 2.10 fork for 3.11.0-3.11.4. Dated `exclude-newer-package` exception plus a `docs`-group `requires-python >=3.11.5` floor; lock now holds one soupsieve 4.0 and local `osv-scanner` went 4 findings -> none. Lines unchanged.
+
 ## Rejected
 
 - 2026-09-22 Refuse `POST /project/<pkg>/status` for a package with no files (it leaves a stray `.project-status.json` that `verify-index` counts as a package): `sync` relays upstream status for projects whose files were all filtered out, so a 404 would fail those runs; the stray file is not a divergence.
@@ -92,7 +94,7 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
 - 2026-09-26 Warm fresh binaries in the test fixtures (`make test` locally: 61 startup timeouts, incl. `test_upgrade`): the cause is this Mac's `syspolicyd` (busy at ~37% CPU, 11 days up) taking ~96 s on the first exec of each newly written unsigned binary; the second exec is instant and Linux CI is green. A machine fix (Developer Tools exemption for the terminal), not a repo change.
 ## Empty iterations
 
-3 consecutive (2026-09-27; third pass: a 5-minute partitioned three-bucket vopr run from seed 7100000000, ~40k seeds, 0 failed). Converged at 3e1cd38 on 2026-09-27. Earlier: Codex review of `24de58c` found only a rollback-compat question (logged); a 10-minute rotating `make vopr-soak` at `5676b3d` ran ~222k seeds, 0 failed. Previous convergence: 2cbbe63 on 2026-09-25, reset when `24de58c` landed. Red nightly Fuzz/Simulation on 2026-09-27 ran against pre-fix `origin/master`; pushed `7e079be` on 2026-09-27. Re-checked 2026-09-28: every workflow's latest run is green at `d03c5e8`, including the scheduled Fuzz, Simulation and Weekly; no new commits outside the loop. Still converged.
+0 consecutive (reset 2026-11-14: commits from outside the loop since the last verdict, and red Nightly deps / Dependabot Updates, fixed above). History: 3 consecutive (2026-09-27; third pass: a 5-minute partitioned three-bucket vopr run from seed 7100000000, ~40k seeds, 0 failed). Converged at 3e1cd38 on 2026-09-27. Earlier: Codex review of `24de58c` found only a rollback-compat question (logged); a 10-minute rotating `make vopr-soak` at `5676b3d` ran ~222k seeds, 0 failed. Previous convergence: 2cbbe63 on 2026-09-25, reset when `24de58c` landed. Red nightly Fuzz/Simulation on 2026-09-27 ran against pre-fix `origin/master`; pushed `7e079be` on 2026-09-27. Re-checked 2026-09-28: every workflow's latest run is green at `d03c5e8`, including the scheduled Fuzz, Simulation and Weekly; no new commits outside the loop. Still converged.
 
 ## Open questions
 
@@ -299,6 +301,20 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
   (C) a format bump so 0.0.24 refuses to start — kills rollback for a
   metadata-only edge. Recommendation: A — rare, metadata-only, and repairable by
   rerunning the repair. Cost of choosing wrong: low.
+
+- **Delete the `soupsieve` cooldown exception from `pyproject.toml` on or
+  after 2026-11-18, and merge or close the stuck nightly dependency PR #79.**
+  `[tool.uv] exclude-newer-package = { soupsieve = "2026-11-03T23:59:59Z" }`
+  lets the lock take the patched soupsieve 4.0 before the 14-day release
+  cooldown would. By the repo's own rule (`expired_exceptions`,
+  `dev/scripts/bump_deps.py`) the nightly dependency lane fails from its
+  2026-11-18 run until that line is deleted — that is the designed reminder,
+  not a new bug. Separately, the fix is only a local commit: Nightly deps and
+  Dependabot Updates stay red, and the 3 Dependabot alerts stay open, until it
+  is pushed. PR #79 ("deps: nightly bump 2026-11-14", labeled `needs-human`)
+  was built from the old lock; options: (A) close it and let the next nightly
+  rebuild from the fixed master; (B) rebase it by hand. Recommendation: A —
+  the lane regenerates it for free. Cost of choosing wrong: low.
 
 ## Leads (not yet adjudicated)
 

@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
-
 from .helpers import http_get, make_wheel, upload_legacy, wait_for_file_in_index
-
-pytestmark = pytest.mark.integration
 
 
 def test_missing_project_and_version_pages_explain_themselves(disk_server, tmp_path):

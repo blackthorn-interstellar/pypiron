@@ -69,7 +69,6 @@ from .test_read_affinity import (
 _VIZ_OUT = os.environ.get("PYPIRON_VIZ_OUT")
 
 pytestmark = [
-    pytest.mark.integration,
     pytest.mark.s3,
     pytest.mark.skipif(not _VIZ_OUT, reason="recording is opt-in: set PYPIRON_VIZ_OUT=<dir>"),
 ]

@@ -29,8 +29,6 @@ from .helpers import (
     upload_legacy,
 )
 
-pytestmark = pytest.mark.integration
-
 MAL_ID = "MAL-2024-91002"
 MAL_PKG = "totally-malware"
 IMMUTABLE_PUBLIC = "public, max-age=31536000, immutable"

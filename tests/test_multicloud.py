@@ -43,7 +43,7 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3, pytest.mark.azure]
+pytestmark = [pytest.mark.s3, pytest.mark.azure]
 
 _SELECTED_RE = re.compile(r'^pypiron_bucket_selected\{bucket="([^"]+)",index="\d+"\} ([01])$')
 _HEALTH_RE = re.compile(r'^pypiron_bucket_health_state\{bucket="([^"]+)",index="\d+"\} (-?1|0)$')

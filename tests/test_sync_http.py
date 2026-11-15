@@ -27,8 +27,6 @@ from .helpers import (
 PACKAGE = "six"
 CUTOFF = "2016-01-01T00:00:00Z"
 
-pytestmark = pytest.mark.integration
-
 
 def _expected_version_at(cutoff: str) -> str:
     """Highest non-yanked six version with a wheel uploaded before the cutoff,

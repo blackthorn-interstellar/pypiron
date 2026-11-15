@@ -41,8 +41,6 @@ from pathlib import Path
 from typing import Dict, Iterator, List
 from urllib.parse import urljoin
 
-import pytest
-
 from .helpers import (
     find_free_port,
     http_get,
@@ -59,8 +57,6 @@ from .helpers import (
     wait_http_responding,
     wait_storage_ops_quiet,
 )
-
-pytestmark = pytest.mark.integration
 
 # >= 8 packages, but small enough that the whole drill runs in seconds. This is
 # a correctness/trust proof, not a scale benchmark — the corpus stays tiny.

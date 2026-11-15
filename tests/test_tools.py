@@ -11,8 +11,6 @@ from .helpers import download_pypi_wheel, run_checked, wait_for_file_in_index
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.compat("twine", "upload")
 @pytest.mark.compat("pip", "install")

@@ -29,8 +29,6 @@ from .conftest import (
 )
 from .helpers import http_get_bytes, legacy_upload_request, upload_legacy, wait_for_file_in_index
 
-pytestmark = pytest.mark.integration
-
 # Comfortably past the 64 MiB multipart threshold. The payload is random so the
 # gzipped tarball does not compress back under the threshold.
 LARGE_PAYLOAD = 72 * 1024 * 1024

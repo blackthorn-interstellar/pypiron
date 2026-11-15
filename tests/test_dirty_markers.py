@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import time
 
-import pytest
-
 from .helpers import download_pypi_wheel, make_wheel, upload_legacy, wait_for_file_in_index
 
 PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
-
-pytestmark = pytest.mark.integration
 
 
 def _wait_dirty_empty(data_dir, timeout=15.0):

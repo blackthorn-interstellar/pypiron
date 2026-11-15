@@ -15,8 +15,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Iterator, Optional, Tuple
 
-import pytest
-
 from .helpers import (
     ACCEPT_PEP691,
     find_free_port,
@@ -28,8 +26,6 @@ from .helpers import (
     upload_legacy,
     wait_for_file_in_index,
 )
-
-pytestmark = pytest.mark.integration
 
 
 class _FakeSourceHandler(BaseHTTPRequestHandler):

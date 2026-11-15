@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import time
 
-import pytest
-
 from .helpers import (
     download_pypi_wheel,
     get_index_json,
@@ -18,8 +16,6 @@ from .helpers import (
 PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
-
-pytestmark = pytest.mark.integration
 
 
 def test_upload_returns_only_after_index_visibility(

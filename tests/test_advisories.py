@@ -54,8 +54,6 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = pytest.mark.integration
-
 # Canonical fixture advisories: one
 # MAL exact-version, one MAL all-versions (introduced "0"), one PYSEC with a
 # fixed-in. IDs are asserted byte-equal by later rungs (AC9), so keep them stable.

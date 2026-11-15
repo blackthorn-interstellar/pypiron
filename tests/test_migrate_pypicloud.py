@@ -19,8 +19,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 
 class _PypicloudHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

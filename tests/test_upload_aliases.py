@@ -11,8 +11,6 @@ import pytest
 
 from .helpers import http_get, make_wheel, run_checked, upload_legacy, wait_for_file_in_index
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.compat("uv", "upload")
 def test_uv_publish_to_the_simple_url(disk_server, tmp_path, uv_path):

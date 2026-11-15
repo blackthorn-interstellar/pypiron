@@ -17,6 +17,7 @@ from .conftest import _start_s3_server, _tail, minio_get_key
 from .helpers import (
     download_pypi_wheel,
     get_index_json,
+    http_get_bytes,
     make_wheel,
     upload_legacy,
     wait_for_file_in_index,
@@ -26,7 +27,7 @@ PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 LEASE_ENV = {"PYPIRON_LEASE_TTL_SECS": "3"}
 
@@ -128,3 +129,31 @@ def test_wait_on_upload_is_visible_on_a_warm_follower(
             upload_legacy(follower["legacy"], wheel, **creds)
             files = [f["filename"] for f in get_index_json(follower["simple"], "waitpkg")["files"]]
             assert wheel.name in files, f"{wheel.name} missing right after its 200"
+
+
+def test_a_followers_package_browser_lists_what_the_leader_published(
+    minio, pypiron_bin, tmp_path_factory, tmp_path
+):
+    """Only the leader writes the global index, so only its in-memory name set
+    used to move: a follower's `/projects/` froze at whatever it loaded first."""
+    start = contextmanager(_start_s3_server)
+    with ExitStack() as stack:
+        stack.enter_context(start(tmp_path_factory, pypiron_bin, minio))
+        follower = stack.enter_context(start(tmp_path_factory, pypiron_bin, minio))
+        creds = {"username": follower["user"], "password": follower["password"]}
+
+        def browse(query: str) -> str:
+            return http_get_bytes(f"{follower['base_url']}/projects/?q={query}").decode()
+
+        first = make_wheel("browsefirst", "1.0", tmp_path)
+        upload_legacy(follower["legacy"], first, **creds)
+        wait_for_file_in_index(follower["simple"], "browsefirst", first.name)
+        assert "/project/browsefirst/" in browse("browse")  # the follower's set is loaded
+
+        second = make_wheel("browsesecond", "1.0", tmp_path)
+        upload_legacy(follower["legacy"], second, **creds)
+        wait_for_file_in_index(follower["simple"], "browsesecond", second.name)
+        deadline = time.monotonic() + 15
+        while "/project/browsesecond/" not in browse("browse"):
+            assert time.monotonic() < deadline, "the follower never listed the new package"
+            time.sleep(0.2)

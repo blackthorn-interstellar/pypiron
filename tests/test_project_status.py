@@ -17,8 +17,6 @@ from __future__ import annotations
 import json
 import time
 
-import pytest
-
 from .helpers import (
     ACCEPT_PEP691,
     get_index_json,
@@ -29,8 +27,6 @@ from .helpers import (
     upload_legacy,
     wait_for_file_in_index,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def _set_status(server, pkg, status):

@@ -33,8 +33,6 @@ from .helpers import (
 )
 from .test_advisories import _hand_start
 
-pytestmark = pytest.mark.integration
-
 # The poll cadence these servers run at, passed explicitly below so the bound
 # holds whatever the shipped default becomes. A node that missed a publish by a
 # hair waits one full interval, so the promise is two of them; the slack absorbs

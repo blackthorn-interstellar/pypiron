@@ -28,8 +28,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 # (name, version, Requires-Dist lines)
 GRAPH = [
     (

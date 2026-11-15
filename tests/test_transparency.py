@@ -23,10 +23,9 @@ import subprocess
 import time
 from pathlib import Path
 
-import pytest
-
 from .helpers import (
     find_free_port,
+    get_index_json,
     http_get,
     http_request_auth,
     kill_process_tree,
@@ -36,8 +35,6 @@ from .helpers import (
     wait_for_file_in_index,
     wait_http_responding,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def _cli(bin_path: Path, *args: str) -> subprocess.CompletedProcess:
@@ -563,3 +560,38 @@ def _wait_links(data_dir: Path, at_least: int, timeout: float = 15.0) -> None:
     raise AssertionError(
         f"chain did not reach {at_least} link(s); have {len(_chain_links(data_dir))}"
     )
+
+
+def test_a_delisted_file_stays_under_the_chain(pypiron_bin, tmp_path):
+    """`--exclude-package` only delists: the bytes stay fetchable by URL. The
+    rebuild used to commit the listing, so excluding a version dropped it from
+    the chain and a rewrite of it went unseen."""
+    data_dir = _new_store(tmp_path)
+    kept = make_wheel("transdeny", "1.0", tmp_path)
+    denied = make_wheel("transdeny", "2.0", tmp_path)
+    with _serve(pypiron_bin, data_dir, extra_args=["--transparency", "false"]) as server:
+        _upload(server, kept)
+        _upload(server, denied)
+    _audit(pypiron_bin, data_dir)
+
+    proxy = ["--proxy-upstream", "http://127.0.0.1:9", "--allow-insecure-upstream"]
+    before = len(_chain_links(data_dir))
+    with _serve(
+        pypiron_bin, data_dir, extra_args=[*proxy, "--exclude-package", "transdeny==2.0"]
+    ) as server:
+        _wait_links(data_dir, at_least=before + 1)
+        files = [f["filename"] for f in get_index_json(server["simple"], "transdeny")["files"]]
+        assert files == [kept.name], files
+    assert _verify_chain(pypiron_bin, data_dir).returncode == 0
+
+    artifact, sidecar = _artifact_and_sidecar_named(data_dir, denied.name)
+    tampered = artifact.read_bytes() + b"malicious-payload"
+    artifact.write_bytes(tampered)
+    meta = json.loads(sidecar.read_text())
+    meta["sha256"] = sha256_file(artifact)
+    meta["size"] = len(tampered)
+    sidecar.write_text(json.dumps(meta))
+
+    cp = _verify_chain(pypiron_bin, data_dir)
+    assert cp.returncode == 1, f"tamper must be caught (exit 1):\n{cp.stdout}{cp.stderr}"
+    assert denied.name in cp.stdout, cp.stdout

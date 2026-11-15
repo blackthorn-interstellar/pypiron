@@ -33,7 +33,7 @@ from .helpers import (
     wait_http_ok,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 
 def _base_env(bind: str, buckets: str, primary: dict) -> dict:

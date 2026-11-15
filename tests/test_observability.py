@@ -10,8 +10,6 @@ import pytest
 
 from .helpers import _encode_basic_auth, http_get
 
-pytestmark = pytest.mark.integration
-
 
 def test_health_reports_ok(disk_server):
     code, body, headers = http_get(f"{disk_server['base_url']}/health")

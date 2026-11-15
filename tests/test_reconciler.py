@@ -38,8 +38,6 @@ PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 def test_lost_marker_is_harmless(disk_server_fast_reconcile, tmp_path):
     server = disk_server_fast_reconcile

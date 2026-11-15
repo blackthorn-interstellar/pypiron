@@ -28,8 +28,6 @@ from .helpers import (
     wait_storage_ops_quiet,
 )
 
-pytestmark = pytest.mark.integration
-
 PACKAGE = "verifydeep"
 
 

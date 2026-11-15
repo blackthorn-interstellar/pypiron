@@ -24,8 +24,6 @@ from .helpers import (
     wait_for_project_in_global,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _auth_header(user: str, password: str) -> dict:
     return {"Authorization": _encode_basic_auth(user, password)}

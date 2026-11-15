@@ -22,8 +22,6 @@ import pytest
 from .conftest import _start_disk_server
 from .helpers import _encode_basic_auth, http_get, http_request_auth
 
-pytestmark = pytest.mark.integration
-
 
 def _auth_header(user: str, password: str) -> dict:
     return {"Authorization": _encode_basic_auth(user, password)}

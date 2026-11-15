@@ -13,16 +13,12 @@ import hashlib
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
-
 from .helpers import (
     http_get,
     make_wheel,
     upload_legacy,
     wait_for_file_in_index,
 )
-
-pytestmark = pytest.mark.integration
 
 # Mirrors `MAX_WHEEL_ENTRIES` in src/wheel.rs. Kept as a literal on purpose: if
 # the cap moves, this test must be re-derived, not silently follow it.

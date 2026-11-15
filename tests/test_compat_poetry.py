@@ -15,8 +15,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _poetry_env(tmp_path: Path, disk_server, *, in_project_venv: bool = False) -> dict[str, str]:
     env = os.environ.copy()

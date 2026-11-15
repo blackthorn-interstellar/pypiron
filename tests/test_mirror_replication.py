@@ -42,7 +42,7 @@ from .test_multibucket import (
     _partition_nodes,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 
 def _eventually(predicate, *, timeout: float = 30.0, interval: float = 0.3, what: str = ""):

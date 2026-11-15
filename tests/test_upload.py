@@ -11,11 +11,7 @@ from __future__ import annotations
 import os
 import time
 
-import pytest
-
 from .conftest import _start_disk_server
-
-pytestmark = pytest.mark.integration
 
 TWO_DAYS = 2 * 24 * 3600
 

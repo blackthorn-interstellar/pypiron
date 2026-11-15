@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import time
 
-import pytest
-
 from .helpers import (
     _encode_basic_auth,
     http_get,
@@ -15,8 +13,6 @@ from .helpers import (
     make_wheel,
     upload_legacy,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def _auth_header(user: str, password: str) -> dict:

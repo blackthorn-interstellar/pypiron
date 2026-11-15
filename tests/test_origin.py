@@ -19,8 +19,6 @@ from .helpers import (
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 def test_first_upload_claims_private_origin(disk_server, tmp_path):
     wheel_path = download_pypi_wheel(PACKAGE, VERSION, tmp_path)

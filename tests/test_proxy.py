@@ -14,8 +14,6 @@ import subprocess
 import threading
 import time
 
-import pytest
-
 from .conftest import _DISK_SERVER_CREDS, _start_disk_server, _start_proxy_pair
 from .helpers import (
     ACCEPT_PEP691,
@@ -32,8 +30,6 @@ from .helpers import (
     wait_for_file_in_index,
     wait_http_responding,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def _upload(server, dist, package):

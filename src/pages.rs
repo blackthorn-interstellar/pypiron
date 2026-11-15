@@ -93,7 +93,7 @@ pub async fn projects_page(
     // a multi-MB escape/concat, redone per hit for nothing). Serve it from a
     // single slot so a warm hit is a refcounted `Bytes` clone. The worker drops
     // the slot the instant the name set changes (write_global_indexes_cas); the
-    // TTL bounds cross-node staleness. A `?q=` search stays live — it's rare, its
+    // TTL bounds cross-node staleness (each render re-checks the stored index). A `?q=` search stays live — it's rare, its
     // result set is smaller, and caching per distinct query would be the
     // unbounded-key hazard the other caches explicitly guard against.
     let cacheable = query.trim().is_empty();

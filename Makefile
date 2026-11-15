@@ -28,7 +28,7 @@ run:  ## Run a local dev server (./.local/data, admin/secret, http://127.0.0.1:8
 		--admin-pass secret \
 		--worker-interval-secs 1
 
-test: test-rust test-python  ## Run all tests (perf/stress excluded)
+test: test-rust test-python  ## Run all tests (perf excluded)
 
 test-rust:  ## Run Rust unit tests
 	cargo test
@@ -38,10 +38,10 @@ test-python:  ## Run blackbox integration tests
 
 test-s3-real:  ## Run the S3 blackbox suite against a REAL S3 bucket (set PYPIRON_TEST_S3_REAL_BUCKET + ambient AWS creds; the bucket is emptied around every test)
 	# -n 0: the shared real bucket is wiped per test; parallel workers would corrupt each other.
-	uv run -- pytest tests -m "s3 and not perf and not stress" -n 0
+	uv run -- pytest tests -m "s3 and not perf" -n 0
 
 test-gcs-real:  ## Run the GCS round-trip against a REAL GCS bucket (set PYPIRON_TEST_GCS_REAL_BUCKET + ambient GCS creds; each test isolates under its own key prefix)
-	uv run -- pytest tests -m "gcs and not perf and not stress"
+	uv run -- pytest tests -m "gcs and not perf"
 
 perf:  ## Run performance benchmarks (builds release binary)
 	# -n 0: xdist swallows -s and concurrent runs corrupt the timings.
@@ -54,7 +54,7 @@ ci-status:  ## Latest master run of each scheduled workflow (fuzz, simulation, n
 	bash dev/scripts/ci-status.sh
 
 compat:  ## Run the real-client compatibility tests (poetry, pdm, flit, hatch, pipenv, ...)
-	uv run -- pytest tests -m "compat and not perf and not stress"
+	uv run -- pytest tests -m "compat and not perf"
 
 check: af cargo-check lint test-rust  ## Format, lint, and unit-test
 

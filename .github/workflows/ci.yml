@@ -517,13 +517,13 @@ jobs:
       matrix:
         include:
           - backend: disk
-            markers: "not perf and not stress and not compat and not s3 and not azure"
+            markers: "not perf and not compat and not s3 and not azure"
             workers: 8
           - backend: s3
-            markers: "s3 and not perf and not stress"
+            markers: "s3 and not perf"
             workers: 4
           - backend: azure
-            markers: "azure and not perf and not stress"
+            markers: "azure and not perf"
             workers: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

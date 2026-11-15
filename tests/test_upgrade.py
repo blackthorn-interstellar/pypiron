@@ -51,7 +51,7 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.upgrade]
+pytestmark = [pytest.mark.upgrade]
 
 ADMIN = {"username": "admin", "password": "secret"}
 UPLOADER = {"username": "uploader", "password": "uploadersecret"}

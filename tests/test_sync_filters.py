@@ -12,14 +12,10 @@ import json
 from contextlib import contextmanager
 from datetime import datetime
 
-import pytest
-
 from .conftest import _start_disk_server
 from .helpers import sync_to
 
 PACKAGE = "six"
-
-pytestmark = pytest.mark.integration
 
 
 def _wheels(server):

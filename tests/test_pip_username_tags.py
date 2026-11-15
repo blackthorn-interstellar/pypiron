@@ -13,8 +13,6 @@ from .conftest import _start_disk_server
 from .helpers import run_checked, run_returncode
 from .test_require_repo import REASON, _publish
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture()
 def enforcing(tmp_path_factory, pypiron_bin):

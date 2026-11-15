@@ -21,8 +21,6 @@ from .helpers import (
 
 VERSION = "1.0.0"
 
-pytestmark = pytest.mark.integration
-
 
 def _pdm_env(tmp_path: Path, *, simple_url: Optional[str] = None) -> dict[str, str]:
     env = os.environ.copy()

@@ -25,8 +25,6 @@ from .helpers import (
 
 VERSION = "1.0.0"
 
-pytestmark = pytest.mark.integration
-
 
 def _pipenv_env(tmp_path: Path) -> dict[str, str]:
     env = os.environ.copy()

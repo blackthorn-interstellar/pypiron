@@ -29,8 +29,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture()
 def source_dest(tmp_path_factory, pypiron_bin) -> Iterator[Dict]:

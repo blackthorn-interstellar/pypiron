@@ -27,8 +27,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 # Confirmed invalid PEP 440 (packaging.version.Version raises); a wheel/sdist
 # whose version slot is this is exactly the "legacy" case the gate drops.
 LEGACY_VERSION = "1.0.0.junk"

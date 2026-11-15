@@ -62,7 +62,7 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 _WRITE_RE = re.compile(r'^pypiron_bucket_selected\{bucket="([^"]+)",index="\d+"\} ([01])$')
 _READ_RE = re.compile(r'^pypiron_bucket_read_selected\{bucket="([^"]+)",index="\d+"\} ([01])$')

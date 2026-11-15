@@ -41,7 +41,7 @@ from .test_chaos_upstream import (
     _proxy_over_fault,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.chaos]
+pytestmark = [pytest.mark.chaos]
 
 # Padding that puts the built wheel comfortably over the shipped 16 MiB
 # threshold without making the suite pay for a 100 MB transfer.

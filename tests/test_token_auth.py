@@ -31,8 +31,6 @@ from .helpers import (
     upload_legacy,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _auth(user: str, password: str) -> dict:
     return {"Authorization": _encode_basic_auth(user, password)}

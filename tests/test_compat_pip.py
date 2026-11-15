@@ -22,8 +22,6 @@ from .helpers import (
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture()
 def pip_six_server(disk_server_access_log, tmp_path):

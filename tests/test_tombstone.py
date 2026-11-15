@@ -24,8 +24,6 @@ import pytest
 
 from .helpers import kill_process_tree, make_wheel, upload_legacy, wait_for_file_in_index
 
-pytestmark = pytest.mark.integration
-
 # The headless audit (`rebuild-index`) always runs with the default 900s intent
 # grace, so "aged" here means older than that.
 INTENT_GRACE_SECS = 900

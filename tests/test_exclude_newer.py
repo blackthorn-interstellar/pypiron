@@ -13,8 +13,6 @@ PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 def _installed_version(py: str) -> str:
     cp = run_checked([py, "-c", "import six; print(six.__version__)"])

@@ -9,11 +9,7 @@ and sit resident at once. These tests pin the aggregate field-count/byte cap
 
 from __future__ import annotations
 
-import pytest
-
 from .helpers import http_get, make_wheel, upload_legacy, wait_for_file_in_index
-
-pytestmark = pytest.mark.integration
 
 
 def test_metadata_field_flood_is_rejected(disk_server, tmp_path):

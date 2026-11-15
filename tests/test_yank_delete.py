@@ -24,8 +24,6 @@ PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
 def test_disk_delete_reports_permission_failure_and_can_retry(disk_server, tmp_path):

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from .helpers import (
     _encode_basic_auth,
     _http_request,
@@ -16,8 +14,6 @@ from .helpers import (
 
 PACKAGE = "six"
 VERSION = "1.17.0"
-
-pytestmark = pytest.mark.integration
 
 
 def test_uploader_can_publish(disk_server, tmp_path):

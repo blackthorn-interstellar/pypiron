@@ -39,7 +39,7 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 #: (package, kind, published filename). One package per case so a failure names
 #: the character class that broke. Every filename carries a byte object_store

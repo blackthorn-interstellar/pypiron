@@ -15,11 +15,7 @@ import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import pytest
-
 from .helpers import find_free_port, sync_to
-
-pytestmark = pytest.mark.integration
 
 WHEEL_NAME = "flaky_pkg-1.0.0-py3-none-any.whl"
 

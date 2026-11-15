@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
-
 from .helpers import (
     http_get_no_redirect,
     make_wheel,
     upload_legacy,
     wait_for_file_in_index,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def test_non_normalized_name_redirects(disk_server, tmp_path):

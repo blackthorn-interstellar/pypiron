@@ -28,7 +28,7 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.devpi]
+pytestmark = [pytest.mark.devpi]
 
 PACKAGE = "migratekit"
 VERSION = "0.4.2"

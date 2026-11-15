@@ -244,7 +244,7 @@ jobs:
             # break that disk does not.
             cargo build --locked
             cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-            uv run -- pytest tests -m "not perf and not stress and not compat and not s3 and not azure" -n 8 --durations=25
+            uv run -- pytest tests -m "not perf and not compat and not s3 and not azure" -n 8 --durations=25
           } 2>&1 | tee "$RUNNER_TEMP/deps/check.log"
       - name: The checks left the tree formatted
         if: steps.bump.outputs.changed == 'true'
@@ -530,7 +530,7 @@ jobs:
               `uv sync && make check`, then the blackbox gate:
               `cargo check --manifest-path fuzz/Cargo.toml --bins --locked`,
               then `cargo build --locked` followed by
-              `uv run -- pytest tests -m "not perf and not stress and not compat and not s3 and not azure" -n 8`.
+              `uv run -- pytest tests -m "not perf and not compat and not s3 and not azure" -n 8`.
               Both must pass. Don't spend turns re-provisioning or re-deriving
               what .local/deps/ already shows.
             - `make check` FORMATS before it lints, so a bumped ruff can leave
@@ -966,7 +966,7 @@ jobs:
                branch merely inherits, fix it here and say so.
             3. Verify locally with `uv sync && make check`, then the blackbox
                gate: `cargo build --locked` followed by
-               `uv run -- pytest tests -m "not perf and not stress and not compat and not s3 and not azure" -n 8`.
+               `uv run -- pytest tests -m "not perf and not compat and not s3 and not azure" -n 8`.
                Note that `make check` FORMATS before it lints, so commit any
                reformatting it leaves behind. That is your finish line: you get
                ONE attempt and you will never see the re-run, so reproduce and

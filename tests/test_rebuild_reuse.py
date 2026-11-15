@@ -24,8 +24,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 PKG = "reusepkg"
 FILES = 60
 

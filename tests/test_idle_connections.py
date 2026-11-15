@@ -2,8 +2,8 @@
 
 The whole-request deadline only starts once a request exists, so a socket that
 sent nothing, or half a request line, used to hold its descriptor until the
-server restarted. Marked `stress` because the proof is waiting out the two
-minute bound.
+server restarted. Slow by design: the proof is waiting out the two minute
+bound.
 """
 
 from __future__ import annotations
@@ -11,10 +11,6 @@ from __future__ import annotations
 import socket
 import time
 from urllib.parse import urlsplit
-
-import pytest
-
-pytestmark = pytest.mark.stress
 
 
 def _closed_within(sock: socket.socket, seconds: float) -> bool:

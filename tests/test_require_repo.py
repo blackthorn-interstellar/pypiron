@@ -28,8 +28,6 @@ from .helpers import (
     upload_legacy,
 )
 
-pytestmark = pytest.mark.integration
-
 SIGNING_KEY = "test-signing-key-0123456789abcdef"
 REASON = "Repo required: add repo= to the index username"
 WITH_REPO = {"Authorization": _encode_basic_auth("ci+repo=acme/api", "")}

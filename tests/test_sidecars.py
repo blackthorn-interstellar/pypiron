@@ -10,8 +10,6 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 from .helpers import (
     download_pypi_wheel,
     http_get,
@@ -24,8 +22,6 @@ from .helpers import (
 PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
-
-pytestmark = pytest.mark.integration
 
 
 def _upload(server, wheel_path, **kwargs):

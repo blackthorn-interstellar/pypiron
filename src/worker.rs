@@ -3023,7 +3023,8 @@ pub(crate) struct RebuiltPackage {
     still_live: bool,
     /// The raw `(filename, size)` listing — the inventory writer's input.
     raw_artifacts: Vec<(String, u64)>,
-    /// The renderable file→sha256 map (the transparency chain's commitment).
+    /// The file→sha256 map before the denylist (the transparency chain's
+    /// commitment).
     file_shas: FileShas,
     /// The package views this rebuild left: key → rendered bytes, empty when
     /// it removed them. The audit reads them back before trusting a listing.
@@ -3105,6 +3106,15 @@ async fn rebuild_package_indexes_inner(
         files.retain(|f| f.filename != omit);
         raw.retain(|(filename, _)| filename != omit);
     }
+    // Each file carries the sha256 its sidecar just yielded — the transparency
+    // chain's commitment, captured here at no extra reads. Taken before the
+    // denylist below, like the genesis checkpoint and the malware scrub: a
+    // delisted file's bytes stay fetchable, so `verify-chain` must keep
+    // watching them, and the chain must not depend on one node's config.
+    let shas: FileShas = files
+        .iter()
+        .map(|f| (f.filename.clone(), f.sha256.clone()))
+        .collect();
     // Denylist scrub: drop `--exclude-package` matches from the *renderable* view
     // so installers can't resolve them, exactly as the malware scrub does — a
     // fully-denied name empties `files`, so the index is deleted and the name
@@ -3115,12 +3125,6 @@ async fn rebuild_package_indexes_inner(
     if let Some(denylist) = state.denylist.as_ref() {
         files.retain(|f| !denylist.file_denied(pkg, &f.filename));
     }
-    // The renderable files carry the sha256 each one's sidecar just yielded —
-    // the transparency chain's commitment, captured here at no extra reads.
-    let shas: FileShas = files
-        .iter()
-        .map(|f| (f.filename.clone(), f.sha256.clone()))
-        .collect();
     let newest = crate::used_by::newest(
         files
             .iter()
@@ -3543,9 +3547,19 @@ async fn write_global_html_stamp(
 
 /// All hosted package names, sorted — the human package browser's listing.
 /// Loads the global name set into memory on first use, so a freshly booted node
-/// still answers.
+/// still answers. Only the leader's own writes keep that copy current, so where
+/// peers can write, one HEAD checks it against the stored index and a moved
+/// ETag reloads it: a follower lists what the leader published.
 pub async fn global_package_names(state: &AppState, storage: &dyn Storage) -> Result<Vec<String>> {
     let mut guard = state.global_names.lock().await;
+    if let (Some(cached), true) = (guard.as_ref(), storage.supports_leases()) {
+        let stored = storage
+            .head_etag(&format!("{SIMPLE_PREFIX}index.json"))
+            .await?;
+        if stored != cached.etag {
+            *guard = None;
+        }
+    }
     if guard.is_none() {
         *guard = Some(load_global_names(storage).await?);
     }

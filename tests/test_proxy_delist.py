@@ -36,8 +36,6 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _upload(server, dist, package):
     upload_legacy(server["legacy"], dist, username=server["user"], password=server["password"])

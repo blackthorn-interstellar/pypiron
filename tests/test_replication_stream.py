@@ -44,7 +44,7 @@ from .helpers import (
     wait_http_ok,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 # Past `replicate::STAGE_TO_DISK_ABOVE`, which IS `storage::MULTIPART_THRESHOLD`
 # (64 MiB): below it the destination write reads the whole file back into a Vec to

@@ -10,7 +10,6 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("missing_resource", [False, True])
 def test_package_ci_checks_the_installed_wheel(pypiron_bin, tmp_path, missing_resource):
     project = tmp_path / "project"

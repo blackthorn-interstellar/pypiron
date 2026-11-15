@@ -30,7 +30,7 @@ import pytest
 from .conftest import _start_disk_server
 from .helpers import find_free_port, http_get, make_wheel
 
-pytestmark = [pytest.mark.integration, pytest.mark.chaos]
+pytestmark = [pytest.mark.chaos]
 
 PAST_UPLOAD_TIME = "2020-01-01T00:00:00Z"
 SINK_SECRET = b"SSRF-SINK-SECRET-BODY-should-never-be-relayed"

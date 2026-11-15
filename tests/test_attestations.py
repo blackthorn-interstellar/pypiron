@@ -29,8 +29,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 # A minimal but structurally-valid provenance object. pypiron never parses it —
 # it relays the bytes — so the exact contents only need to round-trip.
 PROVENANCE = json.dumps(

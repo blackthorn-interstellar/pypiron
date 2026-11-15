@@ -9,8 +9,6 @@ from .helpers import make_wheel, run_checked, uvx_client, wait_for_file_in_index
 
 VERSION = "0.1.0"
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.compat("flit", "upload")
 def test_flit_publish_uploads_to_legacy_index(disk_server, tmp_path):

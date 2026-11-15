@@ -5,15 +5,11 @@ from __future__ import annotations
 import json
 import shutil
 
-import pytest
-
 from .helpers import download_pypi_wheel, make_wheel, upload_legacy, wait_for_file_in_index
 
 PACKAGE = "six"
 OLD_VERSION = "1.16.0"
 NEW_VERSION = "1.17.0"
-
-pytestmark = pytest.mark.integration
 
 
 def test_reupload_same_filename_rejected(disk_server, tmp_path):

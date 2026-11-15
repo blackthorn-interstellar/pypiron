@@ -18,7 +18,7 @@ from .helpers import (
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = [pytest.mark.perf, pytest.mark.integration]
+pytestmark = [pytest.mark.perf]
 
 
 def test_hot_read_endpoints(disk_server_release, tmp_path):

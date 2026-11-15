@@ -24,8 +24,6 @@ from .helpers import (
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture()
 def indexed_server(disk_server, tmp_path):

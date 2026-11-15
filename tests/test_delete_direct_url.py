@@ -41,8 +41,6 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = pytest.mark.integration
-
 PACKAGE = "fencedpkg"
 VERSION = "1.0.0"
 

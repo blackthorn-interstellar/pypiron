@@ -55,14 +55,13 @@ assumptions about clients instead of the clients.
 | Rust unit | Pure functions: rendering, parsing, normalization | `cargo test`, fast, no I/O |
 | Model checking | Every interleaving of the event protocol, replication merge and the audit's fingerprint gate, bounded | `cargo test` (`tests/model_*.rs`), deep configs nightly |
 | Deterministic simulation | Seeded multi-node fault schedules against the real code | `cargo run --example vopr`, smoke on PR, volume nightly |
-| Blackbox integration | Real binary + real clients + real packages, disk / S3 / Azure | pytest, `integration` marker |
-| Standards conformance | PEP 503/629/691/700 behavior asserted over HTTP | pytest, part of integration |
+| Blackbox integration | Real binary + real clients + real packages, disk / S3 / Azure | pytest, the default run |
+| Standards conformance | PEP 503/629/691/700 behavior asserted over HTTP | pytest, part of the blackbox suite |
 | Performance | Hot read endpoints under load, release binary | pytest, `perf` marker, opt-in |
 
-Markers (`pyproject.toml`): `integration`, `s3` (needs Docker/MinIO), `azure`
+Markers (`pyproject.toml`): `s3` (needs Docker/MinIO), `azure`
 (needs Docker/Azurite), `chaos` (crash-point fault-injection sweeps),
-`compat(client, feature)`, `perf`, `stress`. Default runs exclude `perf` and
-`stress`.
+`compat(client, feature)`, `perf`. Default runs exclude `perf`.
 
 ## Client compatibility matrix
 
@@ -382,7 +381,7 @@ replication fan-out, sweep, and tree diff — runs single-threaded on a paused
 tokio runtime. Wall-clock reads route through `src/clock.rs`'s simulated
 override, storage goes through `sim::SimStorage` behind per-node fault views,
 and every scheduling choice derives from one 8-byte seed: injected latencies,
-storage failures, node crashes at storage-op boundaries (power cut between two
+storage failures, node crashes at storage-op boundaries (process death between two
 ops — the task is parked and aborted, in-memory state dies, storage survives),
 cold restarts, and clock jumps past the intent grace.
 
@@ -2551,7 +2550,7 @@ execution, working `-s`, and pdb.
 | Nightly | coverage-guided fuzzing (all six targets); deterministic simulation at volume + deep model configs (simulation.yml, counters and the oracle-reach gate published per run) |
 | Daily, when `master` moved (always on Mondays) | client compat matrix, full-PyPI corpus check |
 | Weekly | unit-test coverage, real-S3 blackbox (when the bucket secret is configured) |
-| Local / opt-in | `perf` and `stress` (release binary, excluded from default runs) |
+| Local / opt-in | `perf` (release binary, excluded from default runs) |
 
 `make ci-status` prints the latest `master` run of every scheduled workflow, with
 the failed jobs of any red one.
@@ -2602,7 +2601,7 @@ without a bench entry.
 ## Running
 
 ```sh
-make test            # cargo test + pytest (perf/stress excluded)
+make test            # cargo test + pytest (perf excluded)
 make test-rust       # unit tests only
 make test-python     # blackbox integration tests
 make perf            # performance benchmarks (builds release binary)

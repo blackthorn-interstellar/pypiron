@@ -18,7 +18,7 @@ import pytest
 
 from .helpers import http_get, upload_legacy
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 # Just past the ListObjectsV2 page size, plus headroom for pre-existing
 # packages other fixtures may have left in the bucket.

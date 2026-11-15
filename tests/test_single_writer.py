@@ -13,11 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import pytest
-
 from .helpers import find_free_port, make_wheel, upload_legacy, wait_for_file_in_index
-
-pytestmark = pytest.mark.integration
 
 
 def _cli(pypiron_bin: Path, *args: str, env=None) -> subprocess.CompletedProcess:

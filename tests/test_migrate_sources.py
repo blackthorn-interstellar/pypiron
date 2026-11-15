@@ -38,8 +38,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 
-pytestmark = pytest.mark.integration
-
 
 class _FakeSourceHandler(BaseHTTPRequestHandler):
     """Serve a fixed route table: path -> (status, content_type, body bytes).

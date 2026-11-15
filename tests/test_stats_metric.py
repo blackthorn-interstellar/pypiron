@@ -12,8 +12,6 @@ import pytest
 
 from .helpers import http_get, http_get_json
 
-pytestmark = pytest.mark.integration
-
 # Names an unauthenticated caller might cycle through the path param: a near
 # miss, a case variant, a traversal attempt, and something merely invented.
 UNKNOWN_METRICS = [

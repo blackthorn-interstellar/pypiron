@@ -8,11 +8,7 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 from .helpers import http_get, make_wheel, upload_legacy, wait_for_file_in_index
-
-pytestmark = pytest.mark.integration
 
 
 def _upload(server, dists: Path, name: str, version: str, requires: list[str]) -> None:

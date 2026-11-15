@@ -9,11 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
-import pytest
-
 from .helpers import find_free_port
-
-pytestmark = pytest.mark.integration
 
 # The four verbs the top-level help must advertise.
 SUBCOMMANDS = ("serve", "sync", "verify-index", "rebuild-index")

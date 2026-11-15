@@ -40,7 +40,7 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3, pytest.mark.chaos]
+pytestmark = [pytest.mark.s3, pytest.mark.chaos]
 
 AUTH = {"username": "admin", "password": "secret"}
 

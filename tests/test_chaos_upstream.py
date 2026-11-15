@@ -45,7 +45,7 @@ from .helpers import (
     upload_legacy,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.chaos]
+pytestmark = [pytest.mark.chaos]
 
 # Past upload-time so the proxy's freshness window is never the reason a file is
 # withheld — we disable the cooldown too (`--exclude-newer ""`), belt and braces.

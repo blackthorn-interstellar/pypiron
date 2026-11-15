@@ -28,7 +28,7 @@ from .helpers import (
 PACKAGE = "six"
 VERSION = "1.17.0"
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 
 def _seed_wheel(server, tmp_path):

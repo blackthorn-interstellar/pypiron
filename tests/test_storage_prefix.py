@@ -28,7 +28,7 @@ VERSION = "1.17.0"
 FOREIGN_KEY = "other-app/state.json"
 FOREIGN_BODY = "not pypiron's"
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 
 @pytest.mark.compat("uv", "upload")

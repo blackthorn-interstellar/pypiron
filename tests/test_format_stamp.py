@@ -34,8 +34,6 @@ from .helpers import (
     wait_http_responding,
 )
 
-pytestmark = pytest.mark.integration
-
 FORMAT_STAMP_REL = Path("_format") / "stamp.json"
 
 

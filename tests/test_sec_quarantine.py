@@ -23,8 +23,6 @@ import json
 import time
 from pathlib import Path
 
-import pytest
-
 from .helpers import (
     http_get,
     http_request_auth,
@@ -34,8 +32,6 @@ from .helpers import (
     wait_for_file_in_index,
 )
 from .test_advisories import _dead_proxy_env, _hand_start
-
-pytestmark = pytest.mark.integration
 
 _QUARANTINED_KEY = Path("_advisories") / "quarantined.json"
 

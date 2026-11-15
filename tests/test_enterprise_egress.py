@@ -47,9 +47,6 @@ from .helpers import (
 )
 from .test_advisories import _DIRECT_EGRESS, canonical_records, make_osv_zip
 
-pytestmark = pytest.mark.integration
-
-
 # --------------------------------------------------------------------------- #
 # T1: a stdlib logging forward proxy                                          #
 # --------------------------------------------------------------------------- #

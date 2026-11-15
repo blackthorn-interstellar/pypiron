@@ -20,7 +20,7 @@ from .conftest import PRIVATE_PATTERN_ARGS, _minio_fault_proxy, _start_s3_server
 from .helpers import make_wheel, sha256_file, sync_to, upload_legacy, wait_for_file_in_index
 from .test_migrate_sources import _start_source
 
-pytestmark = [pytest.mark.integration, pytest.mark.s3]
+pytestmark = [pytest.mark.s3]
 
 
 @pytest.fixture()

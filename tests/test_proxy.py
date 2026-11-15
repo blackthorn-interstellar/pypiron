@@ -469,6 +469,26 @@ def test_private_package_never_falls_through(proxy_pair, tmp_path):
     )
 
 
+def test_package_that_lost_its_claim_never_falls_through(proxy_pair, tmp_path):
+    """A restore that skips dotfiles drops `.origin` but keeps the files. The
+    name must stay local: upstream may not take over the page or the claim."""
+    upstream, proxy = proxy_pair["upstream"], proxy_pair["proxy"]
+
+    local = make_wheel("lostclaim", "1.0", tmp_path / "local")
+    _upload(proxy, local, "lostclaim")
+    claim = proxy["data_dir"] / "packages" / "lostclaim" / ".origin"
+    claim.unlink()
+    upstream_wheel = make_wheel("lostclaim", "2.0", tmp_path / "up")
+    _upload(upstream, upstream_wheel, "lostclaim")
+
+    filenames = [f["filename"] for f in get_index_json(proxy["simple"], "lostclaim")["files"]]
+    assert filenames == [local.name], "claimless private package resolved from upstream"
+
+    code, _, _ = http_get(f"{proxy['base_url']}/files/lostclaim/{upstream_wheel.name}")
+    assert code == 404
+    assert not claim.exists(), "an upstream fill claimed a name that already holds files"
+
+
 def test_local_origin_warm_download_stays_local(proxy_pair, tmp_path):
     """The warm-hit fast path serves already-local bytes without running the
     eligibility fence, so it must never substitute upstream bytes for a

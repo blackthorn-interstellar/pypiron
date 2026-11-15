@@ -375,7 +375,8 @@ it — publicly and wins. Defense in four layers, ordered by importance:
    Re-purposing a name across worlds requires an empty package and the explicit
    `pypiron origin release <pkg>` command. It conditionally rewrites the claim;
    deleting `.origin` directly is forbidden because absence authorizes a proxy
-   fill.
+   fill. Only for an empty name, though: a package that holds artifacts but no claim
+   (a restore that skipped dotfiles) is never proxied — nothing proves it public.
 3. **Namespace prefix policy (the guardrail).** Optionally require private uploads
    to match a configured prefix (e.g. `acme-*`) and forbid sync from touching it.
    Makes intent auditable and prevents accidentally publishing an internal package

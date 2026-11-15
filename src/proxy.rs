@@ -881,10 +881,22 @@ pub async fn eligible(state: &AppState, storage: &dyn Storage, pkg: &str) -> Res
     Ok(!is_private(storage, pkg).await?)
 }
 
+/// Closed to upstream: claimed private, or holding artifacts with no claim at
+/// all. Every writer claims before it writes, so artifacts without a claim mean
+/// the claim was lost (a restore that skipped dotfiles, a tree older than
+/// `.origin`). Nothing proves such a name is public, so it stays local.
 async fn is_private(storage: &dyn Storage, pkg: &str) -> Result<bool> {
-    Ok(origin::read_origin(storage, pkg)
-        .await?
-        .is_some_and(|owner| owner == origin::PRIVATE))
+    if let Some(owner) = origin::read_origin(storage, pkg).await? {
+        return Ok(owner == origin::PRIVATE);
+    }
+    let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
+    let entries = storage.list_dir_entries(&prefix).await?;
+    Ok(entries.iter().any(|entry| {
+        entry
+            .key
+            .strip_prefix(&prefix)
+            .is_some_and(crate::sidecar::is_artifact)
+    }))
 }
 
 impl Proxy {

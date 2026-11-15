@@ -13,7 +13,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, warn};
 
-use crate::app::{AppState, PACKAGES_PREFIX};
+use crate::app::AppState;
+use crate::layout::PACKAGES_PREFIX;
 use crate::sidecar::{
     frozen_key, metadata_key, mirror_quarantined_key, provenance_key, sidecar_key, tombstone_key,
 };

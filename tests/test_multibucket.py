@@ -2124,6 +2124,9 @@ def test_migrate_refuses_to_drop_a_removed_bucket_holding_notes_then_succeeds(
         [str(pypiron_bin), "buckets", "migrate"], env=shrink_env, timeout=30
     )
     assert rc == 0, f"migrate refused a clean shrink:\n{out}\n{err}"
+    # The shrink was inferred from the previous stamp, so it is said out loud.
+    announced = [line for line in err.splitlines() if "removing bucket(s):" in line]
+    assert announced and c in announced[0], f"removal not announced:\n{err}"
     for bucket in (a, b):
         stamp = json.loads(minio_get_key_in(minio, bucket, "_topology/stamp.json"))
         assert stamp["buckets"] == [f"s3://{a}", f"s3://{b}"]

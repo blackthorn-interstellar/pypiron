@@ -11,7 +11,7 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::app::PACKAGES_PREFIX;
+use crate::layout::PACKAGES_PREFIX;
 use crate::replicate::{status_merge, MergeChoice, Origin};
 use crate::storage::Storage;
 

@@ -944,8 +944,10 @@ impl Counters {
                 }
                 None => {
                     unfinished.insert((metric.clone(), day.clone()));
-                    // Transient read error mid-day — skip; next cycle retries.
-                    // Never freeze from a partial read.
+                    // A transient read error, or a segment another compactor
+                    // swept mid-read — skip; the next cycle retries (and finds
+                    // the other compactor's rollup). Never freeze from a
+                    // partial read.
                 }
             }
         }
@@ -1077,7 +1079,8 @@ impl Counters {
     /// frozen yet (today and anything within `grace_days`) has no summary, so it
     /// is aggregated live across shards on read — that way the global view is
     /// never days behind the per-package one (which already reads open-day
-    /// segments). Older days with no summary are genuinely empty (or
+    /// segments). So is the newest closed day until every bucket's summary is
+    /// in. Older days with no summary are genuinely empty (or
     /// retention-pruned), so they cost nothing beyond the missing-summary GETs —
     /// deliberately N exact GETs against the pin rather than a prefix LIST, which
     /// would turn every empty day into a scan.
@@ -1097,13 +1100,16 @@ impl Counters {
         // from the pin — including a bucket that is currently down.
         let peers = selector.reachable_peers();
         let tags = selector.bucket_tags();
-        // Mirror of `compact`'s freeze gate: a day at or after this cutoff cannot
-        // be frozen yet, so its absent summary means "still open", not "empty" —
-        // those are the only days worth a live cross-shard scan.
-        let close_cutoff = day_str(
+        // `compact` cannot freeze a day inside `grace_days`, so its absent
+        // summary means "still open", not "empty", and it is scanned live. The
+        // newest closed day gets the same scan while any bucket's summary is
+        // missing: a day closes at midnight UTC but its summary only lands with
+        // the leader's next rollup, and reading that gap as "no downloads"
+        // dropped the day from the dashboard every night.
+        let live_cutoff = day_str(
             OffsetDateTime::now_utc()
                 .date()
-                .saturating_sub(time::Duration::days(self.cfg.grace_days)),
+                .saturating_sub(time::Duration::days(self.cfg.grace_days + 1)),
         );
         let mut day = from;
         loop {
@@ -1114,7 +1120,7 @@ impl Counters {
             // truncation each summary already applied, same as it always has.
             let mut totals: BTreeMap<String, u64> = BTreeMap::new();
             let mut total: u64 = 0;
-            let mut frozen = false;
+            let mut summarized = 0;
             for tag in &tags {
                 if let Ok(Some(bytes)) = store.get(&summary_key(metric, &ds, tag)).await {
                     if let Ok(s) = serde_json::from_slice::<DaySummary>(&bytes) {
@@ -1122,21 +1128,27 @@ impl Counters {
                         for (key, c) in s.top {
                             *totals.entry(key).or_insert(0) += c;
                         }
-                        frozen = true;
+                        summarized += 1;
                     }
                 }
             }
-            if frozen {
-                out.insert(ds, rank_summary(totals, total)); // frozen summaries win, always
-            } else if ds >= close_cutoff {
-                if let Some(s) = self
-                    .summarize_open_day(store.as_ref(), &peers, metric, &ds)
+            // A recent day missing a bucket's summary is read live, which
+            // honors every rollup already frozen and sums the segments not yet
+            // rolled up: the summaries present would hide the other buckets'
+            // share.
+            let scanned = if ds >= live_cutoff && summarized < tags.len() {
+                self.summarize_open_day(store.as_ref(), &peers, metric, &ds)
                     .await
-                {
-                    out.insert(ds, s);
-                }
+            } else {
+                None
+            };
+            if let Some(s) = scanned {
+                out.insert(ds, s);
+            } else if summarized > 0 {
+                out.insert(ds, rank_summary(totals, total));
             }
-            // A closed day with no summary on any bucket has no data: skip the scan.
+            // An older closed day with no summary on any bucket has no data:
+            // skip the scan.
             if day >= to {
                 break;
             }
@@ -1414,7 +1426,12 @@ fn seg_shard_of(key: &str) -> Option<char> {
 }
 
 /// Sum a set of segment objects into one [`BucketMap`]. Returns `None` on any
-/// transient read failure, so a caller never acts on a partial view.
+/// transient read failure, so a caller never acts on a partial view — and on a
+/// segment that was listed but is gone. Only a compaction deletes segments, so
+/// a vanished one means another compactor (a second leader: the lease does not
+/// serialize) already froze this set and is sweeping it. Counting it as zero
+/// let that late pass overwrite the complete rollup with a partial sum, after
+/// the segments that could correct it were deleted.
 async fn sum_segments(store: &dyn ObjectStore, seg_keys: &[String]) -> Option<BucketMap> {
     let mut acc: BucketMap = BTreeMap::new();
     for k in seg_keys {
@@ -1428,8 +1445,7 @@ async fn sum_segments(store: &dyn ObjectStore, seg_keys: &[String]) -> Option<Bu
                     }
                 }
             }
-            Ok(None) => {} // listed then vanished (raced a delete): treat as 0
-            Err(_) => return None,
+            Ok(None) | Err(_) => return None,
         }
     }
     Some(acc)
@@ -2414,6 +2430,42 @@ mod tests {
         assert_eq!(
             c.query_summaries("downloads", from, to).await[&day].total,
             30
+        );
+    }
+
+    #[tokio::test]
+    async fn a_segment_swept_by_another_compactor_never_shrinks_the_rollup() {
+        // Two leaders overlap: the other one froze the full set and deleted the
+        // segments while this pass was still reading them. Summing what is left
+        // would overwrite the complete rollup with a partial one.
+        let store = MemStore::default();
+        let keys: Vec<String> = (0..2).map(|i| format!("seg-{i}")).collect();
+        store
+            .put(&keys[0], seg_bytes("requests/r-1.0.whl", 10))
+            .await
+            .unwrap();
+        assert!(sum_segments(&store, &keys).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn query_summaries_reads_a_just_closed_day_live_until_its_summary_lands() {
+        // A day closes at midnight UTC; its summary waits for the next rollup.
+        // In between it must not read as a day with no downloads.
+        let store = MemStore::default();
+        let c = engine(store.clone(), Config::default());
+        let today = OffsetDateTime::now_utc().date();
+        let closed = today.saturating_sub(time::Duration::days(2));
+        let day = day_str(closed);
+        store
+            .put(
+                &format!("{SEG_PREFIX}downloads/{day}/r/inc-0.json"),
+                seg_bytes("requests/r-1.0.whl", 4),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            c.query_summaries("downloads", closed, today).await[&day].total,
+            4
         );
     }
 

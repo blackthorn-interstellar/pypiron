@@ -26,8 +26,8 @@ use anyhow::Result;
 use clap::Args as ClapArgs;
 
 use crate::advisories::AdvisoryState;
-use crate::app::{DIRTY_PREFIX, PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::denylist::Denylist;
+use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::names::normalize_pkg_name;
 use crate::origin::OriginState;
 use crate::render::{

@@ -117,7 +117,7 @@ pub async fn projects_page(
     };
     let names = match worker::global_package_names(&state, pinned.storage.as_ref()).await {
         Ok(names) => names,
-        Err(e) => return read_error(e),
+        Err(e) => return page_error(read_error(e), "", "/", "Home"),
     };
     let html = html::projects_html(&page_context(&state, &headers), &names, query);
     if cacheable {
@@ -200,7 +200,12 @@ async fn render_project(
         return unauthorized();
     }
     let Some(pkg) = checked_pkg_name(raw) else {
-        return not_found("invalid package name");
+        return page_error(
+            not_found("invalid package name"),
+            "That is not a valid package name.",
+            "/projects/",
+            "Browse all projects",
+        );
     };
     // Canonical URL is the normalized package name; everything else 301s there.
     // The version segment is percent-encoded so a hostile, not-yet-validated
@@ -261,24 +266,24 @@ async fn render_project(
             Ok(body) => {
                 if let Some(versions) = versions_from_package_index(&body) {
                     if !versions.is_empty() && !versions.iter().any(|known| known == requested) {
-                        return not_found("no such version");
+                        return no_such_version(&pkg);
                     }
                 }
             }
             Err(e) if storage::is_not_found(&e) => {}
-            Err(e) => return read_error(e),
+            Err(e) => return storage_error(e, &pkg),
         }
     }
     let before = match require_settled_package_read(state, storage.as_ref(), &pkg).await {
         Ok(claim) => claim,
-        Err(error) => return read_error(error),
+        Err(error) => return storage_error(error, &pkg),
     };
     if state.buckets.is_multi()
         && before
             .as_ref()
             .is_none_or(|value| value.state == origin::OriginState::Unclaimed)
     {
-        return not_found("no such project");
+        return no_such_project();
     }
     let listed = if state.buckets.is_multi() {
         worker::list_artifacts_readonly(storage.as_ref(), &state.sidecar_cache, &pkg).await
@@ -293,7 +298,7 @@ async fn render_project(
     };
     let mut files = match listed {
         Ok((files, _raw)) => files,
-        Err(e) => return read_error(e),
+        Err(e) => return storage_error(e, &pkg),
     };
     // Denylist scrub, the same one `/simple/` applies at rebuild time: drop
     // `--exclude-package` matches so the page reflects only what installers can
@@ -311,7 +316,7 @@ async fn render_project(
         }
     }
     if files.is_empty() {
-        return not_found("no such project");
+        return no_such_project();
     }
 
     // PEP 792 quarantine: a project whose status blocks downloads keeps its page
@@ -323,7 +328,7 @@ async fn render_project(
     // so the page still reflects — and badges — what is hosted.
     let blocks_downloads = match crate::status::read_status(storage.as_ref(), &pkg).await {
         Ok(doc) => doc.status.blocks_downloads(),
-        Err(e) => return read_error(e),
+        Err(e) => return storage_error(e, &pkg),
     };
 
     // Pick the version to display: the requested one (must be hosted), else the
@@ -338,7 +343,7 @@ async fn render_project(
     let (selected, pinned) = match requested_version {
         Some(v) => {
             if !versions.iter().any(|known| known == v) {
-                return not_found("no such version");
+                return no_such_version(&pkg);
             }
             (v.to_string(), true)
         }
@@ -750,6 +755,62 @@ fn is_plausible_host(h: &str) -> bool {
         && h.len() <= 255
         && h.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
+/// Give a bodiless error response a page that says what happened and links
+/// onward: a browser otherwise shows a blank page, and a reader can't tell a
+/// typo from an outage. An empty `message` gets the status's own.
+fn page_error(
+    mut resp: Response<Body>,
+    message: &str,
+    back_href: &str,
+    back_label: &str,
+) -> Response<Body> {
+    let status = resp.status();
+    let message = match (message, status) {
+        ("", StatusCode::NOT_FOUND) => "Nothing is stored here.",
+        ("", _) => "The server could not read its storage. Try again shortly.",
+        (message, _) => message,
+    };
+    let html = html::error_html(&status.to_string(), message, back_href, back_label);
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    *resp.body_mut() = Body::from(html);
+    resp
+}
+
+fn no_such_project() -> Response<Body> {
+    page_error(
+        not_found("no such project"),
+        "This server has no project by that name.",
+        "/projects/",
+        "Browse all projects",
+    )
+}
+
+/// `pkg` is the normalized name, so it is safe in a path.
+fn no_such_version(pkg: &str) -> Response<Body> {
+    page_error(
+        not_found("no such version"),
+        "This project has no such version.",
+        &format!("/project/{pkg}/"),
+        "See the versions it does have",
+    )
+}
+
+fn storage_error(err: anyhow::Error, pkg: &str) -> Response<Body> {
+    page_error(
+        read_error(err),
+        "",
+        &format!("/project/{pkg}/"),
+        "Try again",
+    )
 }
 
 pub fn html_ok(body: String) -> Response<Body> {

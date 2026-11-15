@@ -4986,7 +4986,7 @@ mod tests {
             project_cache: Arc::new(crate::project_cache::ProjectCache::new(
                 crate::cache::INDEX_CACHE_TTL,
             )),
-            presign_cache: Arc::new(crate::cache::PresignCache::new(
+            serve_cache: Arc::new(crate::cache::ArtifactServeCache::new(
                 crate::cache::PRESIGN_CACHE_TTL,
             )),
             spool_dir: std::env::temp_dir(),

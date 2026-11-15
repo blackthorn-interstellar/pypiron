@@ -509,7 +509,9 @@ Rules:
   cached remain listed as yanked so pinned installs work.
 
 `exclude-packages` removes matching names or versions from package listings,
-including content already cached. It takes effect after restart. Stored bytes
+including content already cached. Under a version-pinned entry such as
+`foo<2.0`, a file whose version pypiron can't read from its name (an `.egg`, an
+`.exe` installer, a non-standard version) is removed too. It takes effect after restart. Stored bytes
 remain available by direct file URL until an admin deletes them; mirrored-file
 deletion is refused with multiple buckets.
 

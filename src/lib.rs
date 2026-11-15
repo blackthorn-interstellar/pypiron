@@ -53,6 +53,7 @@ pub mod sim;
 pub mod simple;
 pub mod spool_space;
 pub mod ssrf;
+mod stall;
 pub mod status;
 pub mod storage;
 pub mod sync;

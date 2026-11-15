@@ -331,6 +331,21 @@ fn shell(title: &str, banner: &str, body: &str, copy_js: bool, wide: bool) -> St
     )
 }
 
+/// The page a browser gets when a human URL can't be answered: what went wrong
+/// and a way onward, instead of a blank page. `message` and `back_label` are
+/// escaped here; `back_href` is the caller's own path.
+pub fn error_html(status: &str, message: &str, back_href: &str, back_label: &str) -> String {
+    let body = format!(
+        "{logo}<h1>{status}</h1><p>{message}</p><p><a href=\"{href}\">{label}</a></p>",
+        logo = logo_link(),
+        status = encode_text(status),
+        message = encode_text(message),
+        href = encode_double_quoted_attribute(back_href),
+        label = encode_text(back_label),
+    );
+    shell(status, "", &body, false, false)
+}
+
 /// The registry-size row: projects · releases · files · bytes stored. Public
 /// (counts and total size only, no names), measured by the last sweep.
 fn inventory_row(inv: &Inventory) -> String {

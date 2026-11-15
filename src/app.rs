@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{
     advisories, bucket_health, buckets, cache, config, counted_storage, counters, denylist, html,
     metrics, names, node_region, observed_storage, origin, project_cache, proxy, render, replicate,
-    storage, sync, token, transparency, verify, worker,
+    stall, storage, sync, token, transparency, verify, worker,
 };
 
 use bucket_health::{HealthController, HealthPolicy};
@@ -56,9 +56,7 @@ use crate::publish::{
 };
 use crate::serve::{files_get, simple_pkg, simple_pkg_json, simple_root, simple_root_json};
 
-pub const PACKAGES_PREFIX: &str = "packages/";
-pub const SIMPLE_PREFIX: &str = "simple/";
-pub const DIRTY_PREFIX: &str = "_dirty/";
+pub use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX, SIMPLE_PREFIX};
 
 /// The git commit baked in at build time (see `build.rs`); `unknown` when built
 /// without git (e.g. from an sdist).
@@ -153,6 +151,11 @@ fn resolve_maintenance_denylist(
 /// and task until the process restarted. With the timer, each wait for a head
 /// is bounded by [`REQUEST_TIMEOUT`]; that also makes it the keep-alive idle
 /// timeout, so it must stay above a fronting load balancer's own.
+///
+/// The same loop bounds the other direction: a client that takes no response
+/// bytes for [`REQUEST_TIMEOUT`] is dropped, and no response body is sent for
+/// longer than [`STREAMING_REQUEST_TIMEOUT`], so a slow or stalled download
+/// cannot hold its file handle or storage stream open.
 async fn serve_connections(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -202,9 +205,17 @@ async fn serve_connections(
         let service = hyper::service::service_fn(
             move |mut request: hyper::Request<hyper::body::Incoming>| {
                 request.extensions_mut().insert(ConnectInfo(remote));
-                router.call(request)
+                let response = router.call(request);
+                // The handler deadlines end when a handler returns; sending the
+                // body it returned gets its own (see `stall`).
+                async move {
+                    response.await.map(|r| {
+                        r.map(|body| stall::Deadline::new(body, STREAMING_REQUEST_TIMEOUT))
+                    })
+                }
             },
         );
+        let stream = stall::StallGuard::new(stream, REQUEST_TIMEOUT);
         let connection = http.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
         let mut drain = drain_rx.clone();
         let done = done_tx.clone();
@@ -312,7 +323,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Deadline for the streaming routes — uploads and artifact downloads move
 /// bodies up to 5 GiB, so a real large wheel over a slow link needs
 /// far longer than a read. Still finite: a trickled transfer can't hold a
-/// connection (and an upload's spool fd) indefinitely.
+/// connection (and an upload's spool fd) indefinitely. On a route it is the
+/// time until the handler returns, which covers an upload's body;
+/// [`serve_connections`] applies it again to sending each response body, which
+/// covers a download's.
 const STREAMING_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// On a graceful shutdown of a cloud-backed (multi-node) deployment, fail
@@ -500,7 +514,7 @@ pub struct AppState {
     /// RAM-served indexes with precomputed ETags; see cache.rs.
     pub index_cache: Arc<cache::IndexCache>,
     /// Reused presigned GET URLs for immutable artifacts; see cache.rs.
-    pub presign_cache: Arc<cache::PresignCache>,
+    pub serve_cache: Arc<cache::ArtifactServeCache>,
     /// RAM-served rendered `/project/<pkg>/` pages; see project_cache.rs. Spares
     /// the human project page a full package-prefix scan + sidecar parse per hit.
     pub project_cache: Arc<project_cache::ProjectCache>,
@@ -798,7 +812,7 @@ impl AppState {
             index_cache: Arc::new(cache::IndexCache::new(cache::INDEX_CACHE_TTL)),
             project_cache: Arc::new(project_cache::ProjectCache::new(cache::INDEX_CACHE_TTL)),
             sidecar_cache: Default::default(),
-            presign_cache: Arc::new(cache::PresignCache::new(cache::PRESIGN_CACHE_TTL)),
+            serve_cache: Arc::new(cache::ArtifactServeCache::new(cache::PRESIGN_CACHE_TTL)),
             spool_dir: std::env::temp_dir(),
             artifact_write_semaphore: artifact_write_semaphore(
                 DEFAULT_MAX_CONCURRENT_ARTIFACT_WRITES,
@@ -1905,7 +1919,7 @@ async fn run_serve(
         project_cache: Arc::new(project_cache::ProjectCache::new(Duration::from_secs(
             cli.index_cache_ttl_secs,
         ))),
-        presign_cache: Arc::new(cache::PresignCache::new(cache::PRESIGN_CACHE_TTL)),
+        serve_cache: Arc::new(cache::ArtifactServeCache::new(cache::PRESIGN_CACHE_TTL)),
         spool_dir: cli.spool_dir.unwrap_or_else(std::env::temp_dir),
         artifact_write_semaphore: artifact_write_semaphore(cli.max_concurrent_artifact_writes),
         global_names: Arc::new(tokio::sync::Mutex::new(None)),

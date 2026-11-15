@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{DIRTY_PREFIX, PACKAGES_PREFIX};
+use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX};
 use crate::storage::{is_not_found, Storage};
 
 pub const PRIVATE: &str = "private";

@@ -1559,7 +1559,7 @@ pub async fn delete_record(
     // exactly that failure and keep vouching for it for the rest of
     // FENCE_CACHE_TTL. Invalidating early costs at most a re-read on a delete
     // that then fails.
-    state.presign_cache.invalidate(&key);
+    state.serve_cache.invalidate(&key);
 
     storage
         .delete_keys(std::slice::from_ref(&key))

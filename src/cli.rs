@@ -801,6 +801,23 @@ pub async fn run_buckets_migrate(args: BucketsMigrateArgs) -> Result<()> {
             }
         }
     }
+    // Membership is inferred by diffing the previous stamp, so say what was
+    // inferred: a bucket dropped from the list by accident passes every check
+    // above when it is fully replicated.
+    let added: Vec<&str> = added_indices
+        .iter()
+        .filter_map(|&index| buckets.handles().get(index))
+        .map(|handle| handle.name.as_str())
+        .collect();
+    let removed: Vec<&str> = removed_buckets
+        .iter()
+        .map(|handle| handle.name.as_str())
+        .collect();
+    for (verb, names) in [("adding", &added), ("removing", &removed)] {
+        if !names.is_empty() {
+            eprintln!("migrate: {verb} bucket(s): {}", names.join(", "));
+        }
+    }
     let report = buckets
         .migrate_topology_with(|_, error| is_availability(error))
         .await

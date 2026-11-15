@@ -18,24 +18,27 @@ use pep440_rs::{Version, VersionSpecifiers};
 use crate::names::infer_version_from_filename;
 use crate::sync::PackageSpec;
 
-/// Whether a file's inferred version satisfies a name's constraints. A bare entry
-/// (no specifiers) matches every version; otherwise the version must parse and
-/// match at least one specifier — a file whose version can't be parsed can't be
-/// proven to match, so it's treated as not matching (the conservative rule `sync`
-/// and the proxy scope both apply).
-pub(crate) fn version_allowed(constraints: &[Option<VersionSpecifiers>], filename: &str) -> bool {
+/// Whether a file's inferred version satisfies a name's constraints, or `None`
+/// when that version can't be read (no version in the filename, or one that
+/// isn't PEP 440). A bare entry (no specifiers) matches every version.
+fn version_matches(constraints: &[Option<VersionSpecifiers>], filename: &str) -> Option<bool> {
     if constraints.iter().any(Option::is_none) {
-        return true;
+        return Some(true);
     }
-    let Some(version) =
-        infer_version_from_filename(filename).and_then(|v| Version::from_str(&v).ok())
-    else {
-        return false;
-    };
-    constraints
-        .iter()
-        .flatten()
-        .any(|specifiers| specifiers.contains(&version))
+    let version = infer_version_from_filename(filename).and_then(|v| Version::from_str(&v).ok())?;
+    Some(
+        constraints
+            .iter()
+            .flatten()
+            .any(|specifiers| specifiers.contains(&version)),
+    )
+}
+
+/// The allow-list rule: a file whose version can't be read can't be proven to
+/// match, so it's treated as not matching (the conservative rule `sync` and the
+/// proxy scope both apply).
+pub(crate) fn version_allowed(constraints: &[Option<VersionSpecifiers>], filename: &str) -> bool {
+    version_matches(constraints, filename).unwrap_or(false)
 }
 
 /// A PEP 503-normalized name → its exclude constraints. `None` in the vec is a
@@ -105,13 +108,15 @@ impl Denylist {
     }
 
     /// Would the denylist drop this file from what installers see? True for a
-    /// bare exclude, or a version-pinned one the file's inferred version matches.
+    /// bare exclude, or a version-pinned one the file's inferred version matches
+    /// — or whose version can't be read: a file that can't be proven outside
+    /// the excluded range is dropped, the opposite default from the allow-list.
     /// This is the delisting primitive the index rebuild, the `/project/` page,
     /// and the verify oracle share.
     pub fn file_denied(&self, pkg: &str, filename: &str) -> bool {
         self.deny
             .get(pkg)
-            .is_some_and(|constraints| version_allowed(constraints, filename))
+            .is_some_and(|constraints| version_matches(constraints, filename).unwrap_or(true))
     }
 
     /// A stable, comparable stamp: normalized name → sorted specifier strings,
@@ -160,8 +165,9 @@ mod tests {
         assert!(!dl.name_fully_denied("pinned"));
         assert!(dl.file_denied("pinned", "pinned-1.9-py3-none-any.whl"));
         assert!(!dl.file_denied("pinned", "pinned-2.0-py3-none-any.whl"));
-        // An unparsable version under a pin can't be proven to match → not denied.
-        assert!(!dl.file_denied("pinned", "pinned-garbage.whl"));
+        // An unreadable version under a pin can't be proven outside it → denied.
+        assert!(dl.file_denied("pinned", "pinned-garbage.whl"));
+        assert!(dl.file_denied("pinned", "pinned-2.5-py2.7.egg"));
         // A name with no exclude entry is never denied.
         assert!(!dl.file_denied("free", "free-1.0-py3-none-any.whl"));
     }

@@ -175,7 +175,7 @@ async fn single_bucket_file_visible(
     artifact_key: &str,
 ) -> Result<bool> {
     if let Some(visible) = state
-        .presign_cache
+        .serve_cache
         .fence_verdict(artifact_key, pinned.generation)
     {
         return Ok(visible);
@@ -188,7 +188,7 @@ async fn single_bucket_file_visible(
     .await?;
     let visible = !crate::replicate::fenced_by_markers(tombstoned, frozen);
     state
-        .presign_cache
+        .serve_cache
         .record_fence_verdict(artifact_key, visible, pinned.generation);
     Ok(visible)
 }
@@ -1073,7 +1073,7 @@ pub(crate) async fn files_get(
         // a cached one while it has plenty of validity left (see cache.rs).
         // The presign cache is keyed by the (shared) read-pin generation and
         // populated only from this read-pin-routed path.
-        if let Some(url) = state.presign_cache.fresh(&key, read_pinned.generation) {
+        if let Some(url) = state.serve_cache.fresh(&key, read_pinned.generation) {
             if let Some(k) = &dl_key {
                 state.counters.record("downloads", k);
                 state.metrics.record_download();
@@ -1103,7 +1103,7 @@ pub(crate) async fn files_get(
             Ok(Some(url)) => {
                 let url: Arc<str> = url.into();
                 state
-                    .presign_cache
+                    .serve_cache
                     .put(&key, url.clone(), read_pinned.generation);
                 if let Some(k) = &dl_key {
                     state.counters.record("downloads", k);

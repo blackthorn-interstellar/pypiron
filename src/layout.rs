@@ -17,6 +17,13 @@ use tracing::warn;
 
 use crate::storage::Storage;
 
+/// Package artifacts and their sidecars: the truth every other tree derives from.
+pub const PACKAGES_PREFIX: &str = "packages/";
+/// The PEP 503/691 index views rebuilt from `packages/`.
+pub const SIMPLE_PREFIX: &str = "simple/";
+/// The worklist of packages whose index views need a rebuild.
+pub const DIRTY_PREFIX: &str = "_dirty/";
+
 /// How a storage key prefix relates to the multi-bucket fleet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -86,12 +93,12 @@ pub struct PrefixClass {
 /// resolves by longest match — but keep related prefixes grouped for readers.
 pub const MANIFEST: &[PrefixClass] = &[
     PrefixClass {
-        prefix: crate::app::PACKAGES_PREFIX,
+        prefix: PACKAGES_PREFIX,
         class: Class::TruthReplicated,
         why: "package artifacts + sidecars — private truth, `sync --to` snapshots, AND proxy-cache fills — all replicated to every bucket; private/snapshot via pre-ack fan-out, cache via an async post-serve `_repl/` note, so any bucket serves the whole corpus",
     },
     PrefixClass {
-        prefix: crate::app::SIMPLE_PREFIX,
+        prefix: SIMPLE_PREFIX,
         class: Class::DerivedPerBucket,
         why: "PEP 503 index: a rebuildable view of packages/, each bucket keeps its own",
     },
@@ -111,7 +118,7 @@ pub const MANIFEST: &[PrefixClass] = &[
         why: "org audit report: re-materialized from the walk each sweep, per bucket",
     },
     PrefixClass {
-        prefix: crate::app::DIRTY_PREFIX,
+        prefix: DIRTY_PREFIX,
         class: Class::CoordinationPerBucket,
         why: "dirty-package worklist for the local index rebuild; bucket-local",
     },
@@ -352,9 +359,9 @@ mod tests {
         // Ties the manifest to the consts the rest of the crate writes: a prefix
         // that exists in code but not here (or vice-versa) fails.
         for key in [
-            crate::app::PACKAGES_PREFIX,
-            crate::app::SIMPLE_PREFIX,
-            crate::app::DIRTY_PREFIX,
+            PACKAGES_PREFIX,
+            SIMPLE_PREFIX,
+            DIRTY_PREFIX,
             crate::advisories::FEED_KEY,
             crate::advisories::QUARANTINED_KEY,
             crate::advisories::REPORT_KEY,

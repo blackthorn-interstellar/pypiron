@@ -23,8 +23,9 @@ use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::app::{AppState, PACKAGES_PREFIX};
+use crate::app::AppState;
 use crate::deps::parse_requirement;
+use crate::layout::PACKAGES_PREFIX;
 use crate::names::infer_version_from_filename;
 use crate::sidecar::{
     is_artifact, metadata_key, FROZEN_SUFFIX, METADATA_SUFFIX, MIRROR_QUARANTINED_SUFFIX,

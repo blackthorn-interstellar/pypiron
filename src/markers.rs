@@ -13,7 +13,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::warn;
 
-use crate::app::{AppState, DIRTY_PREFIX};
+use crate::app::AppState;
+use crate::layout::DIRTY_PREFIX;
 use crate::storage::{FileEntry, Storage};
 
 pub(crate) const INTENT_SUFFIX: &str = ".intent";

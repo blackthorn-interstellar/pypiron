@@ -489,7 +489,7 @@ fn presign_weight(key: &str, url: &str) -> usize {
 /// The markers are a visibility fence, so the number trades a bounded window
 /// against the hottest route's op count:
 ///  * **Convergence.** A delete on *this* node drops the entry outright
-///    ([`PresignCache::invalidate`]), so it is never the reason a local delete
+///    ([`ArtifactServeCache::invalidate`]), so it is never the reason a local delete
 ///    lags. The TTL only bounds another node's delete — 30 s against the 24 h
 ///    (a reconcile interval) that the audit sweep took before this cache.
 ///  * **Cost.** Two HEADs per artifact per TTL rather than two per request:
@@ -636,14 +636,14 @@ impl PresignEntries {
 /// and, on single-bucket deployments, the delete/freeze marker verdict. They
 /// live in one struct because they are invalidated by exactly the same events —
 /// a delete of that key on this node, and a bucket-selection switch.
-pub struct PresignCache {
+pub struct ArtifactServeCache {
     ttl: Duration,
     entries: Mutex<PresignEntries>,
     fence_ttl: Duration,
     fences: Mutex<FenceEntries>,
 }
 
-impl PresignCache {
+impl ArtifactServeCache {
     pub fn new(ttl: Duration) -> Self {
         Self::with_ttls(ttl, FENCE_CACHE_TTL)
     }
@@ -884,8 +884,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presign_cache_round_trip_and_expiry() {
-        let cache = PresignCache::new(Duration::from_millis(20));
+    async fn serve_cache_round_trip_and_expiry() {
+        let cache = ArtifactServeCache::new(Duration::from_millis(20));
         assert!(cache.fresh("packages/p/a.whl", 0).is_none());
         cache.put("packages/p/a.whl", "https://signed.example/1".into(), 0);
         assert_eq!(
@@ -907,7 +907,8 @@ mod tests {
 
     #[tokio::test]
     async fn fence_verdict_round_trip_expiry_and_invalidation() {
-        let cache = PresignCache::with_ttls(Duration::from_secs(300), Duration::from_millis(20));
+        let cache =
+            ArtifactServeCache::with_ttls(Duration::from_secs(300), Duration::from_millis(20));
         assert!(cache.fence_verdict("packages/p/a.whl", 0).is_none());
 
         cache.record_fence_verdict("packages/p/a.whl", true, 0);
@@ -930,7 +931,7 @@ mod tests {
 
     #[test]
     fn generation_change_clears_fence_verdicts() {
-        let cache = PresignCache::new(Duration::from_secs(300));
+        let cache = ArtifactServeCache::new(Duration::from_secs(300));
         cache.record_fence_verdict("packages/p/a.whl", true, 0);
         assert_eq!(cache.fence_verdict("packages/p/a.whl", 0), Some(true));
         assert!(
@@ -1169,8 +1170,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generation_change_clears_presign_cache() {
-        let cache = PresignCache::new(Duration::from_secs(300));
+    async fn generation_change_clears_serve_cache() {
+        let cache = ArtifactServeCache::new(Duration::from_secs(300));
         cache.put("packages/p/a.whl", "https://east/1".into(), 0);
         assert_eq!(
             cache.fresh("packages/p/a.whl", 0).as_deref(),

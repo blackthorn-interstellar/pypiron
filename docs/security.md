@@ -196,6 +196,9 @@ credentials cross an untrusted network.
   Wrong passwords sent at the same time share those five tries: once five are
   in flight, further logins from that address get `429` until one finishes.
   Repeating the same credential across parallel requests counts as one try.
+  Each lockout is logged as a warning naming the address. If that address is
+  your load balancer or NAT, every user behind it is locked out together: set
+  `--trusted-proxy` so clients are counted separately.
   An expired install token gets `401` but is not counted.
 - Under a flood of failed logins from many addresses, new addresses are
   grouped by network (IPv4 `/24`, then `/16`; IPv6 `/48`, then `/32`), so one

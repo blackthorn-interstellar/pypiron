@@ -111,6 +111,9 @@ PYPIRON_BUCKETS=s3://iron-east@us-east-1,gs://iron-west@us-west1 \
   pypiron buckets migrate --config /etc/pypiron/pypiron.toml
 ```
 
+The command prints the buckets it is adding and removing. Check that list
+before restarting: a bucket left out of the new list by mistake is removed.
+
 Use the same config and cloud credentials as the stopped nodes. The environment
 variable replaces only the old bucket list; storage prefixes, endpoints, and
 backend account settings still come from the config.

@@ -3051,7 +3051,8 @@ mod tests {
         assert!(!proxy.name_fully_denied("demo"));
         assert!(!proxy.version_in_scope("demo", "demo-1.9-py3-none-any.whl"));
         assert!(proxy.version_in_scope("demo", "demo-2.0-py3-none-any.whl"));
-        assert!(proxy.version_in_scope("demo", "demo-garbage.whl"));
+        // A version that can't be read can't be proven outside the exclude.
+        assert!(!proxy.version_in_scope("demo", "demo-garbage.whl"));
     }
 
     #[test]

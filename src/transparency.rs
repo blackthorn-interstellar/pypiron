@@ -54,8 +54,8 @@ use clap::Args as ClapArgs;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::app::PACKAGES_PREFIX;
 use crate::hash::sha256_hex;
+use crate::layout::PACKAGES_PREFIX;
 use crate::sidecar::{Sidecar, MIRROR_QUARANTINED_SUFFIX, SIDECAR_SUFFIX, TOMBSTONE_SUFFIX};
 use crate::storage::{is_not_found, Storage, StorageArgs};
 

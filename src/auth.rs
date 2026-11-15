@@ -517,6 +517,20 @@ impl LoginThrottle {
         if w.count >= LOGIN_FAIL_LIMIT {
             w.blocked_until_ms = now_ms.saturating_add(self.cooldown_ms);
             w.count = 0;
+            // Without this line a lockout is invisible to the operator, and
+            // the worst one — a load balancer or NAT counted as one client,
+            // so a single stale password locks out everybody — looks like an
+            // outage.
+            tracing::warn!(
+                address = %key.0,
+                prefix_len = key.1,
+                cooldown_secs = self.cooldown_ms / 1000,
+                "login lockout: repeated failed logins, so every request carrying credentials \
+                 from this address gets 429 until the cooldown ends. If this is a load balancer, \
+                 proxy, or NAT rather than one client, every user behind it is locked out with \
+                 it: have the proxy send X-Forwarded-For and set --trusted-proxy, or set \
+                 --login-cooldown-secs 0"
+            );
         }
     }
 

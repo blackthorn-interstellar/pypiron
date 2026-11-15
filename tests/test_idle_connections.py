@@ -48,3 +48,34 @@ def test_headless_connections_are_closed(disk_server):
     assert time.monotonic() - started >= 100, "closed far ahead of the bound"
     # ... and so is a keep-alive connection once it goes idle.
     assert _closed_within(live, 150)
+
+
+def test_a_download_nobody_reads_is_cut_off(disk_server, tmp_path):
+    """A handler deadline ends when the handler returns; the body is sent after.
+    A client that asks for a file and then reads nothing used to hold its
+    connection and the open file for as long as it stayed connected."""
+    from .helpers import make_wheel, upload_legacy
+
+    server = disk_server
+    size = 32 * 1024 * 1024
+    wheel = make_wheel("stalldemo", "1.0", tmp_path, payload_bytes=size)
+    upload_legacy(server["legacy"], wheel, username=server["user"], password=server["password"])
+
+    url = urlsplit(server["base_url"])
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+    sock.settimeout(10)
+    sock.connect((url.hostname, url.port))
+    sock.sendall(
+        f"GET /files/stalldemo/{wheel.name} HTTP/1.1\r\nHost: {url.netloc}\r\n\r\n".encode()
+    )
+    assert sock.recv(12).startswith(b"HTTP/1.1 200")
+    time.sleep(150)  # read nothing, past the two minute bound
+
+    received = 0
+    try:
+        while chunk := sock.recv(1 << 20):
+            received += len(chunk)
+    except ConnectionResetError:
+        pass
+    assert received < size, "the server kept the stalled download open and sent it all"

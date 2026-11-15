@@ -1175,8 +1175,8 @@ pub struct ServeArgs {
     pub(crate) reconcile_interval_secs: u64,
 
     /// Seconds between checks of the shared PEP 792 quarantined set. This is how
-    /// long a project frozen on one node takes to be refused by the rest of the
-    /// fleet; the node that received the freeze refuses immediately. Every node
+    /// long a project quarantined on one node takes to be refused by the rest of
+    /// the fleet; the node that received the quarantine refuses immediately. Every node
     /// also checks for a new advisory snapshot on this cadence. Two 1-key
     /// listings per node per interval, so raising it only matters on very large
     /// fleets. Kept separate from the audit sweep, which runs on

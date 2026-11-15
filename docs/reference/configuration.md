@@ -241,7 +241,7 @@ backends are supported. With more than one bucket:
 | `--intent-grace-secs N` | `PYPIRON_INTENT_GRACE_SECS` | `900` | Grace for an upload or cross-bucket package operation. Minimum `3`; maximum `9223372036854775807`. |
 | `--audit-on-boot true\|false` | `PYPIRON_AUDIT_ON_BOOT` | `true` | Run the consistency check on boot: indexes against stored files, buckets against each other. |
 | `--reconcile-interval-secs N` | `PYPIRON_RECONCILE_INTERVAL_SECS` | `86400` | How often that check repeats. |
-| `--quarantine-poll-secs N` | `PYPIRON_QUARANTINE_POLL_SECS` | `30` | Maximum delay before other nodes adopt a project freeze or a new advisory snapshot. The receiving node refuses immediately. Two small listings per node per interval. |
+| `--quarantine-poll-secs N` | `PYPIRON_QUARANTINE_POLL_SECS` | `30` | Maximum delay before other nodes adopt a project quarantine or a new advisory snapshot. The receiving node refuses immediately. Two small listings per node per interval. |
 | `--transparency true\|false` | `PYPIRON_TRANSPARENCY` | `true` | Record each audit's file hashes under `_transparency/`; `pypiron verify-chain` reads the records. Off stops new records only. |
 | `--lease-ttl-secs N` | `PYPIRON_LEASE_TTL_SECS` | `30` | Multi-node leader lease TTL. |
 | `--download-stats true\|false` | `PYPIRON_DOWNLOAD_STATS` | `true` | Count package downloads. |
@@ -617,7 +617,9 @@ command refuses to start. `verify-index` and `verify-chain` only read and can
 run beside it. Buckets have no such limit. Like the server, `verify-index` and `rebuild-index` hide malware-blocked
 public files from listings, using the stored advisory snapshot; they read
 `--malware-block` and `--advisory-feed` from `PYPIRON_MALWARE_BLOCK`,
-`PYPIRON_ADVISORY_FEED`, or `[serve]`.
+`PYPIRON_ADVISORY_FEED`, or `[serve]`. `rebuild-index` reads `--intent-grace-secs`
+from `PYPIRON_INTENT_GRACE_SECS` or `[serve]` the same way. A value passed to
+the server only as a command-line flag is not visible to these commands.
 
 `verify-index` compares indexes with stored files and checks recorded sizes.
 `--deep` also hashes every artifact, which reads the full corpus. A clean check
@@ -670,8 +672,8 @@ These series appear only when you configure two or more buckets:
 | --- | --- |
 | `pypiron_replication_objects_total` | Artifact records copied into another bucket. |
 | `pypiron_replication_bytes_total` | Artifact bytes copied into other buckets; companion metadata is not included. |
-| `pypiron_replication_freezes_total` | Same-name, different-byte upload collisions where the loser was quarantined (or both quarantined when the arrival order was too close to call). Needs a human. Any increase needs attention. |
-| `pypiron_replication_conflict_quarantines_total` | The collisions above where the earlier upload was kept and the later one quarantined. An upload that got `200` may be the quarantined one: check the log line naming the file. |
+| `pypiron_replication_freezes_total` | Same-name, different-byte upload collisions where the loser was frozen (or both frozen when the arrival order was too close to call). A frozen file leaves every index and its name cannot be reused; this is not a project quarantine, which an admin or the upstream sets on purpose. Needs a human. Any increase needs attention. |
+| `pypiron_replication_conflict_quarantines_total` | The collisions above where the earlier upload was kept and the later one frozen. An upload that got `200` may be the frozen one: check the log line naming the file. |
 | `pypiron_replication_marker_backlog{dest}` | Pending cross-bucket repairs (fan-out failures awaiting drain) found on reachable source buckets, including failing ones. During a source outage this is a lower bound. |
 | `pypiron_replication_marker_failures{dest}` | Pending repairs whose last attempt failed for a reason other than an unreachable bucket, such as a damaged file record. These do not clear on their own. Alert when this stays above `0` for two sweeps; see [A repair that keeps failing](../guides/multi-region.md#a-repair-that-keeps-failing). |
 | `pypiron_reconcile_diff_duration_seconds` | Wall time of the last pairwise full comparison. |
@@ -682,7 +684,7 @@ These series appear only when you configure two or more buckets:
 | `pypiron_bucket_selection_generation` | Number that changes when this node selects another bucket. |
 | `pypiron_bucket_topology_write_fenced` | `1` when a runtime topology mismatch has stopped writes on this node: uploads and admin changes return `503`, and the proxy stops caching new files and recording upstream project status. Reads continue and `/ready` stays `200`. Restart with the correct bucket list to clear it. |
 
-Alert on any freeze, a non-zero topology fence, persistent health alarms, or a
+Alert on any upload collision (`pypiron_replication_freezes_total`), a non-zero topology fence, persistent health alarms, or a
 backlog that keeps growing after its destination recovers. The backlog counts
 pending repairs, not bytes.
 
@@ -705,7 +707,7 @@ pending repairs, not bytes.
 | `/tokens` | read/uploader/admin, or open reader token | Mint install tokens. |
 | `/files/.../yank` | admin | `POST` yanks a file, with the body as the reason; `DELETE` un-yanks it. A yank with no reason keeps a reason already recorded. On a file that came from an upstream, the upstream's yank state replaces yours at the next sync or proxy refresh; to keep a mirrored release away from installs, exclude it or set the project status. `404` if there is no such file. `409` if the file exists but no index lists it: deleted, frozen, or a cached upstream copy under a name that is now private; the message says which. `409` also while a replication repair is rewriting the file's details, and `503` if storage could not be read; retry both. |
 | `DELETE /files/<pkg>/<file>` | admin | Delete a file. Refused for mirrored files — anything that came from an upstream, cached on demand or pulled by `sync` — when you run more than one bucket. |
-| `/project/<pkg>/status` | admin | Set project status. The `200` body is empty, or a note when the name holds no files here: check it for a typo. |
+| `/project/<pkg>/status` | admin | `POST` JSON `{"status": "quarantined", "reason": "why"}` sets the project status; `DELETE` clears it. `status` is `active`, `archived`, `deprecated`, or `quarantined`, and `reason` is optional. `quarantined` empties the project's index and refuses its downloads; `archived` and `deprecated` only label it for installers. The `200` body is empty, or a note when the name holds no files here: check it for a typo. |
 
 File deletion returns `204` after the artifact is removed. A storage or
 replication failure returns `503` or `500`, sometimes after the file is already

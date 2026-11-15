@@ -86,7 +86,7 @@ lifted. Set `--security-fixes-skip-cooldown false` to hold fixes too.
 
 pypiron follows upstream yanks, removed files, and PEP 792 project quarantine.
 A quarantined project has no resolvable files, and direct artifact requests are
-refused. A freeze takes effect immediately on the server that receives it and
+refused. A quarantine takes effect immediately on the server that receives it and
 within `--quarantine-poll-secs` on other nodes; the default is 30 seconds.
 
 When the upstream index removes a whole project that the proxy has cached,

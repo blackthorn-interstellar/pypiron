@@ -389,23 +389,52 @@ pub(crate) async fn advisories_feed_get(
     let snap = state.advisory_snapshot();
     if snap.storage_etag.as_deref() == Some(storage_etag.as_str()) {
         if let (Some(sha), Some(zip)) = (&snap.zip_sha256, &snap.zip) {
+            // The snapshot is current again: drop the slow path's copy, if any.
+            if let Ok(mut memo) = UNLOADED_FEED.try_lock() {
+                *memo = None;
+            }
             // Refcount bump, not a 32 MB copy: the snapshot's buffer *is* the
             // response body. See [`ArcZip`].
             let body = bytes::Bytes::from_owner(ArcZip(zip.clone()));
             return serve_advisory_bytes(&method, &headers, &format!("\"{sha}\""), body);
         }
     }
-    // Slow path: storage moved under us (or this node hasn't loaded it) — read the
-    // bytes and hash them so the ETag always matches the body served.
-    let bytes = match advisories::stored_feed_bytes(storage.as_ref()).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return not_found("no advisory snapshot"),
-        Err(e) => return read_error(e),
+    // Slow path: storage holds a zip this node has not loaded (a snapshot pushed
+    // through another node, the feed feature off, a zip that will not parse).
+    // That state can last, and the route is open to any reader, so the read and
+    // hash happen once per stored etag, under the lock: every other request,
+    // HEAD and 304 included, waits for that one read and then shares its buffer.
+    let mut memo = UNLOADED_FEED.lock().await;
+    if memo.as_ref().map(|m| m.storage_etag.as_str()) != Some(storage_etag.as_str()) {
+        let bytes = match advisories::stored_feed_bytes(storage.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return not_found("no advisory snapshot"),
+            Err(e) => return read_error(e),
+        };
+        // Hashed from the bytes read, so the ETag always matches the body served.
+        *memo = Some(UnloadedFeed {
+            storage_etag,
+            etag: format!("\"{}\"", crate::hash::sha256_hex(&bytes)),
+            zip: Arc::new(bytes),
+        });
+    }
+    let Some(feed) = memo.as_ref() else {
+        return not_found("no advisory snapshot");
     };
-    let etag = format!("\"{}\"", crate::hash::sha256_hex(&bytes));
-    // This path genuinely produced a fresh `Vec`; hand it over rather than copy it.
-    serve_advisory_bytes(&method, &headers, &etag, bytes::Bytes::from(bytes))
+    let body = bytes::Bytes::from_owner(ArcZip(feed.zip.clone()));
+    serve_advisory_bytes(&method, &headers, &feed.etag, body)
 }
+
+/// The stored zip as last read by [`advisories_feed_get`]'s slow path, keyed by
+/// the storage etag it was read under.
+struct UnloadedFeed {
+    storage_etag: String,
+    etag: String,
+    zip: Arc<Vec<u8>>,
+}
+
+static UNLOADED_FEED: tokio::sync::Mutex<Option<UnloadedFeed>> =
+    tokio::sync::Mutex::const_new(None);
 
 /// Backs a `Bytes` with the snapshot's `Arc<Vec<u8>>` so the two share one
 /// buffer. `Bytes::from_owner` wants `AsRef<[u8]>`, and `Arc<T>`'s only `AsRef`

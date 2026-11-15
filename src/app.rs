@@ -92,6 +92,7 @@ async fn run_rebuild_index(
     args: RebuildIndexArgs,
     fallback: denylist::Denylist,
     malware_block: bool,
+    intent_grace: time::Duration,
 ) -> Result<()> {
     let storage = args.storage.build_for_write().await?;
     let denylist = worker::enforced_denylist(storage.as_ref(), &fallback).await?;
@@ -103,6 +104,7 @@ async fn run_rebuild_index(
     let mut state = AppState::headless(storage);
     state.denylist = Some(Arc::new(denylist));
     state.transparency = false;
+    state.intent_grace = intent_grace;
     if let Some(snapshot) = advisories {
         state.malware_block = true;
         state.advisories = Arc::new(std::sync::RwLock::new(Arc::new(snapshot)));
@@ -141,6 +143,91 @@ fn resolve_maintenance_denylist(
     Ok(denylist::Denylist::from_specs(&mirror.exclude_packages))
 }
 
+/// Accept connections and serve `app` on each until `shutdown` fires, then let
+/// every in-flight request finish and return once the last connection closes.
+///
+/// This is `axum::serve`'s loop with the one thing `axum::serve` cannot be
+/// given: a timer. Hyper's header-read timeout does nothing without one, so a
+/// connection that never sent a complete request head — silent, half a request
+/// line, or a keep-alive peer that vanished without a FIN — held its descriptor
+/// and task until the process restarted. With the timer, each wait for a head
+/// is bounded by [`REQUEST_TIMEOUT`]; that also makes it the keep-alive idle
+/// timeout, so it must stay above a fronting load balancer's own.
+async fn serve_connections(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
+    use hyper::service::Service as _;
+
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(REQUEST_TIMEOUT);
+    // Dropping `drain_tx` tells every connection to finish its request and
+    // close; `done_rx` yields `None` once every connection's `done` is dropped.
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(());
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::pin!(shutdown);
+    loop {
+        let (stream, remote) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                // The peer's failure, not ours: it gave up before we accepted.
+                Err(e) if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) => continue,
+                // Typically out of descriptors: back off so connections can
+                // close, rather than spin on an accept that cannot succeed.
+                Err(e) => {
+                    warn!(error = %e, "accept failed; retrying in 1s");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+        };
+        // Hygiene default: TCP_NODELAY on every accepted connection (Nagle
+        // off). Standard for a latency-sensitive HTTP server, and a measured
+        // no-regression. It does NOT address the instance-dependent
+        // small-artifact keepalive stall (a receive-window × delayed-ACK
+        // interaction, unaffected by TCP_NODELAY) — see the "FLEET ROOT-CAUSE"
+        // entry in dev/BENCHMARK_RESULTS.md for that story.
+        if let Err(e) = stream.set_nodelay(true) {
+            debug!(error = %e, "failed to set TCP_NODELAY on an accepted connection");
+        }
+        let router = hyper_util::service::TowerToHyperService::new(app.clone());
+        let service = hyper::service::service_fn(
+            move |mut request: hyper::Request<hyper::body::Incoming>| {
+                request.extensions_mut().insert(ConnectInfo(remote));
+                router.call(request)
+            },
+        );
+        let connection = http.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+        let mut drain = drain_rx.clone();
+        let done = done_tx.clone();
+        tokio::spawn(async move {
+            tokio::pin!(connection);
+            // A connection's error is its client's (a reset, a timed-out head);
+            // there is nothing for the server to do with it.
+            tokio::select! {
+                _ = connection.as_mut() => {}
+                _ = drain.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+            drop(done);
+        });
+    }
+    drop(listener);
+    drop(drain_tx);
+    drop(done_tx);
+    done_rx.recv().await;
+}
+
 /// Whether the server these maintenance commands look after blocks malware, so
 /// they scrub listings the way it does: `PYPIRON_MALWARE_BLOCK` /
 /// `PYPIRON_ADVISORY_FEED` (the server's own env, inherited by a `docker exec`),
@@ -159,6 +246,26 @@ fn resolve_maintenance_malware_block(config_path: Option<&std::path::Path>) -> R
         .ok()
         .or(file.serve.advisory_feed);
     Ok(advisories::effective_malware_block(feed.as_deref(), block))
+}
+
+/// The server's `--intent-grace-secs`, so `rebuild-index` gives an in-flight
+/// write the same time the server does before judging its writer crashed:
+/// `PYPIRON_INTENT_GRACE_SECS`, else `pypiron.toml`'s `[serve]`, else the
+/// default.
+fn resolve_maintenance_intent_grace(
+    config_path: Option<&std::path::Path>,
+) -> Result<time::Duration> {
+    let secs = match std::env::var("PYPIRON_INTENT_GRACE_SECS") {
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
+            anyhow!("PYPIRON_INTENT_GRACE_SECS must be whole seconds, got {raw:?}: {e}")
+        })?,
+        Err(_) => config::load(config_path)?
+            .serve
+            .intent_grace_secs
+            .unwrap_or(900),
+    };
+    validate_intent_grace_secs(secs)?;
+    Ok(time::Duration::seconds(secs as i64))
 }
 
 /// How artifact bytes reach clients. The tension: redirects move the
@@ -196,6 +303,10 @@ pub enum RequireRepo {
 /// default body-read timeout, so without this a trickled or stalled request
 /// (slowloris) pins a connection forever; this bounds it. Generous enough that
 /// a slow `uv` resolve or a large index render never trips it.
+///
+/// It only starts once a request head has been parsed. The wait *for* a head —
+/// a fresh connection that sends nothing, or an idle keep-alive one — gets the
+/// same bound from [`serve_connections`].
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Deadline for the streaming routes — uploads and artifact downloads move
@@ -1066,7 +1177,8 @@ pub async fn cli_main() -> Result<()> {
             )?;
             let denylist = resolve_maintenance_denylist(config_path.as_deref())?;
             let malware_block = resolve_maintenance_malware_block(config_path.as_deref())?;
-            run_rebuild_index(*args, denylist, malware_block).await
+            let intent_grace = resolve_maintenance_intent_grace(config_path.as_deref())?;
+            run_rebuild_index(*args, denylist, malware_block, intent_grace).await
         }
         Some(Commands::VerifyChain(mut args)) => {
             apply_maintenance_config(
@@ -2002,23 +2114,7 @@ async fn run_serve(
     // stuck request (a hung `uv` resolve, a half-sent request, an interrupted
     // download) would otherwise pin Ctrl-C for as long as the client holds on.
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        // Hygiene default: set TCP_NODELAY on every accepted connection (axum
-        // leaves it off, i.e. Nagle on). Standard for a latency-sensitive HTTP
-        // server, and a measured no-regression. It does NOT address the
-        // instance-dependent small-artifact keepalive stall (a receive-window ×
-        // delayed-ACK interaction, unaffected by TCP_NODELAY) — see the
-        // "FLEET ROOT-CAUSE" entry in dev/BENCHMARK_RESULTS.md for that story.
-        .tcp_nodelay(true)
-        .with_graceful_shutdown(async move {
-            let _ = graceful_rx.await;
-        })
-        .await
-    });
+    let server = tokio::spawn(serve_connections(listener, app, graceful_rx));
 
     shutdown_signal().await;
     info!("shutting down — press Ctrl-C again to force-quit");
@@ -2057,8 +2153,7 @@ async fn run_serve(
     match tokio::time::timeout(Duration::from_secs(10), server).await {
         Err(_) => warn!("graceful shutdown timed out after 10s; forcing exit"),
         Ok(Err(e)) => warn!(error = %e, "server task failed to join"),
-        Ok(Ok(Err(e))) => return Err(anyhow!("server error: {e}")),
-        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(())) => {}
     }
 
     // Give the worker a moment to release the leader lease — that hand-off is

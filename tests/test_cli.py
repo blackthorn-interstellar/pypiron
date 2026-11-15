@@ -357,3 +357,33 @@ def test_config_file_tilde_data_dir_means_home(pypiron_bin: Path, tmp_path: Path
     assert cp.returncode == 0, cp.stdout + cp.stderr
     assert (home / "store").is_dir()
     assert not (work / "~").exists()
+
+
+def test_rebuild_index_reads_the_servers_intent_grace(pypiron_bin: Path, tmp_path: Path):
+    """`rebuild-index` judges an in-flight write crashed by the server's
+    `--intent-grace-secs`, read from the environment or `[serve]` as the server
+    reads it, not by a built-in 15 minutes. An out-of-range value is refused the
+    way the server refuses it, which shows each source is consulted."""
+    (tmp_path / "pypiron.toml").write_text("[serve]\nintent-grace-secs = 2\n")
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("PYPIRON_")}
+    base_env["PYPIRON_ADVISORY_FEED"] = ""
+
+    def run(env: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(pypiron_bin), "rebuild-index", "--data-dir", str(tmp_path / "data")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=tmp_path,
+            env={**base_env, **env},
+        )
+
+    cp = run({})
+    assert cp.returncode != 0
+    assert "--intent-grace-secs must be between 3" in cp.stderr
+    # The environment wins over the file, as it does for the server.
+    cp = run({"PYPIRON_INTENT_GRACE_SECS": "7200"})
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    cp = run({"PYPIRON_INTENT_GRACE_SECS": "1"})
+    assert cp.returncode != 0
+    assert "--intent-grace-secs must be between 3" in cp.stderr

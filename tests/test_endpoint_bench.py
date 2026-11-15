@@ -67,11 +67,15 @@ def test_endpoint_op_pins(tmp_path, pypiron_bin):
         snap = microbench.snapshot_aux(data, tmp_path / "aux-snapshot")
         pre_writes = _full_tree_digest(data)
 
+        # The boot sweep's tail is the only unsettled work; after it every
+        # request below is a read or a write settled before the next one, so
+        # the per-measurement silence wait (0.45 s, 96 times) proves nothing.
+        eptab.ops_settled(base)
         failures = []
         for ep in eptab.ENDPOINTS:
-            cold = eptab.measure_ops(base, ep, ctx, 0)
-            warm = eptab.measure_ops(base, ep, ctx, 1)
-            warm2 = eptab.measure_ops(base, ep, ctx, 2)
+            cold = eptab.measure_ops(base, ep, ctx, 0, quiet=True)
+            warm = eptab.measure_ops(base, ep, ctx, 1, quiet=True)
+            warm2 = eptab.measure_ops(base, ep, ctx, 2, quiet=True)
             rebuilds_before = eptab.index_rebuilds(base) if ep.mutates else 0
             _, _, body = eptab.hit(base, ep, ctx, 3)
             if ep.mutates:

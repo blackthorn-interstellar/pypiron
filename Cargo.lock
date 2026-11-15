@@ -1851,6 +1851,7 @@ dependencies = [
  "html-escape",
  "http",
  "hyper",
+ "hyper-util",
  "ipnet",
  "md-5",
  "mimalloc",

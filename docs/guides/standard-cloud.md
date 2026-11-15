@@ -222,6 +222,9 @@ behind a load balancer:
 
 Terminate TLS at the load balancer. Do not expose `/metrics` publicly.
 
+pypiron closes a connection that has waited two minutes for a request. Keep the
+balancer's idle timeout below that; the common 60-second default is fine.
+
 Set `--trusted-proxy` on every node behind it. Without it, every client appears
 to come from the load balancer's address, so five wrong passwords from anyone
 lock out everyone for the [login cooldown](../security.md#login-throttling).

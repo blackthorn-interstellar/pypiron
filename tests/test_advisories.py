@@ -21,6 +21,7 @@ Everything through the real binary over HTTP, driven by real `uv`.
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
@@ -239,6 +240,37 @@ def test_feed_get_serves_zip_with_conditional_and_auth(tmp_path_factory, pypiron
         # Unauthenticated on a read-gated server → 401.
         code, _, _ = http_get(url)
         assert code == 401
+
+
+def test_feed_get_serves_a_zip_this_node_never_loaded(tmp_path_factory, pypiron_bin, tmp_path):
+    """With the feed off the node never loads a pushed zip, so every GET takes
+    the read-through path: it must serve the stored bytes under a stable ETag,
+    answer HEAD and If-None-Match from it, and follow a replaced zip."""
+    with advisory_server(tmp_path_factory, pypiron_bin, "") as server:
+        url = f"{server['base_url']}/advisories/feed"
+        assert http_get(url)[0] == 404
+        etags = []
+        for name, records in (
+            ("a.zip", {MAL_EXACT_ID: canonical_records()[MAL_EXACT_ID]}),
+            ("b.zip", canonical_records()),
+        ):
+            zip_bytes = make_osv_zip(tmp_path / name, records).read_bytes()
+            code, _, _ = http_request_auth(
+                "PUT", url, username="admin", password="secret", data=zip_bytes
+            )
+            assert code == 204
+            code, body, headers = http_get(url)
+            assert (code, body) == (200, zip_bytes)
+            etag = headers["etag"]
+            assert etag == f'"{hashlib.sha256(zip_bytes).hexdigest()}"'
+            code, body, headers = http_request_auth(
+                "HEAD", url, username="admin", password="secret"
+            )
+            assert (code, body, headers["etag"]) == (200, b"", etag)
+            code, body, _ = http_get(url, headers={"If-None-Match": etag})
+            assert (code, body) == (304, b"")
+            etags.append(etag)
+        assert etags[0] != etags[1]
 
 
 def test_feed_put_persists_and_reloads_without_restart(tmp_path_factory, pypiron_bin, tmp_path):

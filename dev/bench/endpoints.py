@@ -933,13 +933,16 @@ def settle_write(base: str, ep: Endpoint, ctx: Ctx, rebuilds_before: int) -> dic
     return ops_settled(base)
 
 
-def measure_ops(base: str, ep: Endpoint, ctx: Ctx, i: int) -> dict:
+def measure_ops(base: str, ep: Endpoint, ctx: Ctx, i: int, quiet: bool = False) -> dict:
     """Per-request storage-op delta for one serial request (quiesced server).
 
     The delta of a mutation includes its async index rebuild — the true total
     cost of the write, which is the number worth pinning.
+
+    `quiet` is the caller's word that nothing is in flight — the last request
+    was a read, or a write it has settled — so the silence wait is skipped.
     """
-    before = ops_settled(base)
+    before = ops_snapshot(base) if quiet else ops_settled(base)
     rebuilds_before = index_rebuilds(base) if ep.mutates else 0
     hit(base, ep, ctx, i)
     after = settle_write(base, ep, ctx, rebuilds_before) if ep.mutates else ops_snapshot(base)

@@ -1048,7 +1048,8 @@ async fn poll_and_persist(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut RefreshMe
 }
 
 /// Leader-only: reseed the control singletons onto any configured bucket missing
-/// them, from a node that holds the data in memory. The two singletons
+/// them or holding a stale copy, from a node that holds the data in memory. The
+/// two singletons
 /// (`FEED_KEY`, `QUARANTINED_KEY`) are leader-authored and — unlike package truth
 /// — never ride the `_repl/` fan-out, so a failover to a never-seeded bucket, or
 /// a fresh bucket added to the fleet, would leave them nowhere reachable: a node
@@ -1061,7 +1062,7 @@ async fn poll_and_persist(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut RefreshMe
 async fn reseed_if_absent(ctx: &RefreshCtx<'_>) -> Result<()> {
     let snap = AdvisoryState::read(ctx.slot);
     if let Some(zip) = snap.zip.clone() {
-        reseed_key_if_absent(ctx, FEED_KEY, &zip, Some("application/zip")).await?;
+        reseed_feed(ctx.storage, ctx.replicas, &snap, &zip).await?;
     }
     // The quarantined set heals on EPOCH, not presence: a bucket can hold a real
     // but stale copy (a write-through that failed, a bucket added mid-life), and a
@@ -1131,39 +1132,63 @@ async fn seed_quarantined_onto(storage: &dyn Storage, epoch: u64, bytes: &[u8]) 
     Ok(wrote.is_some())
 }
 
-/// Reseed one control singleton onto the selected bucket and every eligible peer
-/// that is currently missing it. The selected-bucket write propagates its error
-/// (the caller logs at debug and retries next tick); peer writes are best-effort
-/// so one unreachable peer never blocks healing the others.
-async fn reseed_key_if_absent(
-    ctx: &RefreshCtx<'_>,
-    key: &str,
-    bytes: &[u8],
-    content_type: Option<&str>,
+/// Converge the advisory snapshot across buckets. The selected bucket is
+/// authoritative: it is seeded only when it holds no snapshot at all. An eligible
+/// peer is rewritten when its copy is missing OR differs from the selected
+/// bucket's — a peer that was away during an update still holds the previous
+/// snapshot, and a fleet failing over onto it would come up under-blocked. Memory
+/// speaks for the selected bucket only while it holds exactly what that bucket
+/// holds now (same storage etag); otherwise peers get the absence check alone and
+/// the comparison waits for the reload. The selected-bucket error propagates (the
+/// caller logs at debug and retries next tick); peers are best-effort so one
+/// unreachable peer never blocks healing the others.
+async fn reseed_feed(
+    storage: &dyn Storage,
+    replicas: &[crate::layout::ReplicaTarget<'_>],
+    snap: &AdvisoryState,
+    zip: &[u8],
 ) -> Result<()> {
-    if key_storage_etag(ctx.storage, key).await?.is_none() {
-        ctx.storage
-            .put_bytes(key, bytes.to_vec(), content_type)
+    let content_type = Some("application/zip");
+    let selected = feed_storage_etag(storage).await?;
+    if selected.is_none() {
+        storage
+            .put_bytes(FEED_KEY, zip.to_vec(), content_type)
             .await
-            .with_context(|| format!("re-seeding {key} onto the selected bucket"))?;
-        info!(key, "advisory feed: re-seeded a control singleton onto the selected bucket that was missing it");
+            .with_context(|| format!("re-seeding {FEED_KEY} onto the selected bucket"))?;
+        info!(
+            key = FEED_KEY,
+            "advisory feed: re-seeded the snapshot onto the selected bucket, which was missing it"
+        );
     }
-    for replica in ctx.replicas {
-        match key_storage_etag(replica.storage, key).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                if let Err(error) = replica
-                    .storage
-                    .put_bytes(key, bytes.to_vec(), content_type)
-                    .await
-                {
-                    warn!(bucket = %replica.name, key, error = ?error, "re-seeding a control singleton onto a peer failed; will retry");
-                } else {
-                    info!(bucket = %replica.name, key, "advisory feed: re-seeded a control singleton onto a peer bucket missing it");
-                }
+    let in_step = selected.is_some() && selected == snap.storage_etag;
+    for replica in replicas {
+        let held = match feed_storage_etag(replica.storage).await {
+            Ok(Some(_)) if in_step => replica.storage.get_bytes(FEED_KEY).await.map(Some),
+            Ok(Some(_)) => continue,
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let reason = match held {
+            Ok(None) => "was missing it",
+            Ok(Some(bytes)) if Some(sha256_hex(&bytes)) != snap.zip_sha256 => {
+                "held a different snapshot than the selected bucket"
+            }
+            Ok(Some(_)) => continue,
+            Err(error) => {
+                warn!(bucket = %replica.name, key = FEED_KEY, error = ?error, "advisory feed: could not check a peer's snapshot; will retry");
+                continue;
+            }
+        };
+        match replica
+            .storage
+            .put_bytes(FEED_KEY, zip.to_vec(), content_type)
+            .await
+        {
+            Ok(_) => {
+                info!(bucket = %replica.name, key = FEED_KEY, reason, "advisory feed: re-seeded the snapshot onto a peer bucket")
             }
             Err(error) => {
-                warn!(bucket = %replica.name, key, error = ?error, "re-seed absence check on a peer failed; will retry")
+                warn!(bucket = %replica.name, key = FEED_KEY, error = ?error, "advisory feed: re-seeding the snapshot onto a peer failed; will retry")
             }
         }
     }
@@ -2783,6 +2808,50 @@ mod tests {
         );
         assert_eq!(probe_base("/local/path/all.zip"), None);
         assert_eq!(probe_base("https://osv.example/PyPI/other.zip"), None);
+    }
+
+    #[tokio::test]
+    async fn the_feed_reseed_replaces_a_peer_copy_that_missed_an_update() {
+        use crate::storage::test_support::InMemStorage;
+        // The peer was away while the snapshot moved from `old` to `new`; a
+        // presence check alone would leave it serving `old` after a failover.
+        let (selected, peer) = (InMemStorage::default(), InMemStorage::default());
+        let (old, new) = (b"old snapshot".to_vec(), b"new snapshot".to_vec());
+        selected.insert(FEED_KEY, new.clone());
+        peer.insert(FEED_KEY, old.clone());
+        let replicas = [crate::layout::ReplicaTarget {
+            storage: &peer,
+            name: "peer",
+        }];
+        let mut snap = AdvisoryState {
+            zip_sha256: Some(sha256_hex(&new)),
+            ..Default::default()
+        };
+
+        // Memory not yet reloaded from the selected bucket: it cannot speak for
+        // that bucket, so a peer holding anything is left alone.
+        reseed_feed(&selected, &replicas, &snap, &new)
+            .await
+            .unwrap();
+        assert_eq!(peer.get_bytes(FEED_KEY).await.unwrap(), old);
+
+        snap.storage_etag = feed_storage_etag(&selected).await.unwrap();
+        reseed_feed(&selected, &replicas, &snap, &new)
+            .await
+            .unwrap();
+        assert_eq!(peer.get_bytes(FEED_KEY).await.unwrap(), new);
+
+        // Converged: nothing is rewritten, and an absent copy is still seeded.
+        let writes = peer.write_log().len();
+        reseed_feed(&selected, &replicas, &snap, &new)
+            .await
+            .unwrap();
+        assert_eq!(peer.write_log().len(), writes);
+        peer.remove(FEED_KEY);
+        reseed_feed(&selected, &replicas, &snap, &new)
+            .await
+            .unwrap();
+        assert_eq!(peer.get_bytes(FEED_KEY).await.unwrap(), new);
     }
 
     // ------------------------- quarantined set (rung 5) ----------------------

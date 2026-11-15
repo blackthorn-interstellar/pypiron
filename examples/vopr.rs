@@ -3575,7 +3575,7 @@ fn renderer_omits(
 
 /// The `BucketHandle::name` of the bucket at `idx` — the single source of the
 /// sim's bucket naming. Production keys anything bucket-scoped by
-/// [`pypiron::counters::bucket_tag`] of this name (`_repl/<tag>/…` markers,
+/// [`pypiron::buckets::bucket_tag`] of this name (`_repl/<tag>/…` markers,
 /// counter rollups), and these names survive that mapping unchanged, so a tag
 /// and a name are the same string here. Oracles that reconstruct such a key
 /// must build it from this, never from the bucket's position.

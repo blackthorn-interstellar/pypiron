@@ -36,6 +36,35 @@ use crate::storage::{copy_pair_eligible, CopyOrigin, CopyOutcome, Storage};
 /// own one-second deadline (`BUCKET_HEALTH_IO_TIMEOUT` in src/worker.rs).
 const TOPOLOGY_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A key-safe, restart-stable identifier for one bucket. It is a persisted
+/// protocol key, not a display name: replication repair notes and backfill
+/// sentinels live under `_repl/<tag>/`, the read-return fence resolves peers by
+/// it, and every download-counter rollup filename carries it. Changing the fold
+/// orphans all of those on the next deploy — a pending repair note whose tag
+/// resolves to no configured bucket is deleted — so it must never change.
+///
+/// Anything outside `[A-Za-z0-9._-]` folds to `-` (a scheme's `://`, most
+/// obviously); an unnamed store — the single-bucket default — is `local`. It is
+/// derived from the bucket's configured identity and never from its position in
+/// the list, so reordering the configuration cannot rename a key.
+pub fn bucket_tag(name: &str) -> String {
+    let tag: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if tag.is_empty() {
+        "local".to_string()
+    } else {
+        tag
+    }
+}
+
 #[derive(Debug)]
 struct TopologyIoTimeout;
 
@@ -63,18 +92,14 @@ pub(crate) async fn bounded_topology_io<T>(
     }
 }
 
-/// A control-I/O error is availability when it is the internal control-I/O bound
-/// (a bucket too slow to answer) or the caller's classifier says so. Shared with
-/// the storage-format gate so both fence the fleet with one rule.
-pub(crate) fn topology_error_is_availability<F>(
-    index: usize,
-    error: &anyhow::Error,
-    is_availability: &F,
-) -> bool
-where
-    F: Fn(usize, &anyhow::Error) -> bool,
-{
-    error.is::<TopologyIoTimeout>() || is_availability(index, error)
+/// The one rule for "this bucket is away, not wrong": the store reported an
+/// availability failure, or was too slow to answer the control-I/O bound. Every
+/// topology and storage-format gate skips exactly these and fails closed on the
+/// rest (auth, KMS, quota, configuration, unknown).
+pub(crate) fn is_outage(error: &anyhow::Error) -> bool {
+    error.is::<TopologyIoTimeout>()
+        || crate::bucket_health::classify(crate::observed_storage::signal_for_error(error))
+            == crate::bucket_health::SignalClass::AvailabilityFailure
 }
 
 /// One configured bucket: its storage handle and its identity (the bucket name,
@@ -327,7 +352,7 @@ impl BucketSet {
                 "duplicate bucket identity '{duplicate}' in multi-bucket topology; each configured bucket must be unique"
             );
         }
-        // Two distinct identities that fold to the same `counters::bucket_tag`
+        // Two distinct identities that fold to the same [`bucket_tag`]
         // would silently share one keyspace — the `_repl/` replication fences AND
         // the counter rollups both key by the tag, not the list position. On disk
         // that is fail-safe, not fail-open (cross-fencing keeps reads on the write
@@ -337,7 +362,7 @@ impl BucketSet {
         let mut tags: std::collections::HashMap<String, &str> =
             std::collections::HashMap::with_capacity(self.handles.len());
         for handle in &self.handles {
-            let tag = crate::counters::bucket_tag(&handle.name);
+            let tag = bucket_tag(&handle.name);
             if let Some(prior) = tags.insert(tag.clone(), &handle.name) {
                 bail!(
                     "bucket identities '{prior}' and '{}' both reduce to storage tag '{tag}', \
@@ -430,25 +455,12 @@ impl BucketSet {
         self.read_active.store(true, Ordering::Release);
     }
 
-    /// Conservative startup verification: no error is guessed to mean
-    /// availability. The observed-storage integration should call
-    /// [`verify_topology_with`](Self::verify_topology_with) with its strict error
-    /// classifier. Single-bucket mode performs zero I/O.
-    #[cfg(test)]
-    pub(crate) async fn verify_topology(&self) -> Result<()> {
-        self.verify_topology_with(|_, _| false).await.map(drop)
-    }
-
     /// Verify the ordered topology and one consistent generation across every
     /// reachable bucket. Each tiny control operation is bounded by
     /// [`TOPOLOGY_IO_TIMEOUT`]; timeout means that bucket is unreachable.
-    /// Returned storage errors are skipped only when `is_availability(index,
-    /// error)` says so, so auth, KMS, quota, configuration, and unknown failures
-    /// still fail closed.
-    pub async fn verify_topology_with<F>(&self, is_availability: F) -> Result<TopologyReport>
-    where
-        F: Fn(usize, &anyhow::Error) -> bool,
-    {
+    /// Returned storage errors are skipped only when [`is_outage`] says so, so
+    /// auth, KMS, quota, configuration, and unknown failures still fail closed.
+    pub async fn verify_topology(&self) -> Result<TopologyReport> {
         if !self.is_multi() {
             return Ok(TopologyReport::default());
         }
@@ -475,7 +487,7 @@ impl BucketSet {
                     reachable.push((index, Some((found, etag))));
                 }
                 Ok(None) => reachable.push((index, None)),
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
+                Err(error) if is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket unavailable during topology verification; deferring");
                     report.unreachable_indices.push(index);
                 }
@@ -489,7 +501,7 @@ impl BucketSet {
 
         // Fail closed when nothing answered: committing a fabricated generation 0
         // here permanently write-fences this node once the buckets recover at a
-        // higher generation (v1 review finding). Mirror `migrate_topology_with`'s
+        // higher generation (v1 review finding). Mirror `migrate_topology`'s
         // no-reachable-bucket refusal.
         if reachable.is_empty() {
             bail!("cannot verify topology: no configured bucket is reachable at startup");
@@ -556,22 +568,13 @@ impl BucketSet {
             match result {
                 Ok(Some(_)) => report.stamped_indices.push(index),
                 Ok(None) => {
-                    if verify_raced_stamp(
-                        handle,
-                        index,
-                        &expected_hash,
-                        &names,
-                        generation,
-                        &is_availability,
-                    )
-                    .await?
-                    {
+                    if verify_raced_stamp(handle, &expected_hash, &names, generation).await? {
                         report.verified_indices.push(index);
                     } else {
                         report.unreachable_indices.push(index);
                     }
                 }
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
+                Err(error) if is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket became unavailable while stamping topology; deferring");
                     report.unreachable_indices.push(index);
                 }
@@ -596,16 +599,10 @@ impl BucketSet {
     /// being dropped can be checked for undrained notes before it is removed.
     /// Availability failures are skipped (and named); every other error fails
     /// closed.
-    pub async fn stamped_member_names_with<F>(
-        &self,
-        is_availability: F,
-    ) -> Result<(Option<Vec<String>>, Vec<String>)>
-    where
-        F: Fn(usize, &anyhow::Error) -> bool,
-    {
+    pub async fn stamped_member_names(&self) -> Result<(Option<Vec<String>>, Vec<String>)> {
         let mut best: Option<(u64, Vec<String>)> = None;
         let mut unreachable = Vec::new();
-        for (index, handle) in self.handles.iter().enumerate() {
+        for handle in &self.handles {
             match bounded_topology_io(handle.storage.get_with_etag(TOPOLOGY_STAMP_KEY)).await {
                 Ok(Some((bytes, _etag))) => {
                     let found = parse_stamp(&handle.name, &bytes)?;
@@ -617,7 +614,7 @@ impl BucketSet {
                     }
                 }
                 Ok(None) => {}
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
+                Err(error) if is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket unreachable while reading topology stamp; skipping");
                     unreachable.push(handle.name.clone());
                 }
@@ -631,25 +628,10 @@ impl BucketSet {
         Ok((best.map(|(_, names)| names), unreachable))
     }
 
-    /// Conservatively verify one bucket after a reachability transition. Use
-    /// [`verify_topology_index_with`](Self::verify_topology_index_with) once the
-    /// observed-storage error classifier is available.
-    #[cfg(test)]
-    pub(crate) async fn verify_topology_index(&self, index: usize) -> Result<TopologyIndexStatus> {
-        self.verify_topology_index_with(index, |_, _| false).await
-    }
-
     /// Verify or conditionally re-stamp one bucket against the process's current
     /// topology generation. A lower generation is a bucket that missed a local
     /// migration and is CAS-restamped; equal/higher conflicting state fails.
-    pub async fn verify_topology_index_with<F>(
-        &self,
-        index: usize,
-        is_availability: F,
-    ) -> Result<TopologyIndexStatus>
-    where
-        F: Fn(usize, &anyhow::Error) -> bool,
-    {
+    pub async fn verify_topology_index(&self, index: usize) -> Result<TopologyIndexStatus> {
         let Some(handle) = self.handles.get(index) else {
             bail!("bucket index {index} is out of range");
         };
@@ -668,9 +650,7 @@ impl BucketSet {
             .await
         {
             Ok(current) => current,
-            Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
-                return Ok(TopologyIndexStatus::Unreachable)
-            }
+            Err(error) if is_outage(&error) => return Ok(TopologyIndexStatus::Unreachable),
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("read topology stamp from bucket '{}'", handle.name))
@@ -685,24 +665,13 @@ impl BucketSet {
             {
                 Ok(Some(_)) => Ok(TopologyIndexStatus::Stamped),
                 Ok(None) => {
-                    if verify_raced_stamp(
-                        handle,
-                        index,
-                        &expected_hash,
-                        &names,
-                        generation,
-                        &is_availability,
-                    )
-                    .await?
-                    {
+                    if verify_raced_stamp(handle, &expected_hash, &names, generation).await? {
                         Ok(TopologyIndexStatus::Verified)
                     } else {
                         Ok(TopologyIndexStatus::Unreachable)
                     }
                 }
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
-                    Ok(TopologyIndexStatus::Unreachable)
-                }
+                Err(error) if is_outage(&error) => Ok(TopologyIndexStatus::Unreachable),
                 Err(error) => Err(error)
                     .with_context(|| format!("stamp topology on bucket '{}'", handle.name)),
             },
@@ -729,26 +698,13 @@ impl BucketSet {
                 {
                     Ok(Some(_)) => Ok(TopologyIndexStatus::Restamped),
                     Ok(None) => {
-                        if verify_raced_stamp(
-                            handle,
-                            index,
-                            &expected_hash,
-                            &names,
-                            generation,
-                            &is_availability,
-                        )
-                        .await?
-                        {
+                        if verify_raced_stamp(handle, &expected_hash, &names, generation).await? {
                             Ok(TopologyIndexStatus::Verified)
                         } else {
                             Ok(TopologyIndexStatus::Unreachable)
                         }
                     }
-                    Err(error)
-                        if topology_error_is_availability(index, &error, &is_availability) =>
-                    {
-                        Ok(TopologyIndexStatus::Unreachable)
-                    }
+                    Err(error) if is_outage(&error) => Ok(TopologyIndexStatus::Unreachable),
                     Err(error) => Err(error)
                         .with_context(|| format!("re-stamp topology on bucket '{}'", handle.name)),
                 }
@@ -760,15 +716,7 @@ impl BucketSet {
     /// replaced with CAS (or create-if-absent), at one greater than the maximum
     /// generation observed either in storage or previously verified locally.
     /// Availability alone is tolerated and reported; every other error aborts.
-    #[cfg(test)]
-    pub(crate) async fn migrate_topology(&self) -> Result<TopologyReport> {
-        self.migrate_topology_with(|_, _| false).await
-    }
-
-    pub async fn migrate_topology_with<F>(&self, is_availability: F) -> Result<TopologyReport>
-    where
-        F: Fn(usize, &anyhow::Error) -> bool,
-    {
+    pub async fn migrate_topology(&self) -> Result<TopologyReport> {
         if !self.is_multi() {
             return Ok(TopologyReport::default());
         }
@@ -791,7 +739,7 @@ impl BucketSet {
                     reachable.push((index, Some(etag)));
                 }
                 Ok(None) => reachable.push((index, None)),
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
+                Err(error) if is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket unavailable during topology migration; deferring");
                     report.unreachable_indices.push(index);
                 }
@@ -842,22 +790,13 @@ impl BucketSet {
             match result {
                 Ok(Some(_)) => report.stamped_indices.push(index),
                 Ok(None) => {
-                    if verify_raced_stamp(
-                        handle,
-                        index,
-                        &expected_hash,
-                        &names,
-                        generation,
-                        &is_availability,
-                    )
-                    .await?
-                    {
+                    if verify_raced_stamp(handle, &expected_hash, &names, generation).await? {
                         report.verified_indices.push(index);
                     } else {
                         report.unreachable_indices.push(index);
                     }
                 }
-                Err(error) if topology_error_is_availability(index, &error, &is_availability) => {
+                Err(error) if is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket became unavailable during topology migration; deferring");
                     report.unreachable_indices.push(index);
                 }
@@ -1063,17 +1002,12 @@ fn check_exact_stamp(
 /// A failed conditional write means another process won. Accept it only when a
 /// fresh read proves that process wrote the exact intended stamp. Availability
 /// may defer the check; every other result fails closed.
-async fn verify_raced_stamp<F>(
+async fn verify_raced_stamp(
     handle: &BucketHandle,
-    index: usize,
     expected_hash: &str,
     expected: &[String],
     generation: u64,
-    is_availability: &F,
-) -> Result<bool>
-where
-    F: Fn(usize, &anyhow::Error) -> bool,
-{
+) -> Result<bool> {
     match bounded_topology_io(handle.storage.get_with_etag(TOPOLOGY_STAMP_KEY)).await {
         Ok(Some((bytes, _))) => {
             let found = parse_stamp(&handle.name, &bytes)?;
@@ -1084,13 +1018,404 @@ where
             "topology stamp on bucket '{}' vanished after a conditional-write race",
             handle.name
         ),
-        Err(error) if topology_error_is_availability(index, &error, is_availability) => {
+        Err(error) if is_outage(&error) => {
             warn!(bucket=%handle.name, error=%error, "bucket unavailable while resolving topology CAS race; deferring");
             Ok(false)
         }
         Err(error) => Err(error)
             .with_context(|| format!("re-read topology stamp on bucket '{}'", handle.name)),
     }
+}
+
+/// How many sole-copy artifacts the removal gate names before it stops scanning.
+/// Enough to make the refusal concrete without walking a fully-diverged tree.
+const MIGRATE_UNIQUE_SAMPLE: usize = 5;
+
+/// Change the fleet's bucket list to `buckets`: the `buckets migrate` protocol.
+/// The order is the safety argument — refuse while repair notes are undrained or
+/// a removed bucket holds an only copy, fence each added bucket with a backfill
+/// sentinel, and only then commit the topology stamp. `open_removed` connects to
+/// a bucket the previous list named and the new one drops.
+pub async fn migrate<F, Fut>(buckets: &BucketSet, force: bool, open_removed: F) -> Result<()>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Arc<dyn Storage>>>,
+{
+    if !buckets.is_multi() {
+        bail!(
+            "`buckets migrate` applies only to a list of two or more buckets; single-bucket \
+             mode does not read or write topology stamps. To run on one bucket, stop the fleet \
+             and restart it with that bucket (no only-copy check is made for the buckets left out)."
+        );
+    }
+    // Buckets this migration adds to an existing fleet — a freshly-added bucket
+    // holds none of the corpus yet, so it must serve no region reads until a
+    // clean reconcile proves it caught up. Identified by diffing the previous
+    // stamped member list, or (single-bucket → multi-bucket, where no prior stamp
+    // exists to diff) by which buckets are still empty of corpus. Each is fenced
+    // with a backfill sentinel seeded *before* the re-stamp commits (see below).
+    let mut added_indices: Vec<usize> = Vec::new();
+    // Buckets this migration drops, kept so their notes are checked again once
+    // the new list is committed.
+    let mut removed_buckets: Vec<BucketHandle> = Vec::new();
+    // Refuse to change the topology while any reachable bucket still holds
+    // undrained `_repl/` repair notes: a stranded note may be the sole copy of a
+    // record not yet replicated, and shrinking/reordering could remove the
+    // bucket it points at. Let the sweep drain first. Surviving buckets that are
+    // unreachable are skipped — migrate itself tolerates them, and we cannot
+    // inspect them. A note the sweep can never deliver (a damaged record) would
+    // wedge this forever, so the refusal names it and `--force` proceeds: on a
+    // surviving bucket the note stays and keeps being retried.
+    // Kept buckets this pre-check could not inspect: a note found on one later
+    // may be old, so the post-commit re-check cannot blame a running node for it.
+    let mut unchecked: Vec<usize> = Vec::new();
+    if buckets.is_multi() {
+        for (index, handle) in buckets.handles().iter().enumerate() {
+            match crate::replicate::first_undrained_repl_note(handle.storage.as_ref()).await {
+                Ok(None) => {}
+                Ok(Some(note)) if force => eprintln!(
+                    "migrate: --force: bucket '{}' still holds repair note '{note}'; it stays \
+                     and the server keeps retrying it",
+                    handle.name
+                ),
+                Ok(Some(note)) => bail!(
+                    "bucket '{}' holds undrained repair note '{note}' (maybe among others); a \
+                     pending repair may be a record's only copy. A running server delivers it \
+                     on its next sweep. If it cannot (pypiron_replication_marker_failures is \
+                     above 0 and the server log names this note), repair that file's record and \
+                     the sweep finishes it — or pass --force to change the list anyway.",
+                    handle.name
+                ),
+                Err(error) if is_outage(&error) => {
+                    eprintln!(
+                        "migrate: bucket '{}' unreachable while checking for repair notes; skipping",
+                        handle.name
+                    );
+                    unchecked.push(index);
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("check bucket '{}' for undrained repair notes", handle.name)
+                    })
+                }
+            }
+        }
+
+        // A bucket being *removed* from the list is the dangerous case the
+        // surviving-bucket loop above cannot see: it holds `_repl/` notes as a
+        // fan-out source, and a stranded note there can be a record's sole copy.
+        // Read the previous topology from the reachable new-list buckets, then
+        // check every member the new list drops. Unlike a surviving bucket, a
+        // removed bucket we cannot reach is a refusal: we must not drop a bucket
+        // we could not prove note-free.
+        let (previous, stamp_unreachable) = buckets
+            .stamped_member_names()
+            .await
+            .context("read the previous topology to find buckets being removed")?;
+        // No stamp answered, but a bucket stayed silent: it may hold the current
+        // list, and without that list the buckets being removed cannot be found
+        // or checked. Treating it as a first-ever migration would skip them.
+        if previous.is_none() && !stamp_unreachable.is_empty() {
+            bail!(
+                "no reachable bucket carries a topology stamp and bucket(s) '{}' did not answer, \
+                 so the current list (and any bucket being removed) cannot be learned; bring \
+                 it back and retry",
+                stamp_unreachable.join("', '")
+            );
+        }
+        match previous {
+            // Buckets in the new list but absent from the previous stamped
+            // topology are the ones this migration adds.
+            Some(previous) => {
+                for (index, handle) in buckets.handles().iter().enumerate() {
+                    if !previous.iter().any(|name| name == &handle.name) {
+                        added_indices.push(index);
+                    }
+                }
+                let new_names: std::collections::HashSet<&str> = buckets
+                    .handles()
+                    .iter()
+                    .map(|handle| handle.name.as_str())
+                    .collect();
+                let survivors: Vec<Arc<dyn Storage>> = buckets
+                    .handles()
+                    .iter()
+                    .map(|handle| handle.storage.clone())
+                    .collect();
+                for removed in previous
+                    .iter()
+                    .filter(|name| !new_names.contains(name.as_str()))
+                {
+                    let storage = open_removed(removed.clone())
+                        .await
+                        .with_context(|| format!("connect to removed bucket '{removed}'"))?;
+                    removed_buckets.push(BucketHandle {
+                        storage: storage.clone(),
+                        name: removed.clone(),
+                    });
+                    match crate::replicate::first_undrained_repl_note(storage.as_ref()).await {
+                        Ok(None) => {}
+                        Ok(Some(note)) if force => eprintln!(
+                            "migrate: --force: dropping bucket '{removed}' abandons its pending \
+                             repair note '{note}' (maybe among others); a record that existed \
+                             only there is lost"
+                        ),
+                        Ok(Some(note)) => bail!(
+                            "bucket '{removed}' is being removed but still holds undrained repair \
+                             note '{note}' (maybe among others); a pending repair there may be a \
+                             record's only copy. Let the running server's sweep deliver it, then \
+                             retry. If it cannot (pypiron_replication_marker_failures is above 0 \
+                             and the server log names this note), repair that file's record, or \
+                             pass --force to accept the loss."
+                        ),
+                        Err(error) if is_outage(&error) => bail!(
+                        "bucket '{removed}' is being removed but is unreachable, so its _repl/ \
+                         repair notes cannot be verified drained; refusing to drop a bucket that \
+                         may hold a record's only copy. Bring it back, let the sweep drain, then \
+                         retry `pypiron buckets migrate`. ({error:#})"
+                    ),
+                        Err(error) => {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "check removed bucket '{removed}' for undrained repair notes"
+                                )
+                            })
+                        }
+                    }
+
+                    // An empty `_repl/` tree proves nothing about content the fleet
+                    // never fanned out — a snapshot seeded out-of-band, or a bucket
+                    // whose backfill has not converged. Diff its `packages/` against
+                    // every surviving bucket and refuse the drop if it is the sole
+                    // copy of any artifact or fence (a delete or freeze the survivors never saw).
+                    // `--force` accepts the loss.
+                    if !force {
+                        let samples = crate::replicate::artifacts_unique_to_removed(
+                            storage.as_ref(),
+                            &survivors,
+                            MIGRATE_UNIQUE_SAMPLE,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                            "diff removed bucket '{removed}' against surviving buckets; a survivor \
+                             that could not be inspected is treated as a refusal, never a drop"
+                        )
+                        })?;
+                        if !samples.is_empty() {
+                            let examples = samples.join(", ");
+                            bail!(
+                                "bucket '{removed}' is being removed but is the only copy of \
+                             {}{} artifact(s), e.g. {examples}. Dropping it loses that content. \
+                             Back the corpus up onto a surviving bucket first (add the survivor, \
+                             let replication converge, then remove this one), or pass --force to \
+                             accept the data loss.",
+                                samples.len(),
+                                if samples.len() >= MIGRATE_UNIQUE_SAMPLE {
+                                    "+"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+            // No reachable bucket carries a topology stamp: the source is
+            // single-bucket mode (which never stamps) or a first-ever multi-bucket
+            // migration. There is no previous member list to diff, so identify the
+            // freshly-added buckets by content — a bucket already holding
+            // `packages/` is the established source and keeps serving region
+            // reads, while every bucket still empty of corpus is fenced until a
+            // clean reconcile proves it caught up. This is the primary
+            // single-bucket → multi-bucket expansion path.
+            None => {
+                for (index, handle) in buckets.handles().iter().enumerate() {
+                    match crate::replicate::bucket_is_corpus_empty(handle.storage.as_ref()).await {
+                        Ok(true) => added_indices.push(index),
+                        Ok(false) => {}
+                        Err(error) if is_outage(&error) => {
+                            // Cannot prove it already holds corpus, so fence it
+                            // fail-closed; the sentinel lands on its reachable
+                            // peers, so an unreachable dest is still gated.
+                            eprintln!(
+                                "migrate: bucket '{}' unreachable while checking for existing \
+                                 corpus; fencing it until a clean reconcile",
+                                handle.name
+                            );
+                            added_indices.push(index);
+                        }
+                        Err(error) => {
+                            return Err(error).with_context(|| {
+                                format!("check bucket '{}' for existing corpus", handle.name)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Seed each freshly-added bucket's backfill sentinel *before* committing
+        // the topology stamp (write-ahead gate). The stamp is what a retry reads
+        // back as the "previous" topology and what makes the new buckets live; if
+        // seeding ran only after it, a crash — or every peer seed failing once —
+        // between the two would leave an empty bucket serving region reads
+        // forever, because the retry would see previous == the new list and seed
+        // nothing. Seeding first, and refusing to stamp when a new bucket cannot
+        // be gated on any reachable peer, keeps it fenced until reconcile drains
+        // it. Sentinels orphaned by a later bail are empty and harmless — the next
+        // clean reconcile drains them.
+        for &dest in &added_indices {
+            let mut seeded_any = false;
+            let dest_tag = bucket_tag(&buckets.handles()[dest].name);
+            for (peer, handle) in buckets.handles().iter().enumerate() {
+                if peer == dest {
+                    continue;
+                }
+                match crate::replicate::seed_backfill_sentinel(handle.storage.as_ref(), &dest_tag)
+                    .await
+                {
+                    Ok(()) => seeded_any = true,
+                    Err(error) if is_outage(&error) => {
+                        eprintln!(
+                            "migrate: peer '{}' unreachable while gating new bucket '{}'; \
+                             skipping this peer",
+                            handle.name,
+                            buckets.handles()[dest].name
+                        );
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "seed the backfill sentinel for new bucket '{}' on peer '{}'; \
+                                 refusing to commit a topology that would expose an ungated, \
+                                 empty bucket to region reads",
+                                buckets.handles()[dest].name,
+                                handle.name
+                            )
+                        });
+                    }
+                }
+            }
+            if !seeded_any {
+                bail!(
+                    "could not seed the backfill sentinel for new bucket '{}' on any reachable \
+                     peer; refusing to commit a topology that would let an unconverged bucket \
+                     serve region reads. Bring a peer back, then retry `pypiron buckets migrate`.",
+                    buckets.handles()[dest].name
+                );
+            }
+        }
+    }
+    // Membership is inferred by diffing the previous stamp, so say what was
+    // inferred: a bucket dropped from the list by accident passes every check
+    // above when it is fully replicated.
+    let added: Vec<&str> = added_indices
+        .iter()
+        .filter_map(|&index| buckets.handles().get(index))
+        .map(|handle| handle.name.as_str())
+        .collect();
+    let removed: Vec<&str> = removed_buckets
+        .iter()
+        .map(|handle| handle.name.as_str())
+        .collect();
+    for (verb, names) in [("adding", &added), ("removing", &removed)] {
+        if !names.is_empty() {
+            eprintln!("migrate: {verb} bucket(s): {}", names.join(", "));
+        }
+    }
+    let report = buckets.migrate_topology().await.context(
+        "some buckets may already carry the new list; fix the error, then run the same \
+             `pypiron buckets migrate` again",
+    )?;
+    let generation = report
+        .generation
+        .ok_or_else(|| anyhow!("no reachable bucket was available to migrate"))?;
+    eprintln!(
+        "topology generation {generation}: re-stamped {} bucket(s), {} unreachable",
+        report.stamped_indices.len(),
+        report.unreachable_indices.len()
+    );
+
+    // Every node should be stopped, so no note can appear after the pre-check.
+    // One that did means a node is still writing under the old list. The new
+    // list stays committed — undoing it would be the riskier move — but the
+    // command fails so the operator sees it and acts.
+    if !force {
+        let problems =
+            repl_notes_after_commit(buckets.handles(), &unchecked, &removed_buckets).await;
+        if !problems.is_empty() {
+            bail!(
+                "the new bucket list is committed (topology generation {generation}), but \
+                 repair notes appeared while migrating, so a node is still running: {}. Stop \
+                 every node. A note on a bucket that stays in the list is retried once nodes \
+                 restart. A note on a removed bucket may be a record's only copy: run \
+                 `pypiron buckets migrate --force` with the previous list (the removed bucket \
+                 back in; --force only gets past that bucket's own pending notes), restart the \
+                 fleet, let replication drain, then remove it again.",
+                problems.join("; ")
+            );
+        }
+    }
+
+    // The backfill sentinels were already seeded above, before the stamp
+    // committed, so a freshly-added bucket is fenced the moment its topology is
+    // live — no crash window between the stamp and the gate.
+    if !added_indices.is_empty() {
+        eprintln!(
+            "seeded backfill sentinels for {} newly-added bucket(s); they serve no region reads \
+             until a reconcile pass confirms the corpus converged",
+            added_indices.len()
+        );
+    }
+    Ok(())
+}
+
+/// Repair notes found after `buckets migrate` committed its new list, one line
+/// per problem. The pre-check refused any, so a hit means a node kept writing.
+/// A kept bucket that cannot be reached is only warned about, as the pre-check
+/// skipped it too; so is a note on a kept bucket the pre-check could not reach
+/// (`unchecked`, indices into `kept`), since it may predate the migration. A
+/// removed bucket that cannot be re-checked is a problem, because a note there
+/// may be a record's only copy.
+async fn repl_notes_after_commit(
+    kept: &[BucketHandle],
+    unchecked: &[usize],
+    removed: &[BucketHandle],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let all = kept
+        .iter()
+        .enumerate()
+        .map(|(index, h)| (h, false, unchecked.contains(&index)))
+        .chain(removed.iter().map(|h| (h, true, false)));
+    for (handle, is_removed, was_unchecked) in all {
+        let role = if is_removed {
+            "removed bucket"
+        } else {
+            "bucket"
+        };
+        match crate::replicate::first_undrained_repl_note(handle.storage.as_ref()).await {
+            Ok(None) => {}
+            Ok(Some(note)) if was_unchecked => eprintln!(
+                "migrate: bucket '{}' holds repair note '{note}'; it was unreachable before the \
+                 migration, so the note may be old. It is retried once nodes restart.",
+                handle.name
+            ),
+            Ok(Some(note)) => {
+                problems.push(format!("{role} '{}' holds note '{note}'", handle.name))
+            }
+            Err(error) if !is_removed && is_outage(&error) => eprintln!(
+                "migrate: could not re-check bucket '{}' for repair notes: it is unreachable",
+                handle.name
+            ),
+            Err(error) => problems.push(format!(
+                "could not re-check {role} '{}' for repair notes ({error:#})",
+                handle.name
+            )),
+        }
+    }
+    problems
 }
 
 #[cfg(test)]
@@ -1352,7 +1677,7 @@ mod tests {
         ]);
 
         // West may hold the fleet's real list; stamping east would be a guess.
-        let error = set.verify_topology_with(|_, _| false).await.unwrap_err();
+        let error = set.verify_topology().await.unwrap_err();
         assert!(
             error.to_string().contains("'west' did not answer"),
             "{error}"
@@ -1380,7 +1705,7 @@ mod tests {
             topology_test_handle("west", &hung),
         ]);
 
-        let error = set.verify_topology_with(|_, _| false).await.unwrap_err();
+        let error = set.verify_topology().await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1409,7 +1734,7 @@ mod tests {
 
         // The caller's classifier rejects every returned error. The internal
         // control-I/O timeout is still availability, so east can start alone.
-        let report = set.verify_topology_with(|_, _| false).await.unwrap();
+        let report = set.verify_topology().await.unwrap();
         assert_eq!(report.generation, Some(0));
         assert_eq!(report.verified_indices, vec![0]);
         assert_eq!(report.unreachable_indices, vec![1]);
@@ -1430,7 +1755,7 @@ mod tests {
             topology_test_handle("west", &west),
         ]);
 
-        let error = set.verify_topology_with(|_, _| false).await.unwrap_err();
+        let error = set.verify_topology().await.unwrap_err();
         assert!(error
             .to_string()
             .contains("no configured bucket is reachable"));
@@ -1445,28 +1770,21 @@ mod tests {
             memory_handle("east", &east),
             topology_test_handle("west", &west),
         ]);
-        set.verify_topology_with(|_, _| false).await.unwrap();
+        set.verify_topology().await.unwrap();
 
         west.hang_reads();
         assert_eq!(
-            set.verify_topology_index_with(1, |_, _| false)
-                .await
-                .unwrap(),
+            set.verify_topology_index(1).await.unwrap(),
             TopologyIndexStatus::Unreachable
         );
 
         let expected = names(&["east", "west"]);
         let expected_hash = topology_hash(&expected);
-        assert!(!verify_raced_stamp(
-            &set.handles()[1],
-            1,
-            &expected_hash,
-            &expected,
-            0,
-            &|_, _| false,
-        )
-        .await
-        .unwrap());
+        assert!(
+            !verify_raced_stamp(&set.handles()[1], &expected_hash, &expected, 0,)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1477,10 +1795,10 @@ mod tests {
             memory_handle("east", &east),
             topology_test_handle("west", &west),
         ]);
-        set.verify_topology_with(|_, _| false).await.unwrap();
+        set.verify_topology().await.unwrap();
 
         west.hang_writes();
-        let report = set.migrate_topology_with(|_, _| false).await.unwrap();
+        let report = set.migrate_topology().await.unwrap();
         assert_eq!(report.generation, Some(1));
         assert_eq!(report.stamped_indices, vec![0]);
         assert_eq!(report.unreachable_indices, vec![1]);
@@ -1497,7 +1815,7 @@ mod tests {
             topology_test_handle("west", &rejected),
         ]);
 
-        let error = set.verify_topology_with(|_, _| false).await.unwrap_err();
+        let error = set.verify_topology().await.unwrap_err();
         assert!(error
             .to_string()
             .contains("read topology stamp from bucket 'west'"));
@@ -1517,7 +1835,7 @@ mod tests {
         seed_stamp(a.as_ref(), &["east", "west"], 7).await;
         let set = BucketSet::new(vec![memory_handle("east", &a), memory_handle("west", &b)]);
 
-        let report = set.verify_topology_with(|_, _| false).await.unwrap();
+        let report = set.verify_topology().await.unwrap();
         assert_eq!(report.generation, Some(7));
         assert_eq!(report.verified_indices, vec![0]);
         assert_eq!(report.stamped_indices, vec![1]);
@@ -1534,7 +1852,7 @@ mod tests {
         seed_stamp(b.as_ref(), &["east", "west"], 4).await;
         let set = BucketSet::new(vec![memory_handle("east", &a), memory_handle("west", &b)]);
 
-        let report = set.verify_topology_with(|_, _| false).await.unwrap();
+        let report = set.verify_topology().await.unwrap();
         assert_eq!(report.generation, Some(4));
         assert_eq!(report.verified_indices, vec![1]);
         assert_eq!(report.stamped_indices, vec![0]);
@@ -1552,7 +1870,7 @@ mod tests {
         seed_stamp(b.as_ref(), &["old-east", "old-west"], 7).await;
         let set = BucketSet::new(vec![memory_handle("east", &a), memory_handle("west", &b)]);
 
-        let report = set.verify_topology_with(|_, _| false).await.unwrap();
+        let report = set.verify_topology().await.unwrap();
         assert_eq!(report.generation, Some(8));
         assert_eq!(report.verified_indices, vec![0]);
         assert_eq!(report.stamped_indices, vec![1]);
@@ -1645,11 +1963,9 @@ mod tests {
             .is_none());
         let handle = memory_handle("east", &storage);
         assert!(
-            verify_raced_stamp(&handle, 0, &intended_hash, &intended_names, 3, &|_, _| {
-                false
-            },)
-            .await
-            .unwrap()
+            verify_raced_stamp(&handle, &intended_hash, &intended_names, 3)
+                .await
+                .unwrap()
         );
 
         // A conflicting winner is never accepted as a successful race.
@@ -1657,11 +1973,9 @@ mod tests {
             .put_bytes(TOPOLOGY_STAMP_KEY, stamp_bytes(&["foreign"], 3), None)
             .await
             .unwrap();
-        let error = verify_raced_stamp(&handle, 0, &intended_hash, &intended_names, 3, &|_, _| {
-            false
-        })
-        .await
-        .unwrap_err();
+        let error = verify_raced_stamp(&handle, &intended_hash, &intended_names, 3)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("different bucket topology"));
     }
 
@@ -1840,5 +2154,59 @@ mod tests {
         let wrong = topology_hash(&["other".to_string()]);
         let err = check_stamp_identity("iron-east", &found, &wrong, &names).unwrap_err();
         assert!(err.to_string().contains("different bucket topology"));
+    }
+
+    #[tokio::test]
+    async fn migrate_recheck_reports_notes_planted_after_the_precheck() {
+        use crate::storage::test_support::InMemStorage;
+        let kept = Arc::new(InMemStorage::default());
+        let gone = Arc::new(InMemStorage::default());
+        let handle = |name: &str, storage: &Arc<InMemStorage>| BucketHandle {
+            storage: storage.clone(),
+            name: name.to_string(),
+        };
+        let kept_list = [handle("a", &kept)];
+        let removed_list = [handle("c", &gone)];
+        assert!(repl_notes_after_commit(&kept_list, &[], &removed_list)
+            .await
+            .is_empty());
+
+        // A node still running under the old list writes a note on each side.
+        let tag = bucket_tag("a");
+        kept.insert(&format!("_repl/{tag}/p/p-1.whl!x"), Vec::new());
+        gone.insert(&format!("_repl/{tag}/q/q-1.whl!y"), Vec::new());
+        let problems = repl_notes_after_commit(&kept_list, &[], &removed_list).await;
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].starts_with("bucket 'a' holds note"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].starts_with("removed bucket 'c' holds note"),
+            "{problems:?}"
+        );
+
+        // A removed bucket that cannot be re-checked is a problem, never a pass.
+        gone.fail_lists_of("_repl/");
+        let problems = repl_notes_after_commit(&[], &[], &removed_list).await;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("could not re-check removed bucket 'c'"),
+            "{problems:?}"
+        );
+
+        // A kept bucket the pre-check could not reach may hold an old note: it
+        // is no evidence of a running node.
+        assert!(repl_notes_after_commit(&kept_list, &[0], &[])
+            .await
+            .is_empty());
+    }
+
+    #[test]
+    fn bucket_tag_fold_is_a_persisted_key_and_must_not_change() {
+        // `_repl/<tag>/` notes and sentinels written by earlier releases are
+        // found only while this fold stays byte-for-byte the same.
+        assert_eq!(bucket_tag(""), "local");
+        assert_eq!(bucket_tag("s3://Foo_bar.x/pre"), "s3---Foo_bar.x-pre");
     }
 }

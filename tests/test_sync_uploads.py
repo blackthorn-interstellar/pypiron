@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from .helpers import (
     download_pypi_wheel,
     get_index_json,
+    http_request_auth,
+    make_wheel,
     run_checked,
     upload_legacy,
 )
@@ -50,3 +54,25 @@ def test_upload_returns_only_after_index_visibility(
         timeout=180,
     )
     run_checked([py, "-c", f"import {PACKAGE}"])
+
+
+def test_upload_does_not_wait_for_a_file_the_index_will_never_list(
+    disk_server_wait_on_upload, tmp_path
+):
+    """A quarantined project lists no files, so waiting for the upload to appear
+    could only burn the whole timeout (10 s by default) before the 200."""
+    server = disk_server_wait_on_upload
+    creds = {"username": server["user"], "password": server["password"]}
+    first = make_wheel("hushed", "1.0", tmp_path)
+    upload_legacy(server["legacy"], first, **creds)
+    code, _, _ = http_request_auth(
+        "POST",
+        f"{server['base_url']}/project/hushed/status",
+        data=b'{"status":"quarantined"}',
+        **creds,
+    )
+    assert code == 200, code
+
+    started = time.monotonic()
+    upload_legacy(server["legacy"], make_wheel("hushed", "1.1", tmp_path), **creds)
+    assert time.monotonic() - started < 5.0, "the upload waited out the visibility timeout"

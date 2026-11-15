@@ -149,30 +149,6 @@ const NEGATIVE_VERDICT_KEYS: usize = 16_384;
 /// shard's own rollup (`_@<bucket>.json`).
 const SUMMARY_STEM: &str = "_summary";
 
-/// A key-safe, restart-stable identifier for one bucket, stamped into every
-/// rollup filename so a frozen day names the bucket whose segments it summed.
-/// Anything outside `[A-Za-z0-9._-]` folds to `-` (a scheme's `://`, most
-/// obviously); an unnamed store — the single-bucket default — is `local`. It is
-/// derived from the bucket's configured identity and never from its position in
-/// the list, so reordering the configuration cannot rename a key.
-pub fn bucket_tag(name: &str) -> String {
-    let tag: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if tag.is_empty() {
-        "local".to_string()
-    } else {
-        tag
-    }
-}
-
 /// Select one stable store handle for a complete flush, compaction, or query.
 /// The engine calls this exactly once at each public operation boundary and
 /// threads the returned handle through the whole call graph.
@@ -210,7 +186,7 @@ pub trait ObjectStoreSelector: Send + Sync {
 #[async_trait]
 #[allow(clippy::double_must_use)] // async_trait emits #[must_use] on already-must-use Future returns
 pub trait ObjectStore: Send + Sync {
-    /// This handle's bucket identity — see [`bucket_tag`]. Stable across
+    /// This handle's bucket identity — see [`crate::buckets::bucket_tag`]. Stable across
     /// restarts: it is written into every rollup key this store authors.
     fn bucket(&self) -> &str;
     async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>>;
@@ -1408,7 +1384,7 @@ fn summary_key(metric: &str, day: &str, bucket: &str) -> String {
 }
 
 /// Split a rollup filename `<stem>@<bucket>.json` into its two halves. A bucket
-/// tag can never contain `@` ([`bucket_tag`] folds it away), so the first `@`
+/// tag can never contain `@` ([`crate::buckets::bucket_tag`] folds it away), so the first `@`
 /// splits unambiguously — including for the `_` catch-all shard, whose file is
 /// `_@<bucket>.json` and is never confused with `_summary@<bucket>.json`.
 fn split_rollup_file(file: &str) -> Option<(&str, &str)> {
@@ -1610,7 +1586,7 @@ mod tests {
         fn named(name: &str) -> Self {
             Self {
                 objects: Arc::new(Mutex::new(BTreeMap::new())),
-                name: bucket_tag(name),
+                name: crate::buckets::bucket_tag(name),
                 up: Arc::new(AtomicBool::new(true)),
                 fail_get: Arc::default(),
                 puts_before_hang: Arc::new(AtomicUsize::new(usize::MAX)),

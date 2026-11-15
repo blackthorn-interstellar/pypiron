@@ -64,17 +64,20 @@ const PACKAGE_SWEEP_CONCURRENCY: usize = 8;
 /// Bound health-only storage calls independently of the object-store client's
 /// retry budget. A blackholed bucket must contribute one failure per worker
 /// cycle, not one failure after minutes of SDK retries.
-const BUCKET_HEALTH_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const BUCKET_HEALTH_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The longest wall clock one worker cycle can span, and therefore the oldest a
-/// "the region bucket caught up" verdict can be by the time the read-return gate
-/// consumes it. A cycle serially awaits one health probe per bucket
-/// ([`probe_buckets`]), the caught-up LIST against each peer
-/// ([`region_bucket_caught_up`]), and topology verification for a recovered
-/// bucket ([`maintain_bucket_selection`]) — each bounded by
-/// [`BUCKET_HEALTH_IO_TIMEOUT`].
-fn worst_case_cycle_span(bucket_count: usize) -> std::time::Duration {
-    BUCKET_HEALTH_IO_TIMEOUT * (2 * bucket_count as u32 + 1)
+/// The longest wall clock one bucket-health cycle can span, and therefore the
+/// oldest a "the region bucket caught up" verdict can be by the time the
+/// read-return gate consumes it. Every await in a cycle is bounded by
+/// [`BUCKET_HEALTH_IO_TIMEOUT`], and a cycle makes at most three per bucket: its
+/// health probe ([`probe_buckets`], concurrent, so one timeout in all), the
+/// caught-up LIST against each peer ([`region_bucket_caught_up`], sequential),
+/// and for each recovered bucket a topology check followed by a storage-format
+/// re-check ([`maintain_bucket_selection`], sequential). An await added to the
+/// cycle must be counted here: the read-pin conformance walk in
+/// `bucket_health.rs` caps simulated cycles at this same function.
+pub(crate) fn worst_case_cycle_span(bucket_count: usize) -> std::time::Duration {
+    BUCKET_HEALTH_IO_TIMEOUT * (3 * bucket_count as u32)
 }
 
 /// The cycle span a read-return window fails to clear, or `None` when it clears
@@ -164,11 +167,6 @@ pub fn consumable_dirty_work(
     // the deterministic simulator replays by seed.
     work.sort_by(|a, b| a.package.cmp(&b.package));
     work
-}
-
-fn topology_availability_error(_index: usize, error: &anyhow::Error) -> bool {
-    crate::bucket_health::classify(crate::observed_storage::signal_for_error(error))
-        == crate::bucket_health::SignalClass::AvailabilityFailure
 }
 
 /// Probe every bucket concurrently on the dedicated health loop. Probing the
@@ -322,9 +320,7 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
     for index in &snapshot.topology_revalidation {
         let verification = timeout(
             BUCKET_HEALTH_IO_TIMEOUT,
-            state
-                .buckets
-                .verify_topology_index_with(*index, topology_availability_error),
+            state.buckets.verify_topology_index(*index),
         )
         .await;
         match verification {
@@ -348,10 +344,7 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
                     Some(handle) => matches!(
                         timeout(
                             BUCKET_HEALTH_IO_TIMEOUT,
-                            crate::format::reverify_format(
-                                std::slice::from_ref(handle),
-                                topology_availability_error,
-                            ),
+                            crate::format::reverify_format(std::slice::from_ref(handle), true),
                         )
                         .await,
                         Ok(Ok(_))
@@ -452,7 +445,7 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
 
 /// Whether the region bucket `region` has no repair still owed to it: every
 /// other bucket's `_repl/<region-tag>/` tree is empty. The region bucket is
-/// addressed by its stable [`crate::counters::bucket_tag`], so a fence a peer holds
+/// addressed by its stable [`crate::buckets::bucket_tag`], so a fence a peer holds
 /// still points at it after any topology reorder. Conservative — an unreachable
 /// peer or any error defers the return, keeping reads on the write bucket
 /// (slower, never wrong). Bounded single-key LISTs; only called when a read
@@ -462,7 +455,7 @@ async fn region_bucket_caught_up(state: &AppState, region: usize) -> bool {
     let Some(region_handle) = handles.get(region) else {
         return true;
     };
-    let region_tag = crate::counters::bucket_tag(&region_handle.name);
+    let region_tag = crate::buckets::bucket_tag(&region_handle.name);
     for (index, handle) in handles.iter().enumerate() {
         if index == region {
             continue;
@@ -1547,16 +1540,9 @@ pub async fn audit(
         inv.totals()
     };
     publish_inventory(state, storage, totals).await;
-    let scope = if force_deep {
-        crate::used_by::Scope::Regenerate
-    } else {
-        crate::used_by::Scope::All
-    };
-    if let Err(e) = crate::used_by::refresh(state, storage, newest, scope).await {
-        warn!(error=?e, "used-by: refresh failed; the next audit retries");
-    }
-    // Append the tamper-evident checkpoint last, once views and inventory are
-    // settled. Never fails the audit itself: a checkpoint that cannot be landed
+    // Append the tamper-evident checkpoint before the cosmetic used-by views,
+    // so a view that fails can never hold the log back. Never fails the audit
+    // itself: a checkpoint that cannot be landed
     // warns, counts `pypiron_chain_checkpoint_deferrals_total`, and leaves its
     // packages' fingerprints where they were, so whichever node audits next
     // rebuilds them and commits the delta again. Only a landed checkpoint
@@ -1597,6 +1583,14 @@ pub async fn audit(
             // same maps again, which replays identically.
             warn!(error=?e, "transparency: checkpoint landed but its fingerprints were not recorded; the next audit re-commits them");
         }
+    }
+    let scope = if force_deep {
+        crate::used_by::Scope::Regenerate
+    } else {
+        crate::used_by::Scope::All
+    };
+    if let Err(e) = crate::used_by::refresh(state, storage, newest, scope).await {
+        warn!(error=?e, "used-by: refresh failed; the next audit retries");
     }
     // Publish completion metrics only after the sweep's last storage write:
     // the bench harness's `wait_swept` treats `audit_last_duration_seconds` as
@@ -5154,29 +5148,30 @@ mod tests {
         .is_empty());
     }
 
-    /// The floor is one worst-case cycle — probe every bucket, LIST every peer,
-    /// verify one topology — so it grows with the topology, and the boundary is
-    /// inclusive: a window exactly one cycle long can still mature inside one.
+    /// The floor is one worst-case cycle — probe the buckets, LIST every peer,
+    /// re-check a recovered bucket's topology and format — so it grows with the
+    /// topology, and the boundary is inclusive: a window exactly one cycle long
+    /// can still mature inside one.
     #[test]
     fn a_read_return_window_clears_the_floor_only_above_a_worst_case_cycle() {
-        // Two buckets: 2*2+1 = 5 s.
+        // Two buckets: 3*2 = 6 s.
         assert_eq!(
-            read_return_window_under_floor(2, Duration::from_secs(5)),
-            Some(Duration::from_secs(5)),
+            read_return_window_under_floor(2, Duration::from_secs(6)),
+            Some(Duration::from_secs(6)),
             "a window equal to the cycle span is still short enough to mature inside one"
         );
         assert_eq!(
-            read_return_window_under_floor(2, Duration::from_secs(6)),
+            read_return_window_under_floor(2, Duration::from_secs(7)),
             None
         );
-        // Three buckets: 2*3+1 = 7 s, so a window that cleared two buckets does
+        // Three buckets: 3*3 = 9 s, so a window that cleared two buckets does
         // not clear three.
         assert_eq!(
-            read_return_window_under_floor(3, Duration::from_secs(6)),
-            Some(Duration::from_secs(7))
+            read_return_window_under_floor(3, Duration::from_secs(7)),
+            Some(Duration::from_secs(9))
         );
         assert_eq!(
-            read_return_window_under_floor(3, Duration::from_secs(8)),
+            read_return_window_under_floor(3, Duration::from_secs(10)),
             None
         );
         // The shipped default clears every plausible topology.

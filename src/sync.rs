@@ -783,11 +783,7 @@ pub(crate) fn file_format(filename: &str) -> Format {
     let fname = filename.to_ascii_lowercase();
     if fname.ends_with(".whl") {
         Format::Wheel
-    } else if fname.ends_with(".tar.gz")
-        || fname.ends_with(".tgz")
-        || fname.ends_with(".tar.bz2")
-        || fname.ends_with(".zip")
-    {
+    } else if crate::names::is_sdist_filename(filename) {
         Format::Sdist
     } else {
         Format::Other

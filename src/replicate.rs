@@ -65,7 +65,7 @@ pub use decide::*;
 /// Todo-marker prefix: `_repl/<dest-tag>/<pkg>/<file>!<nonce>`, an empty
 /// object in the bucket that took the write (the `_dirty/` idiom pointed at a
 /// second bucket). `<dest-tag>` is the destination bucket's stable
-/// [`crate::counters::bucket_tag`], never its list position, so a topology
+/// [`crate::buckets::bucket_tag`], never its list position, so a topology
 /// reorder/removal cannot orphan or misroute the note. O(1) at commit, consumed
 /// and deleted on a successful push.
 pub(crate) const REPL_PREFIX: &str = "_repl/";
@@ -2596,7 +2596,7 @@ pub async fn fanout_sync(
         if converged {
             continue;
         }
-        let dest_tag = crate::counters::bucket_tag(&handles[idx].name);
+        let dest_tag = crate::buckets::bucket_tag(&handles[idx].name);
         // One retry: the note is a single small PUT and a transient 5xx must
         // not be what decides a publish. A second failure is a bucket that is
         // not taking writes, and no amount of looping in front of the client
@@ -2682,7 +2682,7 @@ async fn note_proxy_fill(
         // Note every peer, even a currently-ineligible one: the marker is the
         // durable record that `idx` still owes this fill, drained on its heal —
         // exactly the failure-path role notes play for a synchronous fan-out.
-        let dest_tag = crate::counters::bucket_tag(&dst.name);
+        let dest_tag = crate::buckets::bucket_tag(&dst.name);
         if let Err(error) = write_marker(src.storage.as_ref(), &dest_tag, pkg, filename).await {
             failures.push(format!("peer {idx}: {error:#}"));
         }
@@ -2913,7 +2913,7 @@ async fn write_marker(
 }
 
 struct ReplMarker {
-    /// The stable [`crate::counters::bucket_tag`] of the destination bucket this
+    /// The stable [`crate::buckets::bucket_tag`] of the destination bucket this
     /// note is owed to — never its position in the list, so a topology reorder or
     /// removal can neither orphan the note nor point it at the wrong bucket.
     dest_tag: String,
@@ -2923,7 +2923,7 @@ struct ReplMarker {
 }
 
 /// Parse `_repl/<dest-tag>/<pkg>/<file>!<nonce>`. The tag is
-/// [`crate::counters::bucket_tag`] output (charset `[A-Za-z0-9._-]`, never `/`),
+/// [`crate::buckets::bucket_tag`] output (charset `[A-Za-z0-9._-]`, never `/`),
 /// package names and filenames carry no `!`, and the nonce carries no `/`, so the
 /// split is unambiguous. Backfill sentinels (`_repl/<tag>/_backfill!<nonce>`) have
 /// only one path segment after the tag and so return `None` here — they are gate
@@ -2941,14 +2941,14 @@ fn parse_repl_marker(key: &str) -> Option<ReplMarker> {
     })
 }
 
-/// Resolve a destination [`crate::counters::bucket_tag`] back to its current
+/// Resolve a destination [`crate::buckets::bucket_tag`] back to its current
 /// position in the configured list. `None` means no configured bucket carries that
 /// tag any more — the destination was removed, so a note addressed to it can never
 /// be delivered.
 fn dest_index_for_tag(handles: &[crate::buckets::BucketHandle], dest_tag: &str) -> Option<usize> {
     handles
         .iter()
-        .position(|handle| crate::counters::bucket_tag(&handle.name) == dest_tag)
+        .position(|handle| crate::buckets::bucket_tag(&handle.name) == dest_tag)
 }
 
 /// Sweep markers from every configured source bucket on the fast worker tick.
@@ -3041,7 +3041,7 @@ pub async fn bucket_is_corpus_empty(storage: &dyn Storage) -> Result<bool> {
 }
 
 /// Whether this bucket holds any undrained `_repl/<dest-tag>/` note — a repair
-/// still owed *to* the bucket whose stable [`crate::counters::bucket_tag`] is
+/// still owed *to* the bucket whose stable [`crate::buckets::bucket_tag`] is
 /// `dest_tag`. The read-affinity worker checks every other bucket with this before
 /// it lets reads return to that bucket (its region bucket): an outstanding note
 /// means the destination is missing an acked file, so reads stay on the write
@@ -3055,7 +3055,7 @@ pub async fn has_undrained_repl_notes_for(storage: &dyn Storage, dest_tag: &str)
 
 /// Whether region bucket `region` is owed no undrained note by any peer — no real
 /// repair marker and no backfill sentinel under any peer's `_repl/<region-tag>/`.
-/// The destination is addressed by its stable [`crate::counters::bucket_tag`], so
+/// The destination is addressed by its stable [`crate::buckets::bucket_tag`], so
 /// the fence a peer holds still points at this bucket after any topology reorder.
 /// Conservative: an unreachable peer or any error reports `false`, so reads never
 /// return to a bucket that might still be missing corpus. Startup uses it before
@@ -3065,7 +3065,7 @@ pub async fn region_owed_no_notes(handles: &[crate::buckets::BucketHandle], regi
     let Some(region_handle) = handles.get(region) else {
         return true;
     };
-    let region_tag = crate::counters::bucket_tag(&region_handle.name);
+    let region_tag = crate::buckets::bucket_tag(&region_handle.name);
     for (index, handle) in handles.iter().enumerate() {
         if index == region {
             continue;
@@ -3100,7 +3100,7 @@ fn backfill_sentinel_prefix(dest_tag: &str) -> String {
 }
 
 /// Seed the backfill sentinel for a newly-added bucket on a surviving peer, keyed
-/// by the new bucket's stable [`crate::counters::bucket_tag`]. O(1): one empty
+/// by the new bucket's stable [`crate::buckets::bucket_tag`]. O(1): one empty
 /// create, never a corpus walk. `buckets migrate` calls this once per bucket the
 /// new topology adds, on every other reachable bucket, so the read-affinity gate
 /// holds whichever peer a node happens to consult. Keying on the tag rather than
@@ -3131,7 +3131,7 @@ async fn drain_backfill_sentinels(state: &AppState, drain: bool) -> Result<Vec<S
         // lingers as harmless dead bytes (never queried again — its tag names no
         // handle, so no gate ever LISTs it), not worth a self-cleaning sweep.
         for dest in handles {
-            let prefix = backfill_sentinel_prefix(&crate::counters::bucket_tag(&dest.name));
+            let prefix = backfill_sentinel_prefix(&crate::buckets::bucket_tag(&dest.name));
             match handle
                 .storage
                 .list_page(&prefix, None, REPL_SWEEP_PAGE)
@@ -6054,7 +6054,7 @@ mod tests {
         assert!(a
             .list_all(&format!(
                 "{REPL_PREFIX}{}/",
-                crate::counters::bucket_tag("b")
+                crate::buckets::bucket_tag("b")
             ))
             .await
             .unwrap()
@@ -6293,7 +6293,7 @@ mod tests {
         assert!(
             a.list_all(&format!(
                 "{REPL_PREFIX}{}/",
-                crate::counters::bucket_tag("b")
+                crate::buckets::bucket_tag("b")
             ))
             .await
             .unwrap()
@@ -6343,7 +6343,7 @@ mod tests {
         let owed = a
             .list_all(&format!(
                 "{REPL_PREFIX}{}/",
-                crate::counters::bucket_tag("b")
+                crate::buckets::bucket_tag("b")
             ))
             .await
             .unwrap()
@@ -6517,7 +6517,7 @@ mod tests {
     }
 
     /// F25: a backfill sentinel is keyed by the new bucket's stable
-    /// [`crate::counters::bucket_tag`], so the read-affinity fence follows that
+    /// [`crate::buckets::bucket_tag`], so the read-affinity fence follows that
     /// bucket across a topology reorder. The position-keyed predecessor seeded
     /// `_repl/<pos>/_backfill!` and orphaned the fence the moment a reorder shifted
     /// the bucket's index — fail-open, the dangerous direction: an un-caught-up
@@ -6531,7 +6531,7 @@ mod tests {
         let c = Arc::new(InMemStorage::default());
         // `c` is freshly added and empty; migrate fences it by seeding its
         // sentinel — keyed by c's tag — on every reachable peer.
-        let c_tag = crate::counters::bucket_tag("c");
+        let c_tag = crate::buckets::bucket_tag("c");
         seed_backfill_sentinel(a.as_ref(), &c_tag).await.unwrap();
         seed_backfill_sentinel(b.as_ref(), &c_tag).await.unwrap();
 
@@ -6573,8 +6573,8 @@ mod tests {
         let key = artifact_key("pkg", "pkg-1.whl");
         a.insert(&crate::origin::origin_key("pkg"), b"private".to_vec());
         a.insert(&key, b"body".to_vec());
-        let b_sentinel = backfill_sentinel_prefix(&crate::counters::bucket_tag("b"));
-        seed_backfill_sentinel(a.as_ref(), &crate::counters::bucket_tag("b"))
+        let b_sentinel = backfill_sentinel_prefix(&crate::buckets::bucket_tag("b"));
+        seed_backfill_sentinel(a.as_ref(), &crate::buckets::bucket_tag("b"))
             .await
             .unwrap();
         let state = two_bucket_state(a.clone(), b.clone());
@@ -6615,8 +6615,8 @@ mod tests {
         let mut sidecar = sc(&sha256_hex(b"body"), PRIVATE, Yanked::Flag(false), 0);
         sidecar.origin = None;
         a.insert(&sidecar_key(&key), serde_json::to_vec(&sidecar).unwrap());
-        let b_sentinel = backfill_sentinel_prefix(&crate::counters::bucket_tag("b"));
-        seed_backfill_sentinel(a.as_ref(), &crate::counters::bucket_tag("b"))
+        let b_sentinel = backfill_sentinel_prefix(&crate::buckets::bucket_tag("b"));
+        seed_backfill_sentinel(a.as_ref(), &crate::buckets::bucket_tag("b"))
             .await
             .unwrap();
         let state = two_bucket_state(a.clone(), b.clone());
@@ -6643,7 +6643,7 @@ mod tests {
         let fresh = Arc::new(InMemStorage::default());
         // A since-removed bucket left its sentinel behind on the peers, keyed by
         // ITS tag.
-        let gone_tag = crate::counters::bucket_tag("gone");
+        let gone_tag = crate::buckets::bucket_tag("gone");
         seed_backfill_sentinel(a.as_ref(), &gone_tag).await.unwrap();
         seed_backfill_sentinel(b.as_ref(), &gone_tag).await.unwrap();
 
@@ -6668,10 +6668,10 @@ mod tests {
     fn a_repair_note_routes_by_destination_tag_not_position() {
         let key = format!(
             "{REPL_PREFIX}{}/pkg/pkg-1.whl!nonce",
-            crate::counters::bucket_tag("c")
+            crate::buckets::bucket_tag("c")
         );
         let marker = parse_repl_marker(&key).expect("a repair note key parses");
-        assert_eq!(marker.dest_tag, crate::counters::bucket_tag("c"));
+        assert_eq!(marker.dest_tag, crate::buckets::bucket_tag("c"));
 
         let fresh = |name: &str| repl_handle(Arc::new(InMemStorage::default()), name);
         let original = vec![fresh("a"), fresh("b"), fresh("c")];

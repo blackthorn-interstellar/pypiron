@@ -998,7 +998,7 @@ _repl/<dest-tag>/<pkg>/<file>!<nonce>    # multi-bucket repair note, FAILURE-PAT
                                          #   convergence. A healthy fan-out writes none. <file> may be
                                          #   .origin or .project-status.json for package-level truth.
                                          #   <dest-tag> is the destination bucket's stable identity tag
-                                         #   (counters::bucket_tag of its configured name), NOT its list
+                                         #   (buckets::bucket_tag of its configured name), NOT its list
                                          #   position — so a topology reorder/removal can neither orphan
                                          #   the note nor point it at the wrong bucket. One bucket: never
                                          #   written. A note whose delivery fails for a non-availability

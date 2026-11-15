@@ -28,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::buckets::BucketHandle;
 use crate::layout::{DIRTY_PREFIX, PACKAGES_PREFIX};
 use crate::storage::Storage;
 
@@ -521,6 +522,83 @@ pub async fn restore_released_for_repurpose(
         original.as_str(),
         restored.owner
     )
+}
+
+/// Release `pkg`'s origin claim on every bucket, or on none: preflight all,
+/// then CAS each, rolling the completed ones back (newest first) if one fails.
+pub async fn release_everywhere(pkg: &str, buckets: &[BucketHandle]) -> Result<()> {
+    // Preflight every bucket before the first CAS. Without this, discovering an
+    // artifact or outage on bucket B after releasing A would create exactly the
+    // partial-origin window this maintenance command exists to avoid.
+    let mut targets = Vec::new();
+    let mut already_released = false;
+    for handle in buckets {
+        match releasable_for_repurpose(handle.storage.as_ref(), pkg)
+            .await
+            .with_context(|| format!("bucket '{}'", handle.name))?
+        {
+            Some(observed) if observed.state == OriginState::Unclaimed => already_released = true,
+            Some(observed) => targets.push((handle, observed)),
+            None => {}
+        }
+    }
+    // A re-run after an interrupted (or completed) release finishes the job:
+    // only buckets still claimed are released, and none left is success.
+    if targets.is_empty() {
+        if already_released {
+            eprintln!("origin claim for '{pkg}' is already released on every bucket");
+            return Ok(());
+        }
+        bail!("package '{pkg}' has no live origin claim to release");
+    }
+
+    let mut completed = Vec::new();
+    for (handle, observed) in targets {
+        let outcome = release_observed_for_repurpose(handle.storage.as_ref(), pkg, &observed).await;
+        match outcome {
+            Ok(Some(unclaimed)) => completed.push((handle, observed.state, unclaimed)),
+            Ok(None) => {
+                rollback_origin_releases(pkg, &completed).await?;
+                bail!("package '{pkg}' changed during origin release; no claims released");
+            }
+            Err(error) => {
+                rollback_origin_releases(pkg, &completed).await?;
+                return Err(error).context(format!(
+                    "release origin for '{pkg}' on bucket '{}'; earlier bucket releases were \
+                     rolled back",
+                    handle.name
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "released origin claim for '{pkg}' on {} bucket(s)",
+        completed.len()
+    );
+    Ok(())
+}
+
+async fn rollback_origin_releases(
+    pkg: &str,
+    completed: &[(&BucketHandle, OriginState, OriginObservation)],
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for (handle, original, unclaimed) in completed.iter().rev() {
+        if let Err(error) =
+            restore_released_for_repurpose(handle.storage.as_ref(), pkg, *original, unclaimed).await
+        {
+            failures.push(format!("bucket '{}': {error:#}", handle.name));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "origin release failed and rollback was incomplete ({}). Stop writes, then run \
+             `pypiron origin release {pkg}` again: it releases only the buckets still claimed",
+            failures.join("; ")
+        )
+    }
 }
 
 #[cfg(test)]

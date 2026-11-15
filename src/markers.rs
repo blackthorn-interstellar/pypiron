@@ -167,7 +167,7 @@ pub(crate) struct Intent {
     storage: Arc<dyn Storage>,
     nudge: Arc<tokio::sync::Notify>,
     pkg: String,
-    /// `None` once committed, or when a best-effort open could not write it.
+    /// `None` once committed.
     nonce: Option<String>,
 }
 
@@ -178,37 +178,45 @@ impl Intent {
         storage: &Arc<dyn Storage>,
         pkg: &str,
     ) -> Result<Self> {
-        let nonce = mark_intent(storage.as_ref(), pkg).await?;
-        Ok(Self::new(state, storage, pkg, Some(nonce)))
+        let (intent, written) = Self::declare(state, storage, pkg).await;
+        written.map(|()| intent)
     }
 
-    /// Declare the intent if the marker can be written; the commit then falls
-    /// back to a bare dirty marker.
+    /// Declare the intent if the marker can be written; the commit lands
+    /// either way, and without its intent is a bare dirty marker.
     pub(crate) async fn open_best_effort(
         state: &AppState,
         storage: &Arc<dyn Storage>,
         pkg: &str,
     ) -> Self {
-        let nonce = mark_intent(storage.as_ref(), pkg).await.ok();
-        Self::new(state, storage, pkg, nonce)
+        Self::declare(state, storage, pkg).await.0
     }
 
-    fn new(state: &AppState, storage: &Arc<dyn Storage>, pkg: &str, nonce: Option<String>) -> Self {
-        Self {
+    /// The guard exists before the intent write is awaited: a request cancelled
+    /// mid-PUT, or a PUT that fails after reaching the store, still gets paired.
+    async fn declare(
+        state: &AppState,
+        storage: &Arc<dyn Storage>,
+        pkg: &str,
+    ) -> (Self, Result<()>) {
+        let nonce = marker_nonce();
+        let intent = Self {
             storage: Arc::clone(storage),
             nudge: Arc::clone(&state.worker_nudge),
             pkg: pkg.to_string(),
-            nonce,
-        }
+            nonce: Some(nonce.clone()),
+        };
+        let written = mark_intent_with_nonce(storage.as_ref(), pkg, &nonce).await;
+        (intent, written)
     }
 
-    /// [`commit_marker`] for this intent. A failed write leaves the intent to go
-    /// stale and heal the package, as before.
+    /// [`commit_marker`] for this intent. The guard stays armed until the
+    /// commit lands, so a cancelled or failed write is retried from `Drop`.
     pub(crate) async fn commit(mut self) -> Result<()> {
-        match self.nonce.take() {
-            Some(nonce) => mark_commit(self.storage.as_ref(), &self.pkg, &nonce).await?,
-            None => mark_dirty(self.storage.as_ref(), &self.pkg).await?,
+        if let Some(nonce) = self.nonce.as_deref() {
+            mark_commit(self.storage.as_ref(), &self.pkg, nonce).await?;
         }
+        self.nonce = None;
         self.nudge.notify_one();
         Ok(())
     }

@@ -1003,7 +1003,7 @@ impl counters::ObjectStoreSelector for CounterStore {
         let handle = self.buckets.handles().get(pinned.index);
         Box::new(PinnedCounterStore {
             storage: pinned.storage.clone(),
-            bucket: counters::bucket_tag(handle.map_or("", |handle| handle.name.as_str())),
+            bucket: crate::buckets::bucket_tag(handle.map_or("", |handle| handle.name.as_str())),
         })
     }
 
@@ -1014,7 +1014,7 @@ impl counters::ObjectStoreSelector for CounterStore {
         self.buckets
             .handles()
             .iter()
-            .map(|handle| counters::bucket_tag(&handle.name))
+            .map(|handle| crate::buckets::bucket_tag(&handle.name))
             .collect()
     }
 
@@ -1056,7 +1056,7 @@ impl PinnedCounterStore {
     fn new(handle: &crate::buckets::BucketHandle) -> Self {
         Self {
             storage: handle.storage.clone(),
-            bucket: counters::bucket_tag(&handle.name),
+            bucket: crate::buckets::bucket_tag(&handle.name),
         }
     }
 }
@@ -1570,26 +1570,13 @@ async fn run_serve(
     // Fail closed on a storage format newer than this binary writes BEFORE the
     // topology stamp is parsed: an older binary must refuse a newer tree rather
     // than front-run a topology error against a layout it cannot read. Same
-    // handles, same availability classifier; runs single-bucket too (topology
-    // no-ops there, the format gate does not). Fold the internal control-I/O bound
-    // in like topology, so a bucket too slow to answer is skipped as an outage
-    // rather than refused — multi-bucket startup must survive that.
-    let format_availability = |_: usize, error: &anyhow::Error| {
-        bucket_health::classify(observed_storage::signal_for_error(error))
-            == bucket_health::SignalClass::AvailabilityFailure
-    };
-    let format_skipped = crate::format::verify_format(buckets.handles(), |index, error| {
-        crate::buckets::topology_error_is_availability(index, error, &format_availability)
-    })
-    .await?;
+    // handles, same outage rule; runs single-bucket too (topology no-ops
+    // there, the format gate does not). A bucket too slow to answer is skipped
+    // as an outage rather than refused — multi-bucket startup must survive that.
+    let format_skipped = crate::format::verify_format(buckets.handles(), true).await?;
     // Fail closed on a mismatched bucket topology before serving a byte (no-op
     // unless more than one bucket is configured).
-    let topology = buckets
-        .verify_topology_with(|_, error| {
-            bucket_health::classify(observed_storage::signal_for_error(error))
-                == bucket_health::SignalClass::AvailabilityFailure
-        })
-        .await?;
+    let topology = buckets.verify_topology().await?;
     if let Some(health) = &bucket_health {
         for index in topology
             .verified_indices

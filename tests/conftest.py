@@ -2171,7 +2171,7 @@ def bucket_repl_tag(identity: str) -> str:
     replication keyspace — backfill sentinels and repair notes alike — is keyed by
     a bucket's stable identity, not its position in the list, so a topology reorder
     or removal can neither orphan a fence nor point a note at the wrong bucket.
-    Mirrors `counters::bucket_tag`: everything outside `[A-Za-z0-9._-]` folds to
+    Mirrors `buckets::bucket_tag`: everything outside `[A-Za-z0-9._-]` folds to
     `-`, and an empty identity (the single-bucket default) becomes `local`."""
     tag = re.sub(r"[^A-Za-z0-9._-]", "-", identity)
     return tag or "local"

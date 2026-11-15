@@ -13,7 +13,7 @@
 use anyhow::{bail, Context as _, Result};
 use tracing::warn;
 
-use crate::buckets::{bounded_topology_io, BucketHandle};
+use crate::buckets::{bounded_topology_io, is_outage, BucketHandle};
 use crate::storage::{conditional_writes_enforced, Storage};
 
 /// Storage key of the format stamp. Absent means format 1 — a permanent rule,
@@ -39,34 +39,27 @@ pub struct FormatStamp {
 /// Fail closed before serving or writing when any reachable bucket is stamped
 /// with a storage format newer than this binary writes, or carries a corrupt
 /// stamp. An absent stamp is the valid format-1 state and clears the bucket. A
-/// GET the classifier calls an availability failure skips that bucket with a
+/// GET that fails as an outage skips that bucket (when tolerated) with a
 /// warning, so a multi-bucket fleet still starts on its reachable buckets during
 /// the outage multi-bucket exists for; every other GET error fails closed.
 ///
-/// The classifier is applied verbatim — the internal control-I/O bound is NOT
-/// folded in here. Serve wraps its classifier with
-/// [`topology_error_is_availability`](crate::buckets::topology_error_is_availability)
-/// so a bucket too slow to answer that bound is skipped like any other outage.
-/// `build_for_write` (rebuild-index) passes a classifier that never skips, so
-/// ANY unverifiable bucket — a real GET error or a hang past that bound —
-/// refuses rather than being written blind; `build_all_for_write` folds the
-/// bound in and skips like serve, because its ops defer an unreachable
-/// member's writes under the same bound (see its doc in src/storage.rs).
+/// `tolerate_outage` is the whole policy. Serve and `build_all_for_write` pass
+/// `true`: a bucket that is away ([`is_outage`]: an availability failure, or
+/// too slow for the control-I/O bound) is skipped, because their writes to it
+/// are deferred under the same rule. `build_for_write` (rebuild-index) passes
+/// `false`, so ANY unverifiable bucket refuses rather than being written blind.
 ///
 /// If every bucket was skipped and none cleared, refuse: a startup that verified
 /// no bucket must not bind, mirroring the topology check's no-reachable-bucket
 /// bail (src/buckets.rs).
 ///
 /// Returns the indices of the buckets that were availability-skipped (the same
-/// shape [`verify_topology_with`](crate::buckets::BucketSet::verify_topology_with)
+/// shape [`verify_topology`](crate::buckets::BucketSet::verify_topology)
 /// reports its unreachable indices), so the caller can mark them unhealthy and
 /// re-gate them when they recover — a skipped bucket has NOT cleared the format
 /// gate and must not be selected until it does.
-pub async fn verify_format<F>(handles: &[BucketHandle], is_availability: F) -> Result<Vec<usize>>
-where
-    F: Fn(usize, &anyhow::Error) -> bool,
-{
-    gate(handles, is_availability, true).await
+pub async fn verify_format(handles: &[BucketHandle], tolerate_outage: bool) -> Result<Vec<usize>> {
+    gate(handles, tolerate_outage, true).await
 }
 
 /// [`verify_format`] without the conditional-write probe, for re-gating a
@@ -74,23 +67,20 @@ where
 /// bucket-health bound, which six round-trips to a distant bucket would never
 /// meet. Whether a store enforces preconditions does not change while it is
 /// away; startup is where it is probed.
-pub async fn reverify_format<F>(handles: &[BucketHandle], is_availability: F) -> Result<Vec<usize>>
-where
-    F: Fn(usize, &anyhow::Error) -> bool,
-{
-    gate(handles, is_availability, false).await
+pub async fn reverify_format(
+    handles: &[BucketHandle],
+    tolerate_outage: bool,
+) -> Result<Vec<usize>> {
+    gate(handles, tolerate_outage, false).await
 }
 
-async fn gate<F>(handles: &[BucketHandle], is_availability: F, probe: bool) -> Result<Vec<usize>>
-where
-    F: Fn(usize, &anyhow::Error) -> bool,
-{
+async fn gate(handles: &[BucketHandle], tolerate_outage: bool, probe: bool) -> Result<Vec<usize>> {
     let mut cleared = 0usize;
     let mut skipped: Vec<usize> = Vec::new();
     for (index, handle) in handles.iter().enumerate() {
         let stamp = match read_stamp(handle.storage.as_ref()).await {
             Ok(stamp) => stamp,
-            Err(error) if is_availability(index, &error) => {
+            Err(error) if tolerate_outage && is_outage(&error) => {
                 warn!(bucket=%handle.name, error=%error, "bucket unavailable during storage-format check; skipping");
                 skipped.push(index);
                 continue;
@@ -146,7 +136,7 @@ where
                      not write to this store",
                     handle.name
                 ),
-                Err(error) if is_availability(index, &error) => {
+                Err(error) if tolerate_outage && is_outage(&error) => {
                     warn!(bucket=%handle.name, error=%error, "bucket unavailable during conditional-write probe; skipping");
                     skipped.push(index);
                     continue;
@@ -162,7 +152,7 @@ where
     }
     // A startup that skipped every bucket verified no format at all; single-bucket
     // serve would then bind blind (topology no-ops there). Refuse, mirroring
-    // verify_topology_with's no-reachable-bucket bail. Headless writers skip
+    // verify_topology's no-reachable-bucket bail. Headless writers skip
     // nothing, so this never fires for them.
     if !handles.is_empty() && cleared == 0 {
         bail!("cannot verify storage format: no configured bucket is reachable at startup");
@@ -201,7 +191,7 @@ mod tests {
         // verified — a GET error or a control-I/O timeout — refuses. (The strict
         // classifier never skips, so the returned skipped-index list is always
         // empty here; drop it.)
-        verify_format(handles, |_, _| false).await.map(drop)
+        verify_format(handles, false).await.map(drop)
     }
 
     #[test]
@@ -284,14 +274,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn availability_skip_survives_with_a_reachable_sibling() {
-        // The warn-skip arm: a GET failure the classifier calls availability is
+        // The warn-skip arm: a bucket too slow for the control-I/O bound is
         // skipped, and a reachable sibling (absent stamp) clears startup. The
         // skipped bucket's index is reported so the caller can re-gate it on
         // recovery.
         let hung = Arc::new(InMemStorage::default());
-        hung.fail_next_get();
+        hung.set_get_delay(std::time::Duration::from_secs(60));
         let healthy = Arc::new(InMemStorage::default());
         let handles = vec![
             BucketHandle {
@@ -303,17 +293,17 @@ mod tests {
                 name: "tin".to_string(),
             },
         ];
-        let skipped = verify_format(&handles, |_, _| true).await.unwrap();
+        let skipped = verify_format(&handles, true).await.unwrap();
         assert_eq!(skipped, vec![0]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_bucket_skipped_refuses_rather_than_bind_blind() {
-        // If the classifier skips the only bucket, nothing cleared: refuse so a
+        // If the only bucket is skipped as an outage, nothing cleared: refuse so a
         // single-bucket serve never binds having verified no format.
         let storage = Arc::new(InMemStorage::default());
-        storage.fail_next_get();
-        let error = verify_format(&handle(&storage), |_, _| true)
+        storage.set_get_delay(std::time::Duration::from_secs(60));
+        let error = verify_format(&handle(&storage), true)
             .await
             .unwrap_err()
             .to_string();

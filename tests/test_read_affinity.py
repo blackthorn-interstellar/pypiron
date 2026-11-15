@@ -900,7 +900,7 @@ def test_a_short_read_return_window_is_warned_about_at_startup(
     """A return window no longer than one health cycle lets a recovered region
     bucket take reads back on a check that is already a cycle old. The cost is
     bounded — a missed file is read through from the write bucket — so startup
-    says so and boots. Both sides: 2 s over two buckets is under the 5 s floor and
+    says so and boots. Both sides: 2 s over two buckets is under the 6 s floor and
     warns; 600 s clears it and says nothing, with the read-affinity lines proving
     the node really did configure region reads. Servers run one at a time so the
     two nodes never share the topology."""
@@ -914,10 +914,10 @@ def test_a_short_read_return_window_is_warned_about_at_startup(
     )
     try:
         log = next(short_gen)["log_path"].read_text()
-        assert "read affinity: --bucket-return-healthy-secs 2 is at or below the 5s" in log, (
+        assert "read affinity: --bucket-return-healthy-secs 2 is at or below the 6s" in log, (
             f"no startup warning for a below-floor return window:\n{log}"
         )
-        assert "Raise --bucket-return-healthy-secs above 5" in log, "the warning states no remedy"
+        assert "Raise --bucket-return-healthy-secs above 6" in log, "the warning states no remedy"
     finally:
         short_gen.close()
 

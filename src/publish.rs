@@ -16,7 +16,7 @@ use axum::{
 };
 use futures::StreamExt as _;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::app::{internal, AppState, PACKAGES_PREFIX, SIMPLE_PREFIX};
 use crate::auth::require_admin;
@@ -1386,6 +1386,19 @@ async fn wait_for_index_visibility(
     pkg: &str,
     filename: &str,
 ) {
+    // A stored file the listing rules hide never appears: an excluded release
+    // is scrubbed from the index, a quarantined project lists no files.
+    let hidden = state
+        .denylist
+        .as_ref()
+        .is_some_and(|d| d.file_denied(pkg, filename))
+        || crate::status::read_status(storage, pkg)
+            .await
+            .is_ok_and(|doc| doc.status.blocks_downloads());
+    if hidden {
+        info!(%pkg, %filename, "wait-on-upload: file is stored but not listed (excluded or quarantined); not waiting");
+        return;
+    }
     let key = format!("{SIMPLE_PREFIX}{pkg}/index.json");
     let deadline = std::time::Instant::now() + state.wait_on_upload_timeout;
     while std::time::Instant::now() < deadline {

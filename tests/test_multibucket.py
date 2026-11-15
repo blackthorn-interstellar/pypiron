@@ -3337,7 +3337,7 @@ def test_a_failover_onto_a_lagging_bucket_does_not_fork_the_chain(
 def _counter_bucket_tag(bucket: str) -> str:
     """The identifier pypiron stamps into a counter rollup's filename for the
     bucket whose segments it summed — the configured `s3://<name>` identity with
-    everything outside `[A-Za-z0-9._-]` folded to `-` (see `counters::bucket_tag`)."""
+    everything outside `[A-Za-z0-9._-]` folded to `-` (see `buckets::bucket_tag`)."""
     return re.sub(r"[^A-Za-z0-9._-]", "-", f"s3://{bucket}")
 
 

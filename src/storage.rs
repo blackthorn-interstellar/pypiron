@@ -406,7 +406,7 @@ impl StorageArgs {
             storage: storage.clone(),
             name,
         }];
-        crate::format::verify_format(&handles, |_, _| false).await?;
+        crate::format::verify_format(&handles, false).await?;
         Ok(storage)
     }
 
@@ -415,8 +415,7 @@ impl StorageArgs {
     /// mutates the whole fleet (`buckets migrate`, `origin release`).
     ///
     /// Unlike [`build_for_write`](Self::build_for_write), this skips an
-    /// availability failure (serve's classifier, control-I/O bound folded
-    /// in) rather than refusing: these ops are designed to defer an unreachable
+    /// outage (the same rule serve uses) rather than refusing: these ops are designed to defer an unreachable
     /// member, and they defer its WRITES under the same bound, so a hung member is
     /// never verified-skipped here yet written blind there. `buckets migrate`
     /// partial-migrates and repairs the missed member on a later startup;
@@ -431,14 +430,7 @@ impl StorageArgs {
             .zip(self.bucket_names())
             .map(|(storage, name)| crate::buckets::BucketHandle { storage, name })
             .collect();
-        let availability = |_: usize, error: &anyhow::Error| {
-            crate::bucket_health::classify(crate::observed_storage::signal_for_error(error))
-                == crate::bucket_health::SignalClass::AvailabilityFailure
-        };
-        crate::format::verify_format(&handles, |index, error| {
-            crate::buckets::topology_error_is_availability(index, error, &availability)
-        })
-        .await?;
+        crate::format::verify_format(&handles, true).await?;
         Ok(storages)
     }
 

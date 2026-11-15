@@ -1695,8 +1695,10 @@ mod tests {
 /// actually reachable, and how many `_repl/` repair notes the region bucket is
 /// owed — and mirrors two contracts that connect the two: the startup sequence
 /// in `src/app.rs` that decides where the read pin is seeded, and the worker
-/// cycle in `src/worker.rs` that maintains it. Every mirrored behavior cites the
-/// lines it copies, so drift is auditable by reading them side by side.
+/// cycle in `src/worker.rs` that maintains it. Every mirrored behavior names the
+/// function it copies (never a line number, which rots), so drift is auditable
+/// by reading them side by side; the cycle's time bound is not copied at all but
+/// imported from the worker.
 ///
 /// Fidelity is what makes a violation mean anything, and two rules do the work:
 /// every run starts from a state the real startup can produce, and simulated
@@ -1719,19 +1721,19 @@ mod conformance_walk {
     use std::fmt::Write as _;
 
     /// Worker loop period: `sleep(state.worker_interval)` at the foot of the
-    /// loop (src/worker.rs:222-226), whose flag defaults to 1 s (src/cli.rs:805).
+    /// loop (src/worker.rs), whose flag defaults to 1 s (src/cli.rs).
     const TICK: Duration = Duration::from_secs(1);
 
-    /// `BUCKET_HEALTH_IO_TIMEOUT` (src/worker.rs:65). Every piece of I/O a cycle
-    /// does is bounded by it, which is what bounds the cycle.
-    const IO_TIMEOUT: Duration = Duration::from_secs(1);
+    /// Every piece of I/O a cycle does is bounded by it, which is what bounds
+    /// the cycle. The worker's own constant, not a copy.
+    const IO_TIMEOUT: Duration = crate::worker::BUCKET_HEALTH_IO_TIMEOUT;
 
-    /// Read-return window. The real flag defaults to 300 s (src/cli.rs:816-821)
+    /// Read-return window. The real flag defaults to 300 s (src/cli.rs)
     /// against a cycle that spans a handful of seconds; what matters to this
     /// walk is only that the window is LONGER than a worst-case cycle, because
     /// that is what makes it impossible for a region bucket to fail, recover and
     /// re-earn the full window inside a single cycle. 10 s clears the widest
-    /// topology here (3 buckets, 7 s) by the narrowest margin that still does —
+    /// topology here (3 buckets, 9 s) by the narrowest margin that still does —
     /// far more adversarial than the shipped 40x ratio, and still sound.
     ///
     /// An operator can configure a window the walk therefore does not model: one
@@ -1749,16 +1751,11 @@ mod conformance_walk {
     const QUIET_TICKS: usize = 14;
 
     /// The longest wall clock one worker cycle can span, and therefore the
-    /// longest stretch of request traffic that can land inside one. A cycle
-    /// serially awaits: one probe per bucket (src/worker.rs:148-190), the
-    /// caught-up LIST against each peer (src/worker.rs:398-425), and topology
-    /// verification for each recovered bucket (src/worker.rs:289-331) — every
-    /// one of them bounded by `IO_TIMEOUT`. Capping simulated intra-cycle time
-    /// at that bound is what keeps the walk from inventing schedules the worker
-    /// cannot produce.
-    fn worst_case_cycle_span(bucket_count: usize) -> Duration {
-        IO_TIMEOUT * (2 * bucket_count as u32 + 1)
-    }
+    /// longest stretch of request traffic that can land inside one: the bound
+    /// the worker itself computes its startup warning from. Capping simulated
+    /// intra-cycle time at it is what keeps the walk from inventing schedules
+    /// the worker cannot produce.
+    use crate::worker::worst_case_cycle_span;
 
     /// SplitMix64. Inlined rather than taking a `rand` dev-dependency for ten
     /// lines of arithmetic; the constants are the reference ones, so a seed
@@ -1794,7 +1791,7 @@ mod conformance_walk {
         Mismatch { bucket: usize },
         /// One data-plane observation, reporting ground truth — what
         /// `ObservedStorage` feeds `health.observe` from real request and worker
-        /// I/O (src/observed_storage.rs:55-61). `after_ms` is the wall clock it
+        /// I/O (src/observed_storage.rs). `after_ms` is the wall clock it
         /// lands at, because `HealthController::observe` stamps `Instant::now()`;
         /// the walk clamps it so a cycle never spans more than
         /// [`worst_case_cycle_span`].
@@ -1808,10 +1805,10 @@ mod conformance_walk {
         /// Idle-cadence cycles: `secs` worker cycles that maintain selection
         /// without probing. Probing is traffic-gated; maintenance is not, so
         /// time never passes in this system without maintenance running
-        /// (src/worker.rs:216-222). This is how return windows elapse.
+        /// (src/worker.rs). This is how return windows elapse.
         Advance { secs: u64 },
         /// An upload fans out. A peer that is not eligible is skipped and owed
-        /// a durable `_repl/` note before the ack (src/replicate.rs:2136,
+        /// a durable `_repl/` note before the ack (src/replicate.rs,
         /// :2172-2176).
         Upload,
         /// One sweep pass drains a note. The walk may withhold drains for as
@@ -1821,7 +1818,7 @@ mod conformance_walk {
 
     /// What lands between a worker cycle's caught-up determination and the gate
     /// evaluation that consumes it. `region_bucket_caught_up` LISTs each peer in
-    /// sequence, every one bounded by `IO_TIMEOUT` (src/worker.rs:398-425), so
+    /// sequence, every one bounded by `IO_TIMEOUT` (src/worker.rs), so
     /// ordinary request-path observations and fan-outs interleave there by
     /// construction and the verdict is already up to a cycle old when it is
     /// used. That staleness is inherent to the design, not a defect; the walk
@@ -1861,7 +1858,7 @@ mod conformance_walk {
         /// Reachability as the startup topology report captured it, BEFORE the
         /// boot flap below could move it. The pin-seeding decision reads this
         /// snapshot rather than live health, because startup's does too
-        /// (`topology.unreachable_indices`, src/app.rs:1194).
+        /// (`topology.unreachable_indices`, src/app.rs).
         boot_up: Vec<bool>,
         /// Outstanding `_repl/` repair notes the region bucket is owed, by id.
         /// Ground truth for the worker's caught-up determination.
@@ -1880,11 +1877,11 @@ mod conformance_walk {
         /// costs a fall-through, not a wrong answer.
         admitted_at: u64,
         /// Whether the node maintains a DISTINCT read pin at all. Until this is
-        /// set, `BucketSet::read_pin` aliases the write pin (src/buckets.rs:247-256),
+        /// set, `BucketSet::read_pin` aliases the write pin (src/buckets.rs),
         /// so the controller's `applied_read_selected` is a belief, not what is
         /// served. Startup only activates it when the region bucket is converged
-        /// (`seed_read_pin`, src/app.rs:1199-1200); otherwise the first
-        /// `switch_read` the worker applies does (src/worker.rs:362-363).
+        /// (`seed_read_pin`, src/app.rs); otherwise the first
+        /// `switch_read` the worker applies does (src/worker.rs).
         read_active: bool,
         now: Instant,
         /// Simulated time spent inside the current worker cycle, reset by every
@@ -1939,10 +1936,10 @@ mod conformance_walk {
             let now = Instant::now();
 
             // Which buckets startup could reach. An unreachable one lands in
-            // `topology.unreachable_indices` (src/buckets.rs:446-522).
+            // `topology.unreachable_indices` (src/buckets.rs).
             let up: Vec<bool> = (0..bucket_count).map(|_| rng.below(8) != 0).collect();
             // A region bucket that is behind at boot: `region_owed_no_notes`
-            // reads these and refuses the pin (src/app.rs:1195-1196).
+            // reads these and refuses the pin (src/app.rs).
             let boot_notes = if rng.below(3) == 0 {
                 1 + rng.below(3)
             } else {
@@ -1971,8 +1968,8 @@ mod conformance_walk {
             };
 
             // 1. Storages are wrapped in `ObservedStorage` BEFORE any I/O
-            //    (src/app.rs:1083-1093), so `verify_format` and
-            //    `verify_topology_with` (src/app.rs:1111-1124) report every call
+            //    (src/app.rs), so `verify_format` and
+            //    `verify_topology` (src/app.rs) report every call
             //    they make. A reachable bucket is therefore observed Success —
             //    which takes it Unknown -> Healthy and raises its topology stamp.
             for index in 0..bucket_count {
@@ -1981,7 +1978,7 @@ mod conformance_walk {
                 }
             }
             // 2. Startup acknowledges every stamp it just raised, for the
-            //    verified and stamped buckets alike (src/app.rs:1126-1130). This
+            //    verified and stamped buckets alike (src/app.rs). This
             //    is the step whose absence invents a boot-time topology block.
             for index in 0..bucket_count {
                 if walk.up[index] {
@@ -1990,7 +1987,7 @@ mod conformance_walk {
             }
             // 3. A confirmed-unreachable bucket is collapsed straight through
             //    the leave threshold rather than waiting out hysteresis
-            //    (src/app.rs:1132-1137).
+            //    (src/app.rs).
             for index in 0..bucket_count {
                 if !walk.up[index] {
                     for _ in 0..leave_after_failures {
@@ -2000,20 +1997,20 @@ mod conformance_walk {
                     }
                 }
             }
-            // 4. One tick applies the resulting write selection (src/app.rs:1139-1148).
+            // 4. One tick applies the resulting write selection (src/app.rs).
             let initial = walk.controller.worker_tick_at(walk.now, false);
             if let Some(change) = initial.selection_change {
                 walk.controller.apply_selection(change.to, || ());
             }
 
             // 5. Between that tick and the pin seeding, startup runs
-            //    `build_copy_matrix` (src/app.rs:1167) and `node_region::detect`
-            //    (src/app.rs:1178) — both awaits, the first doing per-pair I/O.
+            //    `build_copy_matrix` (src/app.rs) and `node_region::detect`
+            //    (src/app.rs) — both awaits, the first doing per-pair I/O.
             //    Almost none of that I/O is observed: `verify_copy_cell`
-            //    (src/buckets.rs:890-910) drives `server_side_copy` and
+            //    (src/buckets.rs) drives `server_side_copy` and
             //    `stored_size`, which `ObservedStorage` forwards unobserved, and
             //    the ONE observed op per cell is the `delete_keys` cleanup at
-            //    src/buckets.rs:901. The region bucket is a copy DESTINATION once
+            //    src/buckets.rs. The region bucket is a copy DESTINATION once
             //    per other reachable bucket, so this window can supply it at most
             //    `reachable - 1` availability failures — not an unbounded budget.
             //    That bound is the whole point: a region bucket only reaches
@@ -2032,7 +2029,7 @@ mod conformance_walk {
                 // `Unhealthy -> Healthy` transition, so it raises a fresh
                 // topology stamp — and the boot ack loop in step 2 has already
                 // run, so nothing re-acks it until the worker's first cycle
-                // (src/worker.rs:308). The pin is then seeded onto a bucket that
+                // (src/worker.rs). The pin is then seeded onto a bucket that
                 // is Healthy but topology-blocked.
                 flap_healed = walk.rng.below(2) == 0;
                 if flap_healed {
@@ -2041,9 +2038,9 @@ mod conformance_walk {
                 }
             }
 
-            // 6. Seed the read pin exactly as src/app.rs:1191-1198 does.
+            // 6. Seed the read pin exactly as src/app.rs does.
             //    `reachable` comes from the topology report; `converged` is
-            //    `region_owed_no_notes` (src/replicate.rs:2570-2584), which is
+            //    `region_owed_no_notes` (src/replicate.rs), which is
             //    conservative in a way that matters enormously here: it LISTs
             //    every peer, and ANY peer that errors or is unreachable makes it
             //    return false. So a node whose write home is down at boot is
@@ -2090,7 +2087,7 @@ mod conformance_walk {
 
         /// The reachability the topology report captured, which the pin-seeding
         /// decision reads — deliberately NOT live health, because startup's is
-        /// not either (src/app.rs:1194 reads `topology.unreachable_indices`).
+        /// not either (src/app.rs reads `topology.unreachable_indices`).
         fn up_at_boot(&self, index: usize) -> bool {
             self.boot_up.get(index).copied().unwrap_or(true)
         }
@@ -2110,7 +2107,7 @@ mod conformance_walk {
 
         /// Whether background replication may touch a bucket — the exact
         /// predicate the fan-out consults before it decides to copy or to owe a
-        /// note (`replicate::bucket_eligible`, src/replicate.rs:93-98).
+        /// note (`replicate::bucket_eligible`, src/replicate.rs).
         fn eligible(&self, index: usize) -> bool {
             self.controller.bucket_eligible(index).unwrap_or(false)
         }
@@ -2143,7 +2140,7 @@ mod conformance_walk {
                 Step::Upload => self.upload(),
                 Step::Drain => {
                     // The sweep only runs against eligible buckets
-                    // (src/replicate.rs:2490). Oldest first, like a paged sweep.
+                    // (src/replicate.rs). Oldest first, like a paged sweep.
                     if !self.notes.is_empty() && self.eligible(self.region) {
                         self.notes.remove(0);
                     }
@@ -2185,7 +2182,7 @@ mod conformance_walk {
         ///
         /// The other producer of notes is deliberately NOT modelled: a copy that
         /// is attempted and fails — the grace deadline or a `Deferred` merge
-        /// verdict (src/replicate.rs:2143-2158) — writes a note with no health
+        /// verdict (src/replicate.rs) — writes a note with no health
         /// observation behind it, so the region bucket can owe one while health
         /// still reads it as fine. Two reasons it stays out. It is bounded: the
         /// next caught-up LIST sees the note, so the exposure is under one worker
@@ -2214,13 +2211,13 @@ mod conformance_walk {
         }
 
         /// One worker loop iteration: sleep, probe every bucket if the cadence
-        /// calls for it, then maintain selection (src/worker.rs:203-227). Only
+        /// calls for it, then maintain selection (src/worker.rs). Only
         /// the probe is traffic-gated; the maintenance below runs every cycle,
         /// which is why wall-clock time cannot pass here without it.
         fn worker_cycle(&mut self, probe: bool, racing: Option<Racing>, after_snapshot: bool) {
             self.now += TICK;
             self.cycle_elapsed = Duration::ZERO;
-            // `probe_buckets` (src/worker.rs:148, called at :219).
+            // `probe_buckets` (src/worker.rs).
             if probe {
                 for bucket in 0..self.bucket_count {
                     self.observe(bucket);
@@ -2229,7 +2226,7 @@ mod conformance_walk {
             self.maintain_bucket_selection(racing, after_snapshot);
         }
 
-        /// `worker::maintain_bucket_selection` (src/worker.rs:261-375), step for
+        /// `worker::maintain_bucket_selection` (src/worker.rs), step for
         /// step. The one-cycle lag between what the controller wants and what the
         /// worker has applied is a property of this ordering, not a simulation
         /// of one: `read_return_pending` reads the *applied* pin, and the acks
@@ -2261,6 +2258,9 @@ mod conformance_walk {
             // A recovered bucket's topology stamp is verified before anything
             // may select it; an unreachable one blocks this cycle's switch and
             // feeds back an availability failure, a mismatched one just blocks.
+            // The storage-format re-check that follows a passed topology check
+            // has the same two outcomes (pass, or block this cycle), so it adds
+            // no state here — only time, which `worst_case_cycle_span` counts.
             let mut selection_blocked = HashSet::new();
             for index in &snapshot.topology_revalidation {
                 if !self.up[*index] {
@@ -2357,7 +2357,7 @@ mod conformance_walk {
             let applied_write = state.applied_selected;
             // What is actually SERVED, which is the only thing an oracle about
             // serving may look at: the distinct read pin if the node has one,
-            // otherwise the write pin it aliases (src/buckets.rs:247-256).
+            // otherwise the write pin it aliases (src/buckets.rs).
             let applied_read = if self.read_active {
                 state.applied_read_selected
             } else {

@@ -123,9 +123,12 @@ fn marker_tokens(marker: &str) -> Vec<&str> {
     tokens
 }
 
+/// A quoted token's contents. An unterminated quote runs to the end of the
+/// marker and is read as closed there.
 fn unquote(token: &str) -> Option<&str> {
-    (token.len() >= 2 && (token.starts_with('"') || token.starts_with('\'')))
-        .then(|| &token[1..token.len() - 1])
+    let quote = token.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = &token[1..];
+    Some(inner.strip_suffix(quote).unwrap_or(inner))
 }
 
 /// The extras an environment marker names with `extra == "…"` (either way
@@ -644,6 +647,34 @@ mod tests {
             name: name.to_string(),
             specifiers: specifiers.map(|s| VersionSpecifiers::from_str(s).unwrap()),
         }
+    }
+
+    /// Requires-Dist is uploader- and upstream-controlled: every short string
+    /// over the characters the marker tokenizer branches on must parse without
+    /// panicking (an unterminated quote ending in a multi-byte char once did).
+    #[test]
+    fn hostile_markers_never_panic() {
+        let targets = Targets {
+            platforms: Some(PLATFORMS.iter().collect()),
+            python_floor: Version::from_str("3.9").ok(),
+        };
+        let alphabet = ["\"", "'", "é", " ", "=", "<", "(", ")", "a", "extra"];
+        let mut marker = String::new();
+        for len in 0..=5u32 {
+            for mut n in 0..alphabet.len().pow(len) {
+                marker.clear();
+                for _ in 0..len {
+                    marker.push_str(alphabet[n % alphabet.len()]);
+                    n /= alphabet.len();
+                }
+                let _ = parse_requirement(&format!("x; {marker}"));
+                let _ = targets.admits(&marker);
+            }
+        }
+        assert_eq!(
+            parse_requirement("x; extra == \"é").map(|r| r.only_for),
+            Some(vec!["é".to_string()])
+        );
     }
 
     #[test]

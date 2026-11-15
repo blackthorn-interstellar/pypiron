@@ -354,24 +354,24 @@ impl AdvisoryState {
     }
 
     /// Whether a settled vulnerability advisory names `(name_norm, version)` as
-    /// its fix, across the baseline (minus ids the probe superseded) ∪ the fix
-    /// overlay. Such a release may skip the rolling cooldown.
+    /// its fix and was last changed no earlier than the file's `uploaded` time,
+    /// across the baseline (minus ids the probe superseded) ∪ the fix overlay.
+    /// Such a file may skip the rolling cooldown.
     pub fn security_fix(
         &self,
         name_norm: &str,
         version: &str,
+        uploaded: OffsetDateTime,
         now: OffsetDateTime,
         settle: time::Duration,
     ) -> bool {
-        let baseline = self.db.as_ref().is_some_and(|db| {
-            fix_hit(db.fixes(), name_norm, version, now, settle, |id| {
-                self.fix_superseded.contains(id)
-            })
-        });
-        baseline
-            || fix_hit(&self.fix_overlay, name_norm, version, now, settle, |_| {
-                false
-            })
+        let hit = |fixes, skip: &dyn Fn(&str) -> bool| {
+            fix_hit(fixes, name_norm, version, uploaded, now, settle, skip)
+        };
+        self.db
+            .as_ref()
+            .is_some_and(|db| hit(db.fixes(), &|id| self.fix_superseded.contains(id)))
+            || hit(&self.fix_overlay, &|_| false)
     }
 
     /// Whether anything can block yet: a loaded baseline, or a non-empty probe
@@ -2641,7 +2641,8 @@ mod tests {
         }));
         let now = OffsetDateTime::now_utc();
         let settle = time::Duration::hours(1);
-        assert!(AdvisoryState::read(&slot).security_fix("certlib", "2.0", now, settle));
+        let up = OffsetDateTime::UNIX_EPOCH;
+        assert!(AdvisoryState::read(&slot).security_fix("certlib", "2.0", up, now, settle));
 
         // An edit restarts the settle hour: the baseline copy stops counting
         // and the overlay's fresh copy hasn't settled yet.
@@ -2660,10 +2661,10 @@ mod tests {
             },
         );
         let state = AdvisoryState::read(&slot);
-        assert!(!state.security_fix("certlib", "2.0", now, settle));
-        assert!(state.security_fix("certlib", "2.0", now + settle, settle));
+        assert!(!state.security_fix("certlib", "2.0", up, now, settle));
+        assert!(state.security_fix("certlib", "2.0", up, now + settle, settle));
         // The settle period is the operator's: zero trusts the edit at once.
-        assert!(state.security_fix("certlib", "2.0", now, time::Duration::ZERO));
+        assert!(state.security_fix("certlib", "2.0", up, now, time::Duration::ZERO));
 
         // A withdrawal removes it outright.
         adv["withdrawn"] = adv["modified"].clone();
@@ -2678,7 +2679,7 @@ mod tests {
             },
         );
         let later = now + settle;
-        assert!(!AdvisoryState::read(&slot).security_fix("certlib", "2.0", later, settle));
+        assert!(!AdvisoryState::read(&slot).security_fix("certlib", "2.0", up, later, settle));
     }
 
     #[test]

@@ -65,7 +65,9 @@ A cooldown that also held back security fixes would leave you exposed for a
 week. When a vulnerability advisory in the OSV feed names a release as the fix,
 pypiron serves that exact release as soon as the advisory has been unchanged
 for an hour. Every other new release still waits, including a later version of
-the same package.
+the same package. So does a file added to the fix release after the advisory
+last changed: a wheel that appears today in a two-year-old fix waits the full
+cooldown.
 
 The hour gives a bogus advisory time to be withdrawn; any edit to the advisory
 restarts it. Change it with `--security-fix-settle-secs` (`0` serves the fix as

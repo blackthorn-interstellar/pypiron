@@ -164,8 +164,10 @@ pub struct AdvisoryRecord {
 pub const DEFAULT_FIX_SETTLE_SECS: u64 = 3600;
 
 /// One security-fix rule: a vulnerability advisory naming `version` as the
-/// release that fixes it. That exact release may skip the rolling cooldown once
-/// the advisory has gone unchanged since `modified` for the settle period.
+/// release that fixes it. That release's files uploaded by `modified` may skip
+/// the rolling cooldown once the advisory has gone unchanged since then for the
+/// settle period. A file added to the release later waits like any other: the
+/// advisory never vouched for it.
 #[derive(Debug, Clone)]
 pub struct FixRule {
     pub id: String,
@@ -225,16 +227,26 @@ impl AdvisoryDb {
         &self.fixes
     }
 
-    /// Whether an advisory names `name_norm` at `version` as a fix that has sat
-    /// unchanged for `settle` by `now`.
+    /// Whether an advisory names `name_norm` at `version` as a fix, was last
+    /// changed no earlier than the file's `uploaded` time, and has sat unchanged
+    /// for `settle` by `now`.
     pub fn security_fix(
         &self,
         name_norm: &str,
         version: &str,
+        uploaded: OffsetDateTime,
         now: OffsetDateTime,
         settle: time::Duration,
     ) -> bool {
-        fix_hit(&self.fixes, name_norm, version, now, settle, |_| false)
+        fix_hit(
+            &self.fixes,
+            name_norm,
+            version,
+            uploaded,
+            now,
+            settle,
+            |_| false,
+        )
     }
 
     /// Whether any fix rule for `name_norm` became (or will become) eligible
@@ -253,14 +265,18 @@ impl AdvisoryDb {
     }
 }
 
-/// Whether a fix rule in `fixes` names `name_norm` at `version` and has sat
-/// unchanged for `settle` by `now`. Rules whose id `skip`s are ignored (the
-/// probe superseded them). An unparseable version is never a fix: the exemption
-/// fails closed.
+/// Whether a fix rule in `fixes` names `name_norm` at `version`, was last
+/// changed no earlier than the file's `uploaded` time, and has sat unchanged for
+/// `settle` by `now`. The exemption is per file, like the cooldown it lifts: a
+/// file added to an old fix release today (a build-tagged wheel from a stolen
+/// token) postdates the advisory and waits. Rules whose id `skip`s are ignored
+/// (the probe superseded them). An unparseable version is never a fix: the
+/// exemption fails closed.
 pub(crate) fn fix_hit(
     fixes: &HashMap<String, Vec<FixRule>>,
     name_norm: &str,
     version: &str,
+    uploaded: OffsetDateTime,
     now: OffsetDateTime,
     settle: time::Duration,
     skip: impl Fn(&str) -> bool,
@@ -271,9 +287,12 @@ pub(crate) fn fix_hit(
     let Ok(version) = version.parse::<Version>() else {
         return false;
     };
-    rules
-        .iter()
-        .any(|r| r.version == version && r.modified.saturating_add(settle) <= now && !skip(&r.id))
+    rules.iter().any(|r| {
+        r.version == version
+            && uploaded <= r.modified
+            && r.modified.saturating_add(settle) <= now
+            && !skip(&r.id)
+    })
 }
 
 /// The `MAL-*` ids that condemn `name_norm` at `version` (empty = not blocked).
@@ -1287,15 +1306,19 @@ mod tests {
         let db = parse_feed(&osv_zip(&[("GHSA.json", adv)])).unwrap();
         let hour = time::Duration::hours(1);
         let settled = at("2026-10-20T20:00:00Z");
+        let up = at("2026-10-20T19:00:00Z");
         // PEP 440 equality, normalized names, exact version only.
-        assert!(db.security_fix("cert-lib", "2.0.0", settled, hour));
-        assert!(!db.security_fix("cert-lib", "2.0.1", settled, hour));
-        assert!(!db.security_fix("cert-lib", "not a version", settled, hour));
+        assert!(db.security_fix("cert-lib", "2.0.0", up, settled, hour));
+        assert!(!db.security_fix("cert-lib", "2.0.1", up, settled, hour));
+        assert!(!db.security_fix("cert-lib", "not a version", up, settled, hour));
+        // A file added to the fix release after the advisory last changed waits.
+        let late = at("2026-10-20T19:00:01Z");
+        assert!(!db.security_fix("cert-lib", "2.0", late, settled, hour));
         // Not before the advisory has sat unchanged for the settle period.
         let early = at("2026-10-20T19:59:59Z");
-        assert!(!db.security_fix("cert-lib", "2.0", early, hour));
-        assert!(db.security_fix("cert-lib", "2.0", early, time::Duration::ZERO));
-        assert!(!db.security_fix("cert-lib", "2.0", settled, time::Duration::hours(2)));
+        assert!(!db.security_fix("cert-lib", "2.0", up, early, hour));
+        assert!(db.security_fix("cert-lib", "2.0", up, early, time::Duration::ZERO));
+        assert!(!db.security_fix("cert-lib", "2.0", up, settled, time::Duration::hours(2)));
         assert!(db.fix_since("cert-lib", at("2026-10-14T00:00:00Z"), hour));
         assert!(!db.fix_since("cert-lib", settled, hour));
         assert!(db.fix_since("cert-lib", settled, time::Duration::hours(2)));
@@ -1323,7 +1346,13 @@ mod tests {
         .unwrap();
         for name in ["evil", "gone", "undated", "gitonly"] {
             assert!(
-                !db.security_fix(name, "1.0", now, time::Duration::ZERO),
+                !db.security_fix(
+                    name,
+                    "1.0",
+                    OffsetDateTime::UNIX_EPOCH,
+                    now,
+                    time::Duration::ZERO
+                ),
                 "{name} must not exempt"
             );
         }

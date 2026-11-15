@@ -3159,16 +3159,20 @@ fn select_from_index(
             continue;
         }
         let security_fix = resolved.mirror.fix_lifts_cooldown()
-            && version.as_deref().is_some_and(|v| {
-                resolved.advisories.as_ref().is_some_and(|db| {
-                    db.security_fix(
-                        &job.name,
-                        v,
-                        crate::clock::now_utc(),
-                        resolved.mirror.fix_settle,
-                    )
-                })
-            });
+            && version
+                .as_deref()
+                .zip(uploaded_at(&file))
+                .is_some_and(|(v, uploaded)| {
+                    resolved.advisories.as_ref().is_some_and(|db| {
+                        db.security_fix(
+                            &job.name,
+                            v,
+                            uploaded,
+                            crate::clock::now_utc(),
+                            resolved.mirror.fix_settle,
+                        )
+                    })
+                });
         if matches_mirror_fix(&file, &resolved.mirror, security_fix) {
             file.url = resolve(&file.url);
             file.provenance = file.provenance.as_deref().map(resolve);
@@ -3662,13 +3666,21 @@ struct Lift {
     /// Lift the yank gate — the proxy's *listing* render keeps yanked files
     /// listed (PEP 592) while `exclude-yanked` still gates the fill.
     yanked: bool,
-    /// The file is a release a settled vulnerability advisory names as its fix:
-    /// lift the newer bound when [`ResolvedMirror::fix_lifts_cooldown`].
+    /// The file was already in the release a settled vulnerability advisory
+    /// names as its fix when that advisory last changed: lift the newer bound
+    /// when [`ResolvedMirror::fix_lifts_cooldown`].
     fix: bool,
 }
 
 pub(crate) fn matches_mirror(file: &SimpleFile, m: &ResolvedMirror) -> bool {
     matches_mirror_inner(file, m, Lift::default())
+}
+
+/// The file's PEP 700 upload-time, when the listing carries a parseable one.
+pub(crate) fn uploaded_at(file: &SimpleFile) -> Option<OffsetDateTime> {
+    file.upload_time
+        .as_deref()
+        .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())
 }
 
 /// [`matches_mirror`] for a file that may be an advisory-named `security_fix`.
@@ -3762,11 +3774,7 @@ fn matches_mirror_inner(file: &SimpleFile, m: &ResolvedMirror, lift: Lift) -> bo
         m.exclude_newer
     };
     if newer.is_some() || m.exclude_older.is_some() {
-        if let Some(uploaded) = file
-            .upload_time
-            .as_deref()
-            .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())
-        {
+        if let Some(uploaded) = uploaded_at(file) {
             if newer.is_some_and(|cutoff| uploaded >= cutoff.instant()) {
                 return false;
             }
@@ -3840,10 +3848,7 @@ fn matches_mirror_inner(file: &SimpleFile, m: &ResolvedMirror, lift: Lift) -> bo
 /// contributes.
 fn held_back_by_newer(file: &SimpleFile, m: &ResolvedMirror) -> Option<OffsetDateTime> {
     let cutoff = m.exclude_newer?;
-    let uploaded = file
-        .upload_time
-        .as_deref()
-        .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())?;
+    let uploaded = uploaded_at(file)?;
     if uploaded < cutoff.instant() {
         return None; // already past the cooldown w.r.t. the newer bound
     }

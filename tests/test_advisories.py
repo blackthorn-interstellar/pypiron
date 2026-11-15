@@ -2277,12 +2277,15 @@ def _iso(seconds_ago: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - seconds_ago))
 
 
-def _upstream_upload(upstream, dist: Path) -> None:
+def _upstream_upload(server, dist: Path, uploaded_ago: float = 4 * 3600) -> None:
+    """Publish `dist` with an upload-time inside the cooldown but before the
+    advisories below last changed. Only such a file can skip the wait."""
     upload_legacy(
-        upstream["legacy"],
+        server["legacy"],
         dist,
-        username=upstream["uploader_user"],
-        password=upstream["uploader_password"],
+        username=server["admin_user"],
+        password=server["admin_password"],
+        fields={"mirror": "true", "upload_time": _iso(uploaded_ago)},
     )
 
 
@@ -2303,7 +2306,8 @@ def test_proxy_lets_advisory_named_fix_skip_cooldown(
     """Under the default 7-day cooldown, every fresh upstream release is held
     except the exact versions a settled vulnerability advisory names as fixes —
     from the baseline snapshot and from the probe alike — and uv installs the fix.
-    An advisory changed less than an hour ago exempts nothing yet."""
+    An advisory changed less than an hour ago exempts nothing yet, and neither
+    does a file added to the fix release after the advisory last changed."""
     # The probe only reads advisories newer than the baseline's newest one.
     settled, unsettled = _iso(2 * 3600), _iso(0)
     baseline = {
@@ -2330,6 +2334,11 @@ def test_proxy_lets_advisory_named_fix_skip_cooldown(
             pending = make_wheel("waitlib", "3.0.0", tmp_path)
             for dist in (old, fix, base_fix, pending):
                 _upstream_upload(upstream, dist)
+            # Added to the fix release after the advisory last changed: a stolen
+            # token's new wheel in an old fix. The advisory never vouched for it.
+            late = make_wheel("fixlib", "1.0.1", tmp_path, python_tag="py2.py3")
+            _upstream_upload(upstream, late, uploaded_ago=0)
+            wait_for_file_in_index(upstream["simple"], "fixlib", late.name)
             wait_for_file_in_index(upstream["simple"], "waitlib", pending.name)
 
             # Published after startup: only the probe can see these. Wait for
@@ -2416,7 +2425,8 @@ def test_proxy_fix_settle_is_configurable(
 def test_sync_carries_advisory_named_fix_through_cooldown(tmp_path_factory, pypiron_bin, tmp_path):
     """`sync` under the default cooldown copies only the advisory-named fix — and
     picks it up on a later run whose feed newly names it, even though the
-    upstream listing (and the cursor's ETag) never changed."""
+    upstream listing (and the cursor's ETag) never changed. A file added to the
+    fix release after the advisory last changed stays behind."""
     src_gen = _start_disk_server(tmp_path_factory, pypiron_bin)
     dst_gen = _start_disk_server(tmp_path_factory, pypiron_bin)
     source, dest = next(src_gen), next(dst_gen)
@@ -2425,9 +2435,11 @@ def test_sync_carries_advisory_named_fix_through_cooldown(tmp_path_factory, pypi
             make_wheel("synclib", "1.0.0", tmp_path),
             make_wheel("synclib", "1.0.1", tmp_path),
         )
+        late = make_wheel("synclib", "1.0.1", tmp_path, python_tag="py2.py3")
         for dist in (old, fix):
-            _mirror_upload(source, dist)
-        wait_for_file_in_index(source["simple"], "synclib", fix.name)
+            _upstream_upload(source, dist)
+        _upstream_upload(source, late, uploaded_ago=0)
+        wait_for_file_in_index(source["simple"], "synclib", late.name)
 
         def sync(feed: str):
             return sync_to(

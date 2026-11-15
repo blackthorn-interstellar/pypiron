@@ -276,8 +276,9 @@ pub fn infer_version_from_filename(filename: &str) -> Option<String> {
 /// with every run of non-alphanumerics collapsed to one separator. PEP 427
 /// escapes a wheel filename's version (metadata `1.0-1` is named `1.0_1`), so
 /// the two spellings must compare equal wherever one stands in for the other.
-/// Folding can only merge distinct versions, never split one.
-pub fn fold_version(version: &str) -> String {
+/// Folding can merge distinct versions and split equal ones, so compare with
+/// [`same_version`], which prefers PEP 440 equality.
+fn fold_version(version: &str) -> String {
     let mut folded = String::with_capacity(version.len());
     for ch in version.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -287,6 +288,20 @@ pub fn fold_version(version: &str) -> String {
         }
     }
     folded.trim_matches('_').to_string()
+}
+
+/// Whether two version spellings name the same release. PEP 440 equality when
+/// both parse (`2024.01.05` is `2024.1.5`; `1.0-1` is 1.0.post1, not `1.0.1`);
+/// the fold only when one side won't parse: a legacy version, or a wheel
+/// filename's escaped spelling (`1.0_1`, `1.0_local_2`).
+pub fn same_version(a: &str, b: &str) -> bool {
+    match (
+        a.parse::<pep440_rs::Version>(),
+        b.parse::<pep440_rs::Version>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => fold_version(a) == fold_version(b),
+    }
 }
 
 /// Order two version strings newest-first by PEP 440 semantics (so `1.10` sorts
@@ -466,6 +481,20 @@ mod tests {
             infer_package_from_filename("102003634-0.0.2-py3.11.egg"),
             "102003634"
         );
+    }
+
+    #[test]
+    fn same_version_is_pep440_equality_with_a_fold_fallback() {
+        assert!(same_version("2024.01.05", "2024.1.5"));
+        assert!(same_version("1.0.0-beta.1", "1.0.0b1"));
+        assert!(same_version("v1.0", "1.0"));
+        // `1.0-1` is 1.0.post1: the fold alone would call these equal.
+        assert!(!same_version("1.0.1", "1.0-1"));
+        assert!(!same_version("1.0", "1.0.1"));
+        // A wheel filename's escaped spelling doesn't parse; the fold decides.
+        assert!(same_version("1.0+local.2", "1.0_local_2"));
+        assert!(same_version("1.0-1", "1.0_1"));
+        assert!(!same_version("1.0-1", "1.0_2"));
     }
 
     #[test]

@@ -357,16 +357,6 @@ pub(crate) async fn demote_mirror_to_private(
         .map(|next| next.etag))
 }
 
-pub(crate) async fn package_has_truth(storage: &dyn Storage, pkg: &str) -> Result<bool> {
-    let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
-    let claim_key = origin_key(pkg);
-    Ok(storage
-        .list_dir_entries(&prefix)
-        .await?
-        .iter()
-        .any(|entry| entry.key != claim_key))
-}
-
 /// Deliberately release an empty package for operator-directed repurposing.
 /// Unlike automatic reclamation this may consume either a mirror or private
 /// claim, but only through CAS and only while both truth and write-intent sets
@@ -381,16 +371,32 @@ pub async fn releasable_for_repurpose(
     pkg: &str,
 ) -> Result<Option<OriginObservation>> {
     let observed = read_origin_observation(storage, pkg).await?;
-    let has_package_truth = package_has_truth(storage, pkg).await?;
-    let dirty_prefix = format!("{DIRTY_PREFIX}{pkg}");
-    let has_pending_write = storage.list_all(&dirty_prefix).await?.iter().any(|entry| {
-        entry.key == dirty_prefix || entry.key.starts_with(&format!("{dirty_prefix}!"))
-    });
-    if has_package_truth || has_pending_write || has_pending_replication_notes(storage, pkg).await?
-    {
+    // Say what is in the way: each blocker is cleared a different way.
+    let claim_key = origin_key(pkg);
+    let entries = storage
+        .list_dir_entries(&format!("{PACKAGES_PREFIX}{pkg}/"))
+        .await?;
+    let mut objects = entries.iter().filter(|entry| entry.key != claim_key);
+    if let Some(first) = objects.next() {
         bail!(
-            "package '{pkg}' still has package truth, pending write markers, or replication work"
+            "package '{pkg}' still has package truth: '{}' and {} more object(s). A deleted \
+             private file leaves a .tombstone that keeps its filename from being reused",
+            first.key,
+            objects.count()
         );
+    }
+    let dirty_prefix = format!("{DIRTY_PREFIX}{pkg}");
+    if let Some(marker) = storage.list_all(&dirty_prefix).await?.iter().find(|entry| {
+        entry.key == dirty_prefix || entry.key.starts_with(&format!("{dirty_prefix}!"))
+    }) {
+        bail!(
+            "package '{pkg}' still has pending write markers ('{}'); start the server and let \
+             its worker finish them",
+            marker.key
+        );
+    }
+    if has_pending_replication_notes(storage, pkg).await? {
+        bail!("package '{pkg}' still has replication work queued under _repl/");
     }
     Ok(observed)
 }

@@ -441,7 +441,10 @@ async fn release_origin_everywhere(pkg: &str, buckets: &[BucketHandle]) -> Resul
     let mut targets = Vec::new();
     let mut already_released = false;
     for handle in buckets {
-        match origin::releasable_for_repurpose(handle.storage.as_ref(), pkg).await? {
+        match origin::releasable_for_repurpose(handle.storage.as_ref(), pkg)
+            .await
+            .with_context(|| format!("bucket '{}'", handle.name))?
+        {
             Some(observed) if observed.state == origin::OriginState::Unclaimed => {
                 already_released = true
             }

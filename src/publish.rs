@@ -44,7 +44,7 @@ use crate::{
 /// permit is uncontended unless uploads overlap within that window, and every
 /// upload needs a credential to get here at all. A flood of hostile wheels
 /// queues instead of multiplying resident memory.
-static PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+pub(crate) static PARSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// --- Upload endpoint ------------------------------------------------------
 /// Legacy PyPI upload endpoint compatible with uv/twine.
@@ -403,7 +403,7 @@ pub(crate) async fn legacy_upload(
         fields.get("version"),
         infer_version_from_filename(&filename),
     ) {
-        if names::fold_version(claimed) != names::fold_version(&from_name) {
+        if !names::same_version(claimed, &from_name) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("version '{claimed}' does not match filename '{filename}'"),
@@ -521,13 +521,10 @@ pub(crate) async fn legacy_upload(
             .name
             .as_deref()
             .is_some_and(|name| normalize_pkg_name(name) == pkg_norm);
-        let version_ok = meta.version.as_deref().is_some_and(|v| {
-            names::fold_version(v) == names::fold_version(&version)
-                || matches!(
-                    (v.parse::<pep440_rs::Version>(), version.parse::<pep440_rs::Version>()),
-                    (Ok(a), Ok(b)) if a == b
-                )
-        });
+        let version_ok = meta
+            .version
+            .as_deref()
+            .is_some_and(|v| names::same_version(v, &version));
         if !name_ok || !version_ok {
             return Err((
                 StatusCode::BAD_REQUEST,

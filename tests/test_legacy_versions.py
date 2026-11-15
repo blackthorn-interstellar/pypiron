@@ -94,6 +94,24 @@ def test_upload_pep440_version_unaffected(disk_server, tmp_path):
     wait_for_file_in_index(disk_server["simple"], "normalpkg", wheel.name)
 
 
+def test_upload_version_is_compared_as_pep440_not_as_text(disk_server, tmp_path):
+    """The form's version must be the filename's version as PEP 440 reads them:
+    an unnormalized spelling of the same release is accepted, and a different
+    release that merely looks alike (`1.0-1` is 1.0.post1) is refused."""
+    creds = {"username": disk_server["admin_user"], "password": disk_server["admin_password"]}
+
+    same = make_sdist("samever", "2024.1.5", tmp_path)
+    upload_legacy(
+        disk_server["legacy"], same, fields={"version": "2024.01.05"}, expect_status=200, **creds
+    )
+
+    other = make_sdist("otherver", "1.0-1", tmp_path)
+    _, body = upload_legacy(
+        disk_server["legacy"], other, fields={"version": "1.0.1"}, expect_status=400, **creds
+    )
+    assert "does not match filename" in body.decode("utf-8", "replace")
+
+
 # --------------------------------- Mirror ------------------------------------
 
 

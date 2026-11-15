@@ -101,8 +101,10 @@ pub(crate) fn signal_for_error(error: &Error) -> BucketSignal {
         return signal;
     }
 
-    // Scan the innermost error only — the provider/transport error, the one
-    // layer no request-supplied name rides on. Every layer above it is our own
+    // Scan the innermost error only — the provider/transport error. Its fixed
+    // wording carries no request-supplied name, and the response body it may
+    // quote has its echoed object names blanked (see `without_echoed_names`).
+    // Every layer above it is our own
     // `"{backend}: {op} {key}"` context (`Store::store_err`/`classify_get` in
     // storage.rs), and object_store's middle layers Display the object path and
     // the request URL. Joining the whole chain therefore let a filename decide
@@ -124,12 +126,14 @@ pub(crate) fn signal_for_error(error: &Error) -> BucketSignal {
     // (`"Server returned non-2xx status code: 503 …"`). There is no typed status
     // to read instead — object_store keeps `RetryError` `pub(crate)`, so
     // `.status()` is unreachable from here.
-    let text = error
-        .chain()
-        .last()
-        .map(ToString::to_string)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let text = without_echoed_names(
+        error
+            .chain()
+            .last()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    );
     if let Some(signal) = semantic_alarm(&text) {
         return signal;
     }
@@ -263,6 +267,27 @@ fn signal_for_status(status: u16) -> BucketSignal {
     } else {
         BucketSignal::HttpStatus(status)
     }
+}
+
+/// Blank the object names a provider echoes into its error body. object_store
+/// Displays a failed status as `"…status code: {status}: {body}"`, and S3 and
+/// MinIO bodies carry `<Key>`/`<Resource>`; left in, a package named `throttle`
+/// would turn a real 503 on its files into an ignored throttle alarm. `text`
+/// is already lowercased.
+fn without_echoed_names(mut text: String) -> String {
+    for (open, close) in [("<key>", "</key>"), ("<resource>", "</resource>")] {
+        let mut from = 0;
+        while let Some(start) = text[from..].find(open).map(|i| from + i + open.len()) {
+            let Some(end) = text[start..].find(close).map(|i| start + i) else {
+                // Unterminated (a truncated body): the rest is the name.
+                text.truncate(start);
+                break;
+            };
+            text.replace_range(start..end, "");
+            from = start + close.len();
+        }
+    }
+    text
 }
 
 fn semantic_alarm(text: &str) -> Option<BucketSignal> {
@@ -767,6 +792,30 @@ mod tests {
         })
         .context("s3: get packages/evil/http status: 200 x.whl".to_string());
         assert_eq!(signal_for_error(&timeout), BucketSignal::Timeout);
+    }
+
+    #[test]
+    fn a_key_echoed_in_the_response_body_cannot_fire_an_alarm() {
+        let named = |body: &str| {
+            signal_for_error(&object_error(ObjectStoreError::Generic {
+                store: "S3",
+                source: source(&format!(
+                    "Server returned non-2xx status code: 503 Service Unavailable: {body}"
+                )),
+            }))
+        };
+        for body in [
+            "<Error><Code>ServiceUnavailable</Code><Key>packages/throttle/throttle-1.0.tar.gz</Key>\
+             <Resource>/b/packages/quota/kms-key.whl</Resource></Error>",
+            "<Error><Code>ServiceUnavailable</Code><Key>packages/slowdown/slowd",
+        ] {
+            assert_eq!(named(body), BucketSignal::HttpStatus(503), "{body}");
+        }
+        // The provider's own code still speaks.
+        assert_eq!(
+            named("<Error><Code>SlowDown</Code><Key>packages/six/six.whl</Key></Error>"),
+            BucketSignal::QuotaError
+        );
     }
 
     #[test]

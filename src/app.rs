@@ -2704,7 +2704,8 @@ async fn require_repo(
     next: Next,
 ) -> Response<Body> {
     let group = metrics::route_group(req.method(), req.uri().path());
-    let install = matches!(*req.method(), Method::GET | Method::HEAD) && group <= 1;
+    let install = matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(group, metrics::Route::Simple | metrics::Route::Files);
     if state.require_repo == RequireRepo::Off
         || !install
         || !state.is_reader(req.headers())
@@ -2712,7 +2713,7 @@ async fn require_repo(
     {
         return next.run(req).await;
     }
-    if group == 0 {
+    if group == metrics::Route::Simple {
         state.metrics.record_repo_missing();
     }
     if state.require_repo == RequireRepo::Report {
@@ -2749,8 +2750,8 @@ async fn track_metrics(
     // Traffic signal for multi-bucket probe gating: real client requests only.
     // /health and /metrics are infra polls (a load balancer hits /health every
     // second); counting them would pin probes at full cadence forever and
-    // defeat the idle decay. Groups 3 and 4 are /health and /metrics.
-    if group != 3 && group != 4 {
+    // defeat the idle decay.
+    if !matches!(group, metrics::Route::Health | metrics::Route::Metrics) {
         state.note_request();
     }
     // Only read the client's repo when labels are enabled; otherwise the
@@ -2772,7 +2773,9 @@ async fn track_metrics(
     // bypass read-auth and return 200: a spoofed repo there would
     // otherwise poison the tag set. Mirrors the note_request guard above.
     if let Some(tag) = repo {
-        if group != 3 && group != 4 && !matches!(status, 401 | 403 | 429) {
+        if !matches!(group, metrics::Route::Health | metrics::Route::Metrics)
+            && !matches!(status, 401 | 403 | 429)
+        {
             state.metrics.record_repo(&tag, group);
         }
     }

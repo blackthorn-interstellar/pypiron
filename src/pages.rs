@@ -326,10 +326,13 @@ async fn render_project(
     // empty Files tab and no download links, rather than 404ing like a truly
     // absent one. Versions and the advisory panel stay derived from the real files
     // so the page still reflects — and badges — what is hosted.
-    let blocks_downloads = match crate::status::read_status(storage.as_ref(), &pkg).await {
-        Ok(doc) => doc.status.blocks_downloads(),
+    let mut status = match crate::status::read_status(storage.as_ref(), &pkg).await {
+        Ok(doc) => doc,
         Err(e) => return storage_error(e, &pkg),
     };
+    // Display-only, and never the cached page's base-URL sentinel.
+    status.reason = status.reason.as_deref().map(coremeta::strip_control_chars);
+    let blocks_downloads = status.status.blocks_downloads();
 
     // Pick the version to display: the requested one (must be hosted), else the
     // latest by PEP 440 order.
@@ -415,6 +418,7 @@ async fn render_project(
         &downloads,
         &advisory_panel,
         &used_by,
+        &status,
     );
     let body = bytes::Bytes::from(html);
     state.project_cache.put(body.clone(), render_claim);

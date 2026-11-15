@@ -227,7 +227,7 @@ def test_quarantine_empties_the_human_project_page_files_tab(disk_server, tmp_pa
     """
     pkg = "quarantinedpage"
     wheel = make_wheel(pkg, "1.0", tmp_path)
-    _set_status(disk_server, pkg, {"status": "quarantined"})
+    _set_status(disk_server, pkg, {"status": "quarantined", "reason": "investigating incident 42"})
     _mirror_upload(disk_server, wheel)
 
     page = f"{disk_server['base_url']}/project/{pkg}/"
@@ -244,6 +244,10 @@ def test_quarantine_empties_the_human_project_page_files_tab(disk_server, tmp_pa
     assert pkg in html, "the quarantined project page did not render"
     assert link not in html, "quarantined project page exposed a download link"
     assert "No files for this release." in html
+    # The page says why it is empty, and offers no install command to copy.
+    assert "This project is quarantined" in html
+    assert "investigating incident 42" in html
+    assert "uv add" not in html
 
 
 def test_proxy_relays_upstream_project_status(proxy_pair, tmp_path):

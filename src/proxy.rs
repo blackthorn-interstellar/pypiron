@@ -382,11 +382,13 @@ impl Follow {
     }
 }
 
-/// One artifact key's single-flight state: nothing but the slot mutex. Fill
+/// One artifact key's single-flight state: the slot mutex, and under it the
+/// last fill's failure (when, and why) for the waiters queued behind it. Fill
 /// progress does not live here — the leader owns a fresh channel per fill (see
 /// [`Proxy::ensure_artifact_cached`]), which is why one fill can never be
 /// mistaken for the next on the same key.
-type InflightMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type SlotMutex = tokio::sync::Mutex<Option<(Instant, String)>>;
+type InflightMap = Arc<Mutex<HashMap<String, Arc<SlotMutex>>>>;
 
 /// Held for the whole download-verify-commit of one artifact key. Dropping it
 /// removes the map entry once no other task is waiting on that key, keeping
@@ -394,14 +396,25 @@ type InflightMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 struct DownloadSlot {
     inflight: InflightMap,
     key: String,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: tokio::sync::OwnedMutexGuard<Option<(Instant, String)>>,
+}
+
+impl DownloadSlot {
+    /// The error of a fill that just failed on this key, if it is fresh enough
+    /// to answer with instead of downloading again. The entry lives only while
+    /// tasks queue on the key, so the memo dies with the queue; the TTL covers
+    /// a key hammered hard enough that the queue never empties.
+    fn recent_failure(&self) -> Option<&str> {
+        let (at, err) = self.guard.as_ref()?;
+        (at.elapsed() < LISTING_ERROR_TTL).then_some(err.as_str())
+    }
 }
 
 impl Drop for DownloadSlot {
     fn drop(&mut self) {
         let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&self.key) {
-            // We still hold `_guard` (one strong ref) and the map holds one.
+            // We still hold `guard` (one strong ref) and the map holds one.
             // Any count beyond that is a task already waiting on this key, so
             // only collapse the entry when we are its last user.
             if Arc::strong_count(entry) <= 2 {
@@ -1017,7 +1030,7 @@ impl Proxy {
         DownloadSlot {
             inflight: self.inflight.clone(),
             key: key.to_string(),
-            _guard: guard,
+            guard,
         }
     }
 
@@ -1032,14 +1045,14 @@ impl Proxy {
         Some(DownloadSlot {
             inflight: self.inflight.clone(),
             key: key.to_string(),
-            _guard: guard,
+            guard,
         })
     }
 
     /// The per-key mutex, created on first use. Taken under the map lock, which
     /// [`DownloadSlot::drop`] also holds while it decides whether to prune, so a
     /// clone taken here is never an entry that is about to be dropped.
-    fn slot_entry(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn slot_entry(&self, key: &str) -> Arc<SlotMutex> {
         self.inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1138,7 +1151,18 @@ impl Proxy {
             Listing::Missing => return Ok(Listing::Missing),
             Listing::Unreachable => return Ok(Listing::Unreachable),
         };
-        if !state.buckets.is_multi() {
+        // The pre-rendered views were scrubbed when the listing was fetched and
+        // are reused for its TTL, or up to [`LISTING_MAX_STALE`] while upstream
+        // fails. A MAL advisory that landed since must not stay listed that
+        // long: a resolver would pick the file and hit the byte gate's 403
+        // instead of falling back. Then render afresh, below.
+        let newly_blocked = state.malware_block
+            && !state.advisory_snapshot().blocking(pkg, None).is_empty()
+            && found
+                .files
+                .iter()
+                .any(|file| advisory_blocks(state, pkg, &file.filename));
+        if !state.buckets.is_multi() && !newly_blocked {
             return Ok(Listing::Found(if json {
                 found.json.clone()
             } else {
@@ -1304,9 +1328,10 @@ impl Proxy {
         // Serialize concurrent fetches of the *same* artifact (distinct files
         // still download in parallel). A racer that loses the race waits for the
         // slot on this task, re-checks, and finds the file already cached instead
-        // of downloading its own copy. If the leader's fill failed there is
-        // nothing cached to find, so the waiter inherits the slot and fills it
-        // itself — exactly what it did when the fill ran inline.
+        // of downloading its own copy. If the leader's fill failed, the waiter
+        // gets the leader's error instead of repeating a download that just
+        // failed three times; only a fill that was cancelled leaves the slot
+        // for a waiter to inherit.
         let (slot, leader) = match self.try_acquire_download_slot(&key) {
             Some(slot) => (slot, true),
             None => {
@@ -1321,6 +1346,9 @@ impl Proxy {
                 (slot, false)
             }
         };
+        if let Some(err) = slot.recent_failure() {
+            bail!("proxy cache fill for '{pkg}/{filename}' just failed: {err}");
+        }
         // Detaching the fill is what stops pip's retries from livelocking, but it
         // also removed the only thing that used to bound concurrent downloads: a
         // client hanging up. [`MAX_DETACHED_FILLS`] is that bound. At the ceiling
@@ -1430,7 +1458,7 @@ impl Proxy {
         storage: Arc<dyn Storage>,
         pkg: String,
         filename: String,
-        slot: DownloadSlot,
+        mut slot: DownloadSlot,
         progress: Option<Progress>,
     ) -> Result<bool> {
         let key = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
@@ -1447,6 +1475,18 @@ impl Proxy {
                 progress.failed();
             }
         }
+        // Leave the failure for the waiters queued on this key. Not a full
+        // spool or a not-found: those are cheap to re-ask and answer with their
+        // own status.
+        *slot.guard = match &out {
+            Err(e)
+                if e.downcast_ref::<crate::spool_space::SpoolFull>().is_none()
+                    && !crate::storage::is_not_found(e) =>
+            {
+                Some((Instant::now(), format!("{e:#}")))
+            }
+            _ => None,
+        };
         // Explicit: the slot — and with it this key's single-flight exclusion —
         // is held until the commit is done, not until the download is.
         drop(slot);
@@ -1688,16 +1728,22 @@ impl Proxy {
             intent.commit().await?;
             return Ok(false);
         }
-        if filename.ends_with(".whl") && file.has_core_metadata() {
-            // Best-effort, like sync: a missing companion only costs the
-            // resolver a wheel download.
-            if let Some(md) = self.fetch_metadata_url(pkg, file).await {
+        if filename.ends_with(".whl") {
+            // The companion is the verified wheel's own METADATA, as on upload
+            // and sync: whatever upstream answers at `<url>.metadata` (a login
+            // page, a soft 404) never becomes this file's permanent metadata.
+            // Best-effort: a missing companion only costs the resolver a wheel
+            // download.
+            let path = spool.path.path().to_path_buf();
+            let name = filename.to_string();
+            let _permit = crate::publish::PARSE_SLOTS.acquire().await.ok();
+            let md = tokio::task::spawn_blocking(move || {
+                crate::wheel::extract_metadata_from_file(&path, &name)
+            })
+            .await;
+            if let Ok(Ok(md)) = md {
                 let _ = storage
-                    .put_if_absent(
-                        &metadata_key(key),
-                        md.to_vec(),
-                        Some("text/plain; charset=utf-8"),
-                    )
+                    .put_if_absent(&metadata_key(key), md, Some("text/plain; charset=utf-8"))
                     .await;
             }
         }

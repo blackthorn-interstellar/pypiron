@@ -85,6 +85,10 @@ class _IndexHandler(http.server.BaseHTTPRequestHandler):
                 if info.get("metadata") and path == info["metadata_path"]:
                     self._send_bytes(info["metadata"], "text/plain; charset=utf-8")
                     return
+        for info in registry.values():
+            if info.get("wheel_bytes") and path == info.get("wheel_path"):
+                self._send_bytes(info["wheel_bytes"], "application/octet-stream")
+                return
         if path.endswith(".provenance"):
             for info in registry.values():
                 if info.get("provenance_body") and path == info["provenance_path"]:
@@ -257,6 +261,28 @@ def test_trusted_upstream_companion_still_served(ssrf_proxy, tmp_path):
     code, body, _ = http_get(f"{proxy['base_url']}/files/goodpkg/{name}.metadata")
     assert code == 200, f"trusted-host companion must be served (got {code})"
     assert b"Metadata-Version" in body
+
+
+def test_cached_wheel_metadata_comes_from_the_wheel_not_the_upstream_url(ssrf_proxy, tmp_path):
+    """An upstream that advertises core-metadata with no digest and answers the
+    `.metadata` URL with something else (a login page) must not have that body
+    stored as the cached wheel's permanent metadata: the companion is the
+    verified wheel's own METADATA."""
+    proxy, servers = ssrf_proxy
+    pkg = "loginpagepkg"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    name = servers.register_good(pkg, wheel)
+    info = servers.index.registry[pkg]  # type: ignore[attr-defined]
+    info["core_metadata"] = True
+    info["metadata"] = b"<html>Please sign in</html>"
+    info["wheel_bytes"] = wheel.read_bytes()
+    info["wheel_path"] = f"/simple/{pkg}/{wheel.name}"
+
+    code, _, _ = http_get(f"{proxy['base_url']}/files/{pkg}/{name}")
+    assert code == 200, code
+    stored = (proxy["data_dir"] / "packages" / pkg / f"{name}.metadata").read_bytes()
+    assert b"sign in" not in stored
+    assert f"Name: {pkg}".encode() in stored
 
 
 def test_metadata_hash_mismatch_is_refused(ssrf_proxy, tmp_path):

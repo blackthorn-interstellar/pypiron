@@ -687,6 +687,7 @@ pub fn project_html(
     downloads: &[(String, u64)],
     advisories: &[AdvisoryPanelRow],
     used_by: &crate::used_by::Lines,
+    status: &crate::status::ProjectStatusDoc,
 ) -> String {
     let index_url = format!("{}/simple/", ctx.base_url);
     // The one index URL, top-right, in a copy field (same style as the landing
@@ -707,11 +708,36 @@ pub fn project_html(
     } else {
         pkg.to_string()
     };
-    let install = copy_field(
-        &format!("uv add --index {index_url} {target}"),
-        "",
-        "Copy install command",
-    );
+    // A quarantined project can't be installed: no command to copy.
+    let install = if status.status.blocks_downloads() {
+        String::new()
+    } else {
+        copy_field(
+            &format!("uv add --index {index_url} {target}"),
+            "",
+            "Copy install command",
+        )
+    };
+    // A non-active PEP 792 status and its reason, in a bar under the header:
+    // without it a quarantined project reads as an empty one.
+    let status_bar = if status.status.is_active() {
+        String::new()
+    } else {
+        let effect = if status.status.blocks_downloads() {
+            " Its files are withheld and cannot be installed."
+        } else {
+            ""
+        };
+        let reason = match status.reason.as_deref().map(str::trim) {
+            Some(reason) if !reason.is_empty() => format!(": {}", encode_text(reason)),
+            _ => ".".to_string(),
+        };
+        format!(
+            "<div class=\"psummary pstatus\"><div class=\"psummary-in\">\
+<p><b>This project is {}</b>{reason}{effect}</p></div></div>",
+            status.status.as_str()
+        )
+    };
 
     // The banner's version and "Released" date come from the selected version.
     // An empty `selected` means no derivable version (legacy artifacts) — show
@@ -758,7 +784,7 @@ pub fn project_html(
 <div class=\"phead\">\
 <div class=\"phead-main\"><h1 class=\"phead-name\">{name}{ver}</h1>\
 <div class=\"phead-install\">{install}</div></div>\
-<div class=\"phead-right\">{released}</div></div></div></header>{summary}",
+<div class=\"phead-right\">{released}</div></div></div></header>{status_bar}{summary}",
         logo = logo_link(),
         name = encode_text(pkg),
     );
@@ -1515,6 +1541,7 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
 
         // Slim brand strip (home link + index URL field), then a package banner.
@@ -1592,6 +1619,7 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
         // The banner and install snippet pin the selected version.
         assert!(html.contains("<span class=\"pver\">14.3.0</span>"));
@@ -1627,6 +1655,7 @@ mod tests {
             None,
             &[],
             &[],
+            &Default::default(),
             &Default::default(),
         );
 
@@ -1666,6 +1695,7 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
         assert!(ok.contains("uv add --index https://pkgs.example.com/simple/ x==1.0.0"));
     }
@@ -1702,6 +1732,7 @@ mod tests {
             Some(("imaginAIry-15.0.0-py3-none-any.whl", &prov)),
             &[],
             &[],
+            &Default::default(),
             &Default::default(),
         );
         // The bare "Verified details" overclaim is gone; the section is attributed.
@@ -1741,6 +1772,7 @@ mod tests {
             Some(("imaginAIry-15.0.0-py3-none-any.whl", &prov)),
             &[],
             &[],
+            &Default::default(),
             &Default::default(),
         );
         assert!(html.contains("<h2>Publisher attestation</h2>"));
@@ -1790,6 +1822,7 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
         // Isolate the attestation section — the author metadata section is separate.
         let start = html.find("<section class=\"sb sb-prov\">").unwrap();
@@ -1833,6 +1866,7 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
         assert!(html.contains("Other files in this release were not checked."));
     }
@@ -1860,11 +1894,43 @@ mod tests {
             &[],
             &[],
             &Default::default(),
+            &Default::default(),
         );
         assert!(html.contains("<pre class=\"readme\">"));
         assert!(html.contains("shown unrendered"));
         assert!(html.contains("Plain * text &amp; &lt;not&gt; markdown"));
         assert!(!html.contains("<div class=\"readme-md\">"));
+    }
+
+    #[test]
+    fn project_page_shows_a_non_active_status_and_its_reason() {
+        let page = |status, reason: Option<&str>| {
+            project_html(
+                &ctx(),
+                "imaginairy",
+                &[],
+                "15.0.0",
+                false,
+                None,
+                None,
+                &[],
+                &[],
+                &Default::default(),
+                &crate::status::ProjectStatusDoc {
+                    status,
+                    reason: reason.map(str::to_string),
+                },
+            )
+        };
+        use crate::status::ProjectStatus::{Active, Archived, Quarantined};
+        let html = page(Quarantined, Some("incident <42>"));
+        assert!(html.contains("This project is quarantined</b>: incident &lt;42&gt;"));
+        assert!(html.contains("cannot be installed"));
+        assert!(!html.contains("uv add"));
+        let html = page(Archived, None);
+        assert!(html.contains("This project is archived</b>."));
+        assert!(html.contains("uv add"));
+        assert!(!page(Active, None).contains("pstatus"));
     }
 
     #[test]
@@ -1884,6 +1950,7 @@ mod tests {
             None,
             &[],
             &[],
+            &Default::default(),
             &Default::default(),
         );
         // Tabs always present; description falls back to a placeholder.

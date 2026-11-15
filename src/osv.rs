@@ -110,13 +110,17 @@ impl VersionScope {
                 Err(_) => true, // fail closed
             },
             VersionScope::Ranges(ranges) => match version.parse::<Version>() {
-                Ok(v) => ranges
-                    .iter()
-                    .any(|(intro, end)| v >= *intro && end.as_ref().is_none_or(|e| e.admits(&v))),
+                Ok(v) => in_ranges(ranges, &v),
                 Err(_) => true, // fail closed
             },
         }
     }
+}
+
+fn in_ranges(ranges: &[(Version, Option<RangeEnd>)], v: &Version) -> bool {
+    ranges
+        .iter()
+        .any(|(intro, end)| v >= intro && end.as_ref().is_none_or(|e| e.admits(v)))
 }
 
 /// Where an affected range stops.
@@ -588,8 +592,23 @@ fn scope_for(affected: &OsvAffected) -> VersionScope {
     if is_all_versions(affected) {
         return VersionScope::AllVersions;
     }
-    let ranges = parse_ranges(&affected.ranges);
+    let mut ranges = parse_ranges(&affected.ranges);
     if !ranges.is_empty() {
+        // OSV: a version is affected if it is in `versions` OR in a range. Add
+        // each listed version the ranges miss as a one-version range. A listed
+        // version pep440 can't read needs no entry: only an unreadable request
+        // could equal it, and those already match every scope.
+        let extra: Vec<Version> = affected
+            .versions
+            .iter()
+            .filter_map(|v| v.parse::<Version>().ok())
+            .filter(|v| !in_ranges(&ranges, v))
+            .collect();
+        ranges.extend(
+            extra
+                .into_iter()
+                .map(|v| (v.clone(), Some(RangeEnd::Through(v)))),
+        );
         return VersionScope::Ranges(ranges);
     }
     if !affected.versions.is_empty() {
@@ -641,9 +660,9 @@ impl OsvEvent {
 
 /// Fold OSV range events into `(introduced, end)` pairs. Events are a flat
 /// sequence: each `introduced` opens a range that the next end event closes.
-/// `GIT` ranges are skipped (see [`OsvRange::is_versioned`]). Unparseable
-/// `introduced` events drop that range; an unparseable end leaves the range
-/// open-ended rather than dropping it (fail-closed).
+/// `GIT` ranges are skipped (see [`OsvRange::is_versioned`]). Fail-closed on
+/// what pep440 can't read: an unparseable `introduced` opens the range at
+/// version 0, an unparseable end leaves it open-ended.
 fn parse_ranges(ranges: &[OsvRange]) -> Vec<(Version, Option<RangeEnd>)> {
     let mut pairs = Vec::new();
     for range in ranges.iter().filter(|r| r.is_versioned()) {
@@ -653,7 +672,7 @@ fn parse_ranges(ranges: &[OsvRange]) -> Vec<(Version, Option<RangeEnd>)> {
                 if let Some(prev) = open.take() {
                     pairs.push((prev, None));
                 }
-                open = intro.parse::<Version>().ok();
+                open = Some(intro.parse().unwrap_or_else(|_| Version::new([0])));
             } else if let Some((end, inclusive)) = event.end() {
                 if let Some(intro) = open.take() {
                     let end = end.parse::<Version>().ok().map(|v| {
@@ -943,6 +962,35 @@ mod tests {
         assert!(advisories_for(&db, "widget", "2.21.0").is_empty());
         // A PYSEC advisory never blocks — it is audit-only.
         assert!(blocking_advisories(&db, "widget", Some("2.19.0")).is_empty());
+    }
+
+    #[test]
+    fn listed_versions_and_unreadable_ranges_still_block() {
+        let zip = osv_zip(&[(
+            "M.json",
+            serde_json::json!({
+                "id": "MAL-2024-0048",
+                "affected": [{
+                    "package": {"ecosystem": "PyPI", "name": "widget"},
+                    "ranges": [
+                        {"type": "ECOSYSTEM",
+                         "events": [{"introduced": "8.3.41"}, {"fixed": "8.3.47"}]},
+                        {"type": "ECOSYSTEM",
+                         "events": [{"introduced": "not a version"}, {"fixed": "1.5"}]},
+                    ],
+                    "versions": ["8.3.41", "8.2.99"],
+                }],
+            }),
+        )]);
+        let db = parse_feed(&zip).unwrap();
+        let blocked = |v| !blocking_advisories(&db, "widget", Some(v)).is_empty();
+        assert!(blocked("8.3.42"));
+        // Listed in `versions` but outside every range.
+        assert!(blocked("8.2.99"));
+        // An unreadable `introduced` opens its range at 0.
+        assert!(blocked("1.4"));
+        assert!(!blocked("1.5"));
+        assert!(!blocked("8.3.47"));
     }
 
     #[test]

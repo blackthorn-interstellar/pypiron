@@ -14,8 +14,20 @@ use axum::http::Method;
 use crate::bucket_health::{HealthState, WorkerHealthSnapshot};
 use crate::clock::unix_now_secs;
 
-/// Route groups, by path prefix. Order matches the counter matrix.
+/// Route group labels, in [`Route`] order: the counter matrix's rows.
 pub(crate) const ROUTES: [&str; 6] = ["simple", "files", "legacy", "health", "metrics", "other"];
+
+/// What a request is for. Policy (`--require-repo`, probe gating) names the
+/// variant; only the counters use it as an index into [`ROUTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Simple,
+    Files,
+    Legacy,
+    Health,
+    Metrics,
+    Other,
+}
 /// Status classes. Order matches the counter matrix.
 const STATUS_CLASSES: [&str; 4] = ["2xx", "3xx", "4xx", "5xx"];
 
@@ -37,7 +49,7 @@ pub enum StorageOp {
 /// Index of the `files` route and the `2xx` status class in the matrix above.
 /// The dashboard's "files served" tile is files-route successes; naming the
 /// indices (and asserting them in a test) keeps that out of magic numbers.
-const ROUTE_FILES: usize = 1;
+const ROUTE_FILES: usize = Route::Files as usize;
 const CLASS_2XX: usize = 0;
 
 /// Cap on distinct repo labels. Repos are client-supplied (the `repo=` tag
@@ -58,24 +70,24 @@ struct BucketMetricState {
     topology_write_fenced: bool,
 }
 
-/// Index into [`ROUTES`] for a request. Path-keyed, except that an upload on
-/// one of `/legacy`'s aliases (`POST /`, `/simple`, `/simple/` — see the
-/// router) is an upload, not an index read.
-pub fn route_group(method: &Method, path: &str) -> usize {
+/// The [`Route`] of a request. Path-keyed, except that an upload on one of
+/// `/legacy`'s aliases (`POST /`, `/simple`, `/simple/` — see the router) is
+/// an upload, not an index read.
+pub fn route_group(method: &Method, path: &str) -> Route {
     if *method == Method::POST && matches!(path, "/" | "/simple" | "/simple/") {
-        2
+        Route::Legacy
     } else if path == "/simple" || path.starts_with("/simple/") {
-        0
+        Route::Simple
     } else if path.starts_with("/files/") {
-        1
+        Route::Files
     } else if path == "/legacy" || path.starts_with("/legacy/") {
-        2
+        Route::Legacy
     } else if path == "/health" || path == "/ready" {
-        3
+        Route::Health
     } else if path == "/metrics" {
-        4
+        Route::Metrics
     } else {
-        5
+        Route::Other
     }
 }
 
@@ -271,7 +283,8 @@ impl Metrics {
 
     /// Count a request against a project attribution tag. The tag must
     /// already be sanitized (label-safe charset) by the caller.
-    pub fn record_repo(&self, tag: &str, route: usize) {
+    pub fn record_repo(&self, tag: &str, route: Route) {
+        let route = route as usize;
         let mut map = self.repo_requests.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(counts) = map.get_mut(tag) {
             counts[route] += 1;
@@ -419,14 +432,14 @@ impl Metrics {
         self.blocked_downloads.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_request(&self, route: usize, status: u16) {
+    pub fn record_request(&self, route: Route, status: u16) {
         let class = match status {
             200..=299 => 0,
             300..=399 => 1,
             400..=499 => 2,
             _ => 3,
         };
-        self.requests[route][class].fetch_add(1, Ordering::Relaxed);
+        self.requests[route as usize][class].fetch_add(1, Ordering::Relaxed);
     }
 
     /// One backend call of the given class went through the Storage trait.
@@ -962,27 +975,48 @@ mod tests {
 
     #[test]
     fn route_groups_classify_paths() {
-        assert_eq!(ROUTES[route_group(&Method::GET, "/simple/")], "simple");
         assert_eq!(
-            ROUTES[route_group(&Method::GET, "/simple/six/index.json")],
+            ROUTES[route_group(&Method::GET, "/simple/") as usize],
             "simple"
         );
         assert_eq!(
-            ROUTES[route_group(&Method::GET, "/files/six/six.whl")],
+            ROUTES[route_group(&Method::GET, "/simple/six/index.json") as usize],
+            "simple"
+        );
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/files/six/six.whl") as usize],
             "files"
         );
-        assert_eq!(ROUTES[route_group(&Method::GET, "/legacy/")], "legacy");
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/legacy/") as usize],
+            "legacy"
+        );
         // The upload aliases count as uploads only when they are one.
         for alias in ["/", "/simple", "/simple/"] {
-            assert_eq!(ROUTES[route_group(&Method::POST, alias)], "legacy");
+            assert_eq!(ROUTES[route_group(&Method::POST, alias) as usize], "legacy");
         }
-        assert_eq!(ROUTES[route_group(&Method::GET, "/")], "other");
-        assert_eq!(ROUTES[route_group(&Method::GET, "/simple")], "simple");
-        assert_eq!(ROUTES[route_group(&Method::POST, "/simple/six/")], "simple");
-        assert_eq!(ROUTES[route_group(&Method::GET, "/health")], "health");
-        assert_eq!(ROUTES[route_group(&Method::GET, "/ready")], "health");
-        assert_eq!(ROUTES[route_group(&Method::GET, "/metrics")], "metrics");
-        assert_eq!(ROUTES[route_group(&Method::GET, "/nope")], "other");
+        assert_eq!(ROUTES[route_group(&Method::GET, "/") as usize], "other");
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/simple") as usize],
+            "simple"
+        );
+        assert_eq!(
+            ROUTES[route_group(&Method::POST, "/simple/six/") as usize],
+            "simple"
+        );
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/health") as usize],
+            "health"
+        );
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/ready") as usize],
+            "health"
+        );
+        assert_eq!(
+            ROUTES[route_group(&Method::GET, "/metrics") as usize],
+            "metrics"
+        );
+        assert_eq!(ROUTES[route_group(&Method::GET, "/nope") as usize], "other");
     }
 
     #[test]
@@ -1198,12 +1232,12 @@ mod tests {
     fn project_tags_cap_into_overflow() {
         let m = Metrics::new();
         for i in 0..MAX_PROJECT_TAGS {
-            m.record_repo(&format!("tag{i}"), 0);
+            m.record_repo(&format!("tag{i}"), Route::Simple);
         }
-        m.record_repo("one-too-many", 0);
-        m.record_repo("and-another", 0);
+        m.record_repo("one-too-many", Route::Simple);
+        m.record_repo("and-another", Route::Simple);
         // Known tags still count past the cap.
-        m.record_repo("tag0", 0);
+        m.record_repo("tag0", Route::Simple);
         let text = m.render();
         assert!(!text.contains("one-too-many"));
         assert!(!text.contains("and-another"));

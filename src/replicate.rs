@@ -3528,9 +3528,13 @@ async fn sweep_bucket_markers(
 /// against each other bucket through the merge rules. Marker delivery has its
 /// own faster worker task; coupling it here would let one dead source delay a
 /// healthy peer's lost-marker repair. A no-op on a single-bucket node.
-pub async fn reconcile(state: &AppState, pinned: &Pinned) -> Result<()> {
+///
+/// Returns whether the pass settled the backfill sentinels: `false` when one is
+/// still standing (or could not be read), so the caller retries soon instead of
+/// leaving a new bucket off region reads for a whole interval.
+pub async fn reconcile(state: &AppState, pinned: &Pinned) -> Result<bool> {
     if !state.buckets.is_multi() {
-        return Ok(());
+        return Ok(true);
     }
     require_replication_unfenced(state)?;
     if !bucket_eligible(state, pinned.index) {
@@ -3600,22 +3604,25 @@ pub async fn reconcile(state: &AppState, pinned: &Pinned) -> Result<()> {
     // read affinity return region reads to it. An unclean pass keeps them and
     // names the buckets it is still fencing, and why.
     let clean = unproven.is_empty();
-    match drain_backfill_sentinels(state, clean).await {
+    let settled = match drain_backfill_sentinels(state, clean).await {
         Ok(fenced) if !clean && !fenced.is_empty() => {
             warn!(fenced=?fenced, reasons=?unproven, "reconcile: backfill sentinel held; these buckets serve no region reads until a clean pass");
+            false
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(e) if clean => {
             warn!(error=?e, "reconcile: fleet converged but backfill sentinel drain failed; retrying next pass");
+            false
         }
         Err(e) => {
             warn!(error=?e, reasons=?unproven, "reconcile: pass not clean and the backfill sentinels could not be listed");
+            false
         }
-    }
+    };
     state
         .metrics
         .set_reconcile_diff_duration(started.elapsed().as_secs_f64());
-    Ok(())
+    Ok(settled)
 }
 
 /// A bounded, in-order scan of the distinct package names under `packages/` on

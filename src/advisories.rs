@@ -876,6 +876,9 @@ fn note_source_result<T>(
 /// quarantine is enforced independently of `--malware-block` (see
 /// `serve::advisory_byte_gate`) — gating them behind the feed is what left
 /// followers with an empty quarantine set forever whenever the feed was off.
+///
+/// Returns `false` while the leader's source poll stands failed, so the worker
+/// re-polls it on a short backoff instead of a full reconcile interval later.
 pub async fn refresh(
     ctx: RefreshCtx<'_>,
     feed: Option<&str>,
@@ -883,7 +886,7 @@ pub async fn refresh(
     is_leader: bool,
     poll_source: bool,
     memo: &mut RefreshMemo,
-) {
+) -> bool {
     let has_source = feed.is_some();
     let leads_source = enabled && is_leader && has_source;
     let mut refreshed_ok = false;
@@ -958,7 +961,7 @@ pub async fn refresh(
     // Everything below is about the OSV snapshot: with the feature off there is
     // no staleness to gauge and nothing is "armed but unfed".
     if !enabled {
-        return;
+        return true;
     }
 
     // The read-liveness gauge arms only once a snapshot is actually loaded — an
@@ -996,6 +999,7 @@ pub async fn refresh(
     } else if has_snapshot {
         memo.unfed_warned = false;
     }
+    !memo.source_failing
 }
 
 /// Leader half: poll the source and persist verbatim only when the content
@@ -2090,7 +2094,8 @@ async fn walk_csv(
 /// un-block withdrawn ones. Purely additive — a failure degrades to daily-baseline
 /// behavior, never fail-open. `feed` is the `.../all.zip` URL; the CSV and
 /// per-advisory URLs are its siblings. Runs on every node (not leader-gated).
-pub async fn probe(ctx: RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) {
+/// Returns whether the source answered.
+pub async fn probe(ctx: RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) -> bool {
     let result = probe_once(&ctx, feed, memo).await;
     if let Some(armed) = note_source_result(
         &mut memo.source_failing,
@@ -2104,6 +2109,7 @@ pub async fn probe(ctx: RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) {
             ctx.metrics.malware_probe_ok();
         }
     }
+    !memo.source_failing
 }
 
 /// The probe cycle proper. Returns whether a cycle ran (a snapshot was loaded);

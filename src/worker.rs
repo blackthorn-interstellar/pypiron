@@ -565,6 +565,108 @@ fn intent_is_ignored(nonce: &str, ignored_nonce: Option<&str>) -> bool {
     ignored_nonce == Some(nonce)
 }
 
+/// How soon a failed periodic job is retried instead of waiting out its own
+/// interval: one 503 must not cost a daily job a day.
+const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How soon the leader re-polls an advisory source that failed or was refused.
+/// Longer than [`RETRY_INTERVAL`]: a refusal can come after the whole 32 MB
+/// download, and the source is someone else's bucket.
+const ADVISORY_SOURCE_RETRY: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// One background job of the worker loop: at most one run in flight, the next
+/// one due an interval after the last STARTED, or [`RETRY_INTERVAL`] after it
+/// when that run failed. Retry-after-failure lives here so no job has to
+/// remember it; each job only reports whether its run succeeded.
+struct Periodic {
+    last: Option<Instant>,
+    running: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    /// Seconds the last finished run took (see [`Periodic::due_spaced`]).
+    took_secs: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Periodic {
+    /// `on_boot: false` holds the first run back a full interval.
+    fn new(on_boot: bool) -> Self {
+        Self {
+            last: (!on_boot).then(Instant::now),
+            running: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            took_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// Make the next check due at once (a run in flight still finishes first).
+    fn reset(&mut self) {
+        self.last = None;
+    }
+
+    fn idle(&self) -> bool {
+        !self.running.load(Ordering::SeqCst)
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// `interval`, cut to the retry interval while the last run stands failed.
+    fn interval(&self, interval: std::time::Duration) -> std::time::Duration {
+        if self.failed() {
+            interval.min(RETRY_INTERVAL)
+        } else {
+            interval
+        }
+    }
+
+    fn elapsed(&self, spacing: std::time::Duration) -> bool {
+        self.idle() && self.last.is_none_or(|t| t.elapsed() >= spacing)
+    }
+
+    fn due(&self, interval: std::time::Duration) -> bool {
+        self.elapsed(self.interval(interval))
+    }
+
+    /// [`Periodic::due`] for the corpus-sized passes: additionally never spend
+    /// more than ~1/10th of wall time on the job, however the interval (or a
+    /// retry) is set relative to corpus size.
+    fn due_spaced(&self, interval: std::time::Duration) -> bool {
+        let floor = self.took_secs.load(Ordering::Relaxed).saturating_mul(10);
+        self.elapsed(
+            self.interval(interval)
+                .max(std::time::Duration::from_secs(floor)),
+        )
+    }
+
+    /// Start a run; `job` resolves to whether it succeeded. Call only when
+    /// [`Periodic::idle`] (which `due` implies). The in-flight flag clears on
+    /// drop — including a panic unwind inside the job. Without that a panicking
+    /// run leaves the flag stuck and the job is never scheduled again, silently
+    /// disabling self-healing. A run that panics counts as failed.
+    fn spawn(&mut self, job: impl std::future::Future<Output = bool> + Send + 'static) {
+        struct Running(Arc<AtomicBool>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.last = Some(Instant::now());
+        self.running.store(true, Ordering::SeqCst);
+        self.failed.store(true, Ordering::SeqCst);
+        let guard = Running(self.running.clone());
+        let failed = self.failed.clone();
+        let took_secs = self.took_secs.clone();
+        tokio::spawn(async move {
+            // Bound to a name (not `_`) so it lives for the whole task.
+            let _guard = guard;
+            let started = Instant::now();
+            let ok = job.await;
+            took_secs.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            failed.store(!ok, Ordering::SeqCst);
+        });
+    }
+}
+
 pub async fn run_worker_until(
     state: Arc<AppState>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -614,69 +716,47 @@ pub async fn run_worker_until(
     // stores no fingerprint and re-arms the package's dirty marker instead
     // (`audit_certificate`). Note that no lease separates these two: this
     // concurrency exists on a single, undisputed leader.
-    let mut last_audit: Option<Instant> = if state.audit_on_boot {
-        None
-    } else {
-        Some(Instant::now())
-    };
-    // Adaptive spacing: never spend more than ~1/10th of wall time auditing,
-    // no matter how the interval is configured relative to corpus size.
-    let last_audit_secs = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let audit_failed = Arc::new(AtomicBool::new(false));
-    let sweep_running = Arc::new(AtomicBool::new(false));
-    let reconcile_running = Arc::new(AtomicBool::new(false));
-    let replication_running = Arc::new(AtomicBool::new(false));
-    let warm_running = Arc::new(AtomicBool::new(false));
-    let counter_compact_running = Arc::new(AtomicBool::new(false));
-    // Clears the in-flight flag on drop — including a panic unwind inside the
-    // spawned audit. Without it, a panicking sweep leaves the flag stuck `true`
-    // and no further sweep is ever scheduled, silently disabling self-healing.
-    struct SweepGuard(Arc<AtomicBool>);
-    impl Drop for SweepGuard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
+    let mut audit_job = Periodic::new(state.audit_on_boot);
+    let mut reconcile_job = Periodic::new(state.audit_on_boot);
+    let mut warm_job = Periodic::new(true);
+    let mut counter_compact_job = Periodic::new(true);
     let mut last_inventory_refresh: Option<Instant> = None;
     let mut last_counter_flush: Option<Instant> = None;
-    let mut last_counter_compact: Option<Instant> = None;
     let mut last_bucket_maintenance: Option<Instant> = None;
     // The `_repl/` sweep runs on its own slow backstop (repl_sweep_interval),
     // decoupled from the 1 s worker tick, plus immediately on a bucket heal
     // (repl_sweep_requested). `None` fires one sweep on boot to drain any notes
     // a predecessor left.
-    let mut last_repl_sweep: Option<Instant> = None;
+    let mut repl_sweep_job = Periodic::new(true);
     // Advisory refresh is always-on (never gated on multi-bucket): the malware
     // block set and audit index are global truth-cache. `None` fires one refresh
     // on the first tick; the memo carries the leader's conditional-GET etag and
     // failing/unfed state (warn on transition, not per attempt). It is spawned off
     // the loop's critical path (a full 30 MB refetch must not head-of-line-block
-    // index/marker work), so the memo is shared and an in-flight flag prevents
-    // overlap.
+    // index/marker work), so the memo is shared and the job never overlaps
+    // itself. It stands failed for as long as the leader's source poll does.
     //
     // This flag gates the OSV zip feed half of that tick and nothing else. The
     // tick itself runs either way: the PEP 792 quarantined-set reload is not the
     // feed's to gate (see the call site below).
     let advisory_enabled = state.advisory_feed.is_some() || state.malware_block;
-    let mut last_advisory_refresh: Option<Instant> = None;
+    let mut advisory_job = Periodic::new(true);
     // The leader's source refetch, on the reconcile cadence. Only a leader
     // stamps it, so a newly promoted one polls the source at once.
     let mut last_advisory_source_poll: Option<Instant> = None;
     let advisory_memo = Arc::new(tokio::sync::Mutex::new(
         crate::advisories::RefreshMemo::default(),
     ));
-    let advisory_running = Arc::new(AtomicBool::new(false));
     // Quarantine poll (every node, its own cadence — see the call site). `None`
     // fires one poll on the first tick, so a node that booted while another was
     // publishing catches up in a second rather than in a poll interval.
-    let mut last_quarantine_poll: Option<Instant> = None;
-    let quarantine_poll_running = Arc::new(AtomicBool::new(false));
+    let mut quarantine_poll_job = Periodic::new(true);
     // Malware probe (every node): block a newly-published MAL-* advisory within
     // minutes, ahead of the daily feed. Inert unless blocking is armed, the
     // interval is nonzero, and the feed is the OSV `all.zip` URL (its CSV and
     // per-advisory siblings are what the probe polls). Spawned like the advisory
     // tick so a slow fetch can't stall the loop; the memo is per-node (no shared
-    // state), an in-flight flag serializes runs.
+    // state).
     let probe_enabled = state.malware_block
         && !state.malware_probe.is_zero()
         && state
@@ -684,20 +764,14 @@ pub async fn run_worker_until(
             .as_deref()
             .and_then(crate::advisories::probe_base)
             .is_some();
-    let mut last_probe: Option<Instant> = None;
+    let mut probe_job = Periodic::new(true);
     let probe_memo = Arc::new(tokio::sync::Mutex::new(
         crate::advisories::ProbeMemo::default(),
     ));
-    let probe_running = Arc::new(AtomicBool::new(false));
     let mut block_memo = BlockMemo::default();
     // The marker tick runs on its own task (see the spawn site): at most one,
     // re-run as soon as it ends when a pass wanted one while it was busy.
     let mut tick_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut last_reconcile: Option<Instant> = if state.audit_on_boot {
-        None
-    } else {
-        Some(Instant::now())
-    };
     loop {
         // Nudges make selected-bucket indexes visible quickly, but must not
         // multiply the documented multi-bucket probe/LIST cadence. All periodic
@@ -712,8 +786,8 @@ pub async fn run_worker_until(
             if authority_generation.is_some() {
                 // The leader on the newly selected bucket must audit its own
                 // views and refresh bucket-local inventory.
-                last_audit = None;
-                last_reconcile = None;
+                audit_job.reset();
+                reconcile_job.reset();
                 last_inventory_refresh = None;
             }
             if let Some(old) = lease.take() {
@@ -798,15 +872,19 @@ pub async fn run_worker_until(
         // the old rules. Only the leader's source refetch (and its re-seed) keeps
         // the reconcile cadence.
         let advisory_forced = state.advisory_reload_asap.load(Ordering::SeqCst);
+        // A source that failed its last poll is re-polled on a short backoff:
+        // one blip must not leave the block rules a day stale.
+        let source_interval = if advisory_job.failed() {
+            state.reconcile_interval.min(ADVISORY_SOURCE_RETRY)
+        } else {
+            state.reconcile_interval
+        };
         let source_due = is_leader
             && (advisory_forced
-                || last_advisory_source_poll
-                    .is_none_or(|t| t.elapsed() >= state.reconcile_interval));
-        let advisory_due = advisory_forced
-            || source_due
-            || last_advisory_refresh.is_none_or(|t| t.elapsed() >= state.quarantine_poll_interval);
-        if advisory_due && !advisory_running.swap(true, Ordering::SeqCst) {
-            last_advisory_refresh = Some(Instant::now());
+                || last_advisory_source_poll.is_none_or(|t| t.elapsed() >= source_interval));
+        let advisory_due =
+            advisory_forced || source_due || advisory_job.due(state.quarantine_poll_interval);
+        if advisory_due && advisory_job.idle() {
             if source_due {
                 last_advisory_source_poll = Some(Instant::now());
             }
@@ -816,10 +894,8 @@ pub async fn run_worker_until(
             let job_state = state.clone();
             let pinned = selected.clone();
             let memo = advisory_memo.clone();
-            let guard = SweepGuard(advisory_running.clone());
             let leader = is_leader;
-            tokio::spawn(async move {
-                let _guard = guard;
+            advisory_job.spawn(async move {
                 let mut memo = memo.lock().await;
                 // Peers the leader-authored control singletons replicate onto.
                 let replicas = job_state.singleton_replicas(pinned.index);
@@ -836,7 +912,7 @@ pub async fn run_worker_until(
                     source_due,
                     &mut memo,
                 )
-                .await;
+                .await
             });
         }
 
@@ -844,59 +920,50 @@ pub async fn run_worker_until(
         // set another node published. This is the propagation path for a freeze,
         // so it runs on its OWN short cadence and is deliberately not folded into
         // the advisory tick above — that one serializes behind the leader's
-        // 32 MB OSV refetch through `advisory_running`, which would leave a compromised project
+        // 32 MB OSV refetch (one advisory run at a time), which would leave a compromised project
         // downloadable on every node but the one that received the freeze.
         // Steady state is one 1-key LIST per node per interval; the body is read
         // only when the key actually moved. Spawned like the other ticks so a slow
         // storage call never stalls the loop.
-        if last_quarantine_poll.is_none_or(|t| t.elapsed() >= state.quarantine_poll_interval)
-            && !quarantine_poll_running.swap(true, Ordering::SeqCst)
-        {
-            last_quarantine_poll = Some(Instant::now());
+        if quarantine_poll_job.due(state.quarantine_poll_interval) {
             let job_state = state.clone();
             let pinned = selected.clone();
-            let guard = SweepGuard(quarantine_poll_running.clone());
-            tokio::spawn(async move {
-                let _guard = guard;
+            quarantine_poll_job.spawn(async move {
                 crate::advisories::poll_quarantined(pinned.storage.as_ref(), &job_state.advisories)
                     .await;
+                true
             });
         }
 
         // Malware probe tick (EVERY node): poll OSV's per-advisory feed to block a
         // fresh MAL-* advisory ahead of the daily snapshot. Spawned off the loop
-        // like the advisory refresh; the in-flight flag serializes runs.
-        if probe_enabled {
-            let due = last_probe.is_none_or(|t| t.elapsed() >= state.malware_probe);
-            if due && !probe_running.swap(true, Ordering::SeqCst) {
-                last_probe = Some(Instant::now());
-                let job_state = state.clone();
-                let pinned = selected.clone();
-                let memo = probe_memo.clone();
-                let guard = SweepGuard(probe_running.clone());
-                if let Some(feed) = job_state.advisory_feed.clone() {
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        let mut memo = memo.lock().await;
-                        crate::advisories::probe(
-                            crate::advisories::RefreshCtx {
-                                storage: pinned.storage.as_ref(),
-                                slot: &job_state.advisories,
-                                metrics: &job_state.metrics,
-                                // The probe only mutates the in-memory overlay; it
-                                // writes no control singleton, so it needs no peers.
-                                replicas: &[],
-                            },
-                            &feed,
-                            &mut memo,
-                        )
-                        .await;
-                        // An advisory burst is cheaper as one snapshot refresh.
-                        if memo.take_reload_request() {
-                            job_state.advisory_reload_asap.store(true, Ordering::SeqCst);
-                        }
-                    });
-                }
+        // like the advisory refresh.
+        if probe_enabled && probe_job.due(state.malware_probe) {
+            let job_state = state.clone();
+            let pinned = selected.clone();
+            let memo = probe_memo.clone();
+            if let Some(feed) = job_state.advisory_feed.clone() {
+                probe_job.spawn(async move {
+                    let mut memo = memo.lock().await;
+                    let ok = crate::advisories::probe(
+                        crate::advisories::RefreshCtx {
+                            storage: pinned.storage.as_ref(),
+                            slot: &job_state.advisories,
+                            metrics: &job_state.metrics,
+                            // The probe only mutates the in-memory overlay; it
+                            // writes no control singleton, so it needs no peers.
+                            replicas: &[],
+                        },
+                        &feed,
+                        &mut memo,
+                    )
+                    .await;
+                    // An advisory burst is cheaper as one snapshot refresh.
+                    if memo.take_reload_request() {
+                        job_state.advisory_reload_asap.store(true, Ordering::SeqCst);
+                    }
+                    ok
+                });
             }
         }
 
@@ -921,33 +988,29 @@ pub async fn run_worker_until(
         // different node holds the selected bucket's index lease.
         let repl_sweep_forced = state.repl_sweep_requested.load(Ordering::SeqCst);
         let repl_sweep_due = state.buckets.is_multi()
-            && (repl_sweep_forced
-                || last_repl_sweep.is_none_or(|t| t.elapsed() >= state.repl_sweep_interval));
-        if repl_sweep_due && !replication_running.swap(true, Ordering::SeqCst) {
+            && (repl_sweep_forced || repl_sweep_job.due(state.repl_sweep_interval));
+        if repl_sweep_due && repl_sweep_job.idle() {
             // Consume the heal request only once a sweep actually starts, so a
             // request arriving while a sweep is already in flight is not lost.
             state.repl_sweep_requested.store(false, Ordering::SeqCst);
-            last_repl_sweep = Some(Instant::now());
             let state = state.clone();
-            let guard = SweepGuard(replication_running.clone());
-            tokio::spawn(async move {
-                let _guard = guard;
-                if let Err(e) = crate::replicate::sweep_all_markers(&state).await {
+            repl_sweep_job.spawn(async move {
+                let result = crate::replicate::sweep_all_markers(&state).await;
+                if let Err(e) = &result {
                     error!(error=?e, "replicate: marker sweep failed");
                 }
+                result.is_ok()
             });
         }
         // Rebuild each warm copy's own indexes. Each bucket-local lease keeps
         // duplicate work cheap, but selected-bucket leadership is irrelevant:
         // another node may be the only one with a working path to this bucket.
-        if bucket_maintenance_due && !warm_running.swap(true, Ordering::SeqCst) {
+        if bucket_maintenance_due && warm_job.idle() {
             let state = state.clone();
             let leases = warm_leases.clone();
             let selected_index = selected.index;
-            let guard = SweepGuard(warm_running.clone());
             let excludes_verified = excludes_verified.clone();
-            tokio::spawn(async move {
-                let _guard = guard;
+            warm_job.spawn(async move {
                 let jobs = state
                     .buckets
                     .handles()
@@ -1002,23 +1065,25 @@ pub async fn run_worker_until(
                         }
                     });
                 futures::future::join_all(jobs).await;
+                true
             });
         }
 
         // The lost-marker backstop is likewise safe to duplicate. Run it on
         // every node so one lease holder's asymmetric network path cannot make
-        // another node's healthy path useless.
-        let reconcile_due = state.buckets.is_multi()
-            && last_reconcile.is_none_or(|t| t.elapsed() >= state.reconcile_interval);
-        if reconcile_due && !reconcile_running.swap(true, Ordering::SeqCst) {
-            last_reconcile = Some(Instant::now());
+        // another node's healthy path useless. A pass that errored, or left a
+        // freshly-added bucket fenced off region reads, retries on the short
+        // backoff: a one-second blip must not cost that region a day.
+        if state.buckets.is_multi() && reconcile_job.due_spaced(state.reconcile_interval) {
             let state = state.clone();
             let pinned = selected.clone();
-            let guard = SweepGuard(reconcile_running.clone());
-            tokio::spawn(async move {
-                let _guard = guard;
-                if let Err(e) = crate::replicate::reconcile(&state, &pinned).await {
-                    error!(error=?e, "reconcile failed");
+            reconcile_job.spawn(async move {
+                match crate::replicate::reconcile(&state, &pinned).await {
+                    Ok(settled) => settled,
+                    Err(e) => {
+                        error!(error=?e, "reconcile failed");
+                        false
+                    }
                 }
             });
         }
@@ -1046,47 +1111,27 @@ pub async fn run_worker_until(
             }
             // A failed audit skipped its whole tail (quarantined-set repair,
             // inventory baseline, advisory report, checkpoint), so it retries
-            // on a short backoff: one 503 must not cost those a full interval.
-            let interval = if audit_failed.load(Ordering::Relaxed) {
-                state.reconcile_interval.min(AUDIT_RETRY_INTERVAL)
-            } else {
-                state.reconcile_interval
-            };
-            let spacing = interval.max(std::time::Duration::from_secs(
-                last_audit_secs.load(Ordering::Relaxed) * 10,
-            ));
-            let due = last_audit.is_none_or(|t| t.elapsed() >= spacing);
-            if due && !sweep_running.swap(true, Ordering::SeqCst) {
-                last_audit = Some(Instant::now());
-                let failed_out = audit_failed.clone();
+            // on the short backoff: one 503 must not cost those a full interval.
+            if audit_job.due_spaced(state.reconcile_interval) {
                 let state = state.clone();
                 // This is the exact bucket/generation whose lease authorized the
                 // audit. The health task may switch selection before the spawned
                 // task starts; never re-pin onto that new bucket under the old
                 // bucket's lease.
                 let pinned = selected.clone();
-                let duration_out = last_audit_secs.clone();
-                let guard = SweepGuard(sweep_running.clone());
-                tokio::spawn(async move {
-                    // Held for the task's lifetime; its Drop clears the flag on
-                    // normal return or panic. Bound to a name (not `_`) so it
-                    // isn't dropped immediately.
-                    let _guard = guard;
-                    let started = Instant::now();
-                    let failed = tokio::select! {
+                audit_job.spawn(async move {
+                    tokio::select! {
                         result = audit(&state, &pinned, false) => {
                             if let Err(e) = &result {
                                 error!(error=?e, "audit failed");
                             }
-                            result.is_err()
+                            result.is_ok()
                         }
                         _ = wait_until_generation_changes(&state, pinned.generation) => {
                             warn!(generation=pinned.generation, "audit cancelled after bucket selection changed");
-                            false
+                            true
                         }
-                    };
-                    failed_out.store(failed, Ordering::Relaxed);
-                    duration_out.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                    }
                 });
             }
             // Counter compaction (LEADER only): freeze finished days into one file
@@ -1107,24 +1152,20 @@ pub async fn run_worker_until(
             // that routes around the dark bucket. Health drops an unreachable bucket
             // from the peer list within a cycle, so this only bites in the window
             // before it notices; spawning removes the window instead of guessing how
-            // long a legitimate pass may take. The in-flight flag serializes passes,
+            // long a legitimate pass may take. Passes never overlap,
             // and abandoning one at shutdown is safe: compaction recomputes from
             // immutable segments and is idempotent.
-            let compact_due = last_counter_compact
-                .is_none_or(|t| t.elapsed() >= state.counters.rollup_interval());
-            if compact_due && !counter_compact_running.swap(true, Ordering::SeqCst) {
-                last_counter_compact = Some(Instant::now());
+            if counter_compact_job.due(state.counters.rollup_interval()) {
                 let job_state = state.clone();
                 let primary_index = selected.index;
-                let guard = SweepGuard(counter_compact_running.clone());
-                tokio::spawn(async move {
-                    let _guard = guard;
+                counter_compact_job.spawn(async move {
                     let peers = job_state.counter_rollup_peers(primary_index);
                     let discarded = job_state.counters.compact(&peers).await;
                     job_state
                         .metrics
                         .counter_segments_discarded
                         .fetch_add(discarded, Ordering::Relaxed);
+                    true
                 });
             }
             // The tick can run many seconds on S3 with a backlog, and is aborted
@@ -1203,10 +1244,6 @@ pub async fn run_worker_until(
 /// from. They are views of views — regenerable, never trusted over truth. A
 /// lost shard merely means its packages rebuild once.
 pub(crate) const STATE_PREFIX: &str = "_state/";
-
-/// How soon a failed audit is retried (still spaced by ten times its own
-/// duration), instead of waiting out `reconcile_interval`.
-const AUDIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often each node refreshes its in-memory inventory from the persisted
 /// view. Followers never rebuild, so this is how the leader's value reaches
@@ -4939,6 +4976,34 @@ async fn write_global_indexes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_or_panicked_periodic_run_retries_soon() {
+        const DAY: std::time::Duration = std::time::Duration::from_secs(86400);
+        async fn settle(job: &Periodic) {
+            while !job.idle() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut job = Periodic::new(true);
+        assert!(job.due(DAY), "a boot run is due at once");
+
+        job.spawn(async { false });
+        assert!(!job.due(std::time::Duration::ZERO), "one run at a time");
+        settle(&job).await;
+        assert_eq!(job.interval(DAY), RETRY_INTERVAL);
+        assert!(!job.due(DAY), "the retry still waits out its backoff");
+
+        job.spawn(async { true });
+        settle(&job).await;
+        assert_eq!(job.interval(DAY), DAY);
+
+        job.spawn(async { panic!("job blew up") });
+        settle(&job).await;
+        assert_eq!(job.interval(DAY), RETRY_INTERVAL);
+
+        assert!(!Periodic::new(false).due(DAY), "no boot run when held back");
+    }
     use crate::app::{AccessLogFormat, ArtifactDelivery};
     use crate::buckets::{BucketHandle, BucketSet, Pinned};
     use crate::names::PrivateNames;

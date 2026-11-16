@@ -151,6 +151,30 @@ def test_quarantine_holds_when_the_derived_set_is_gone(pypiron_bin, tmp_path):
     _assert_blocked_on_first_request(pypiron_bin, data_dir, file_path, off, None)
 
 
+def test_an_unreadable_project_status_does_not_refuse_a_download(pypiron_bin, tmp_path):
+    """Being unable to check a quarantine is not a quarantine. The byte gate
+    reads the stored status to back up its in-memory set; when that read fails
+    the download used to answer 503, so a storage hiccup on one small object
+    took every file of the project down with it. The loaded set has already
+    answered, and the bytes are served on it."""
+    data_dir = tmp_path / "data"
+    pkg = "stillserved"
+    wheel = make_wheel(pkg, "1.0.0", tmp_path)
+    proc, base, log_path = _hand_start(pypiron_bin, data_dir, ["--advisory-feed", ""])
+    try:
+        _mirror_upload(base, wheel)
+        wait_for_file_in_index(f"{base}/simple/", pkg, wheel.name)
+        # A directory where the status object belongs: every read of it errors.
+        (data_dir / "packages" / pkg / ".project-status.json").mkdir()
+        code, _, _ = http_get(f"{base}/files/{pkg}/{wheel.name}")
+        assert code == 200, f"an unreadable project status refused the download ({code})"
+        assert "project status unreadable" in log_path.read_text(), (
+            "the status read did not fail, so this test proved nothing"
+        )
+    finally:
+        kill_process_tree(proc)
+
+
 def _global_names(base: str) -> set:
     code, body, _ = http_get(f"{base}/simple/index.json")
     if code != 200:

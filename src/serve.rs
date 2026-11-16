@@ -955,10 +955,13 @@ pub(crate) async fn files_get(
     // is gated too), and the teed fill, whose first byte is emitted after this
     // returns. A blocked artifact's `.metadata`/`.provenance` describe the
     // blocked file and are refused with it; a `Range` request on the same URL
-    // always was. Origin and the project status are judged on the write home.
+    // always was. Origin is judged on the write home; the project status is read
+    // where the bytes are, and an unreadable one never refuses a download.
     // The common path is a hash probe plus one status read per project per
     // [`cache::FENCE_CACHE_TTL`], so sitting this high costs the hot path little.
-    if let Some(resp) = advisory_byte_gate(&state, &write_pinned, &pkg, artifact_filename).await {
+    if let Some(resp) =
+        advisory_byte_gate(&state, &read_pinned, &write_pinned, &pkg, artifact_filename).await
+    {
         return resp;
     }
 
@@ -1203,11 +1206,15 @@ fn blocked_response(value: serde_json::Value) -> Response<Body> {
 /// origin read that proves the name isn't private — OSV names live in
 /// PyPI's namespace, and origin exclusivity is the proof that a same-named private
 /// package is not that package. `pinned` is the write-pin (origin claims and
-/// statuses are judged on the write home). Fail-closed throughout: an
-/// unclaimed/mirror origin or an origin read error on a hit blocks, and an
-/// unreadable status is a 503.
+/// is judged on the write home). The status is read on `read_pinned`, the bucket
+/// the bytes come from, so a download never waits on the write bucket; statuses
+/// replicate to every bucket. An unreadable status is not a verdict: the
+/// in-memory set already answered, so the download proceeds on it (dev/VISION.md,
+/// availability beats integrity). A known hit still fails closed: an
+/// unclaimed/mirror origin or an origin read error on a hit blocks.
 async fn advisory_byte_gate(
     state: &AppState,
+    read_pinned: &Pinned,
     pinned: &Pinned,
     pkg: &str,
     artifact_filename: &str,
@@ -1223,9 +1230,12 @@ async fn advisory_byte_gate(
     // the stored status is the truth, and is what still holds when the copy is
     // missing, unreadable, or not yet loaded on this node.
     let quarantined = snap.is_quarantined(pkg)
-        || match status_quarantined(state, pinned, pkg).await {
+        || match status_quarantined(state, read_pinned, pkg).await {
             Ok(quarantined) => quarantined,
-            Err(e) => return Some(read_error(e)),
+            Err(e) => {
+                warn!(error = ?e, %pkg, "advisory gate: project status unreadable; serving on the loaded quarantine set");
+                false
+            }
         };
     let version = infer_version_from_filename(artifact_filename);
     let ids: Vec<String> = if state.malware_block {

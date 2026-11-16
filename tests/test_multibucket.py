@@ -481,6 +481,31 @@ def test_fresh_startup_skips_a_blackholed_preferred_bucket(
         server_gen.close()
 
 
+def test_startup_keeps_a_bucket_whose_write_probe_cannot_finish(
+    minio_two_proxy, pypiron_bin, tmp_path_factory
+):
+    """Booting never requires a write to succeed. The preferred bucket answers
+    reads but its startup conditional-write probe hangs; the node used to mark
+    the bucket away and serve from the fallback (and a single-bucket node
+    refused to start). It reads fine, so it is selected."""
+    minio = minio_two_proxy
+    a, b = minio["buckets"]
+    prestamp_topology(minio, (a, b))
+    minio["faults"].hold_puts(a, "_staging/")
+    server_gen = _start_s3_server(
+        tmp_path_factory,
+        pypiron_bin,
+        minio,
+        extra_env={"PYPIRON_AUDIT_ON_BOOT": "false"},
+    )
+    try:
+        server = next(server_gen)
+        assert _selected_bucket(server) == a
+    finally:
+        minio["faults"].recover(a)
+        server_gen.close()
+
+
 def test_multi_bucket_s3_stream_survives_more_than_read_idle_timeout(
     s3_server_multi_failover, tmp_path
 ):

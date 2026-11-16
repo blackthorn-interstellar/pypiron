@@ -136,10 +136,12 @@ async fn gate(handles: &[BucketHandle], tolerate_outage: bool, probe: bool) -> R
                      not write to this store",
                     handle.name
                 ),
-                Err(error) if tolerate_outage && is_outage(&error) => {
-                    warn!(bucket=%handle.name, error=%error, "bucket unavailable during conditional-write probe; skipping");
-                    skipped.push(index);
-                    continue;
+                // The stamp read above already cleared this bucket for reads, and
+                // booting never requires a write to succeed (dev/VISION.md): a
+                // store that is read-only, over quota, or briefly away still
+                // serves. Only a demonstrated failure to enforce refuses.
+                Err(error) if tolerate_outage => {
+                    warn!(bucket=%handle.name, error=%error, "could not probe conditional writes; starting anyway, writes to this bucket are unverified");
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {

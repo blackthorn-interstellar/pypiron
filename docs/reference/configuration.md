@@ -109,7 +109,7 @@ These apply to every bucket of the same backend:
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `--s3-endpoint-url URL` | `PYPIRON_S3_ENDPOINT_URL` | none | S3-compatible endpoint (MinIO et al.); every `s3://` bucket. The store must enforce conditional writes (`If-None-Match`, `If-Match`); the server checks at startup and refuses one that ignores them. Set `AWS_DISABLE_BULK_DELETE=true` if the store lacks multi-object delete. |
+| `--s3-endpoint-url URL` | `PYPIRON_S3_ENDPOINT_URL` | none | S3-compatible endpoint (MinIO et al.); every `s3://` bucket. The store must enforce conditional writes (`If-None-Match`, `If-Match`); the server checks at startup and refuses one that ignores them. A store it cannot write to at startup (read-only, over quota, briefly away) still starts and serves, with a warning. Set `AWS_DISABLE_BULK_DELETE=true` if the store lacks multi-object delete. |
 | `--s3-force-path-style` | `PYPIRON_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing; every `s3://` bucket. |
 | `--gcs-service-account-path PATH` | `PYPIRON_GCS_SERVICE_ACCOUNT_PATH` | none | GCS service-account JSON key. Enables presigned redirects. |
 | `--gcs-endpoint-url URL` | `PYPIRON_GCS_ENDPOINT_URL` | none | GCS local emulator or custom endpoint. |

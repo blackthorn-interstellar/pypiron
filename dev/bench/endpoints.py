@@ -109,14 +109,12 @@ ENDPOINTS: list = [
         method="GET",
         path="/files/{pkg}/{filename}",
         routes=(("GET", "/files/:package/:filename"),),
-        # 5 = the body, the three marker HEADs (delete, freeze, and the
-        # demotion fence an evacuated fleet can leave behind), and the project
-        # status the byte gate refuses a quarantined project on. Single-bucket
-        # reads the markers once per artifact key, and the status once per
-        # project, per cache::FENCE_CACHE_TTL (src/serve.rs
-        # single_bucket_file_visible, status_quarantined), so only the cold hit
-        # pays them; the warm hits stay at the body alone.
-        cold_ops={"read": 5},
+        # 4 = the body plus the three marker HEADs (delete, freeze, and the
+        # demotion fence an evacuated fleet can leave behind). Single-bucket
+        # reads those markers once per artifact key per cache::FENCE_CACHE_TTL
+        # (src/serve.rs single_bucket_file_visible), so only the cold hit pays
+        # them; the warm hits stay at the body alone.
+        cold_ops={"read": 4},
         warm_ops={"read": 1},
         bytes_range=(0, 10),
     ),

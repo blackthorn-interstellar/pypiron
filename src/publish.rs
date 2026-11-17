@@ -2215,8 +2215,6 @@ async fn write_project_status(
     status::advance_status(storage, &pkg, &doc, status_origin)
         .await
         .map_err(|e| internal("write", e))?;
-    // The byte gate remembers what the status said; make it read this one.
-    state.serve_cache.invalidate(&status::status_key(&pkg));
 
     // Fold the change into the byte gate NOW: arm this node in memory, and publish
     // the one-name increment so every other node adopts it on its next quarantine

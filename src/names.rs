@@ -256,12 +256,12 @@ impl fmt::Display for PrivateNames {
     }
 }
 
-/// Best-effort version extraction from an artifact filename.
 /// Whether the filename carries a source-dist extension.
 pub fn is_sdist_filename(filename: &str) -> bool {
     strip_sdist_ext(filename).is_some()
 }
 
+/// Best-effort version extraction from an artifact filename.
 /// Authoritative for `.whl`/sdist uploads — publishing rejects a `version` that
 /// disagrees with the name (PEP 427/625 require them to correspond), so the
 /// project page and the advisory byte gate can both rule on the filename alone.

@@ -21,8 +21,8 @@
 //! under steady load an index rarely changes second-to-second, so the herd's
 //! dominant cost — re-gzip + re-SHA of identical bytes, every TTL — disappears.
 //! Invalidation stays a hard drop: no stale-while-revalidate shortcut survives
-//! it, so a same-process rebuild is visible the instant it lands — bar a fill
-//! already in flight, which can re-insert once (see [`IndexCache::invalidate`]).
+//! it, so a same-process rebuild is visible the instant it lands: a fill
+//! already in flight is revoked too (see [`IndexCache::invalidate`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -86,6 +86,35 @@ def test_proxy_serves_and_caches_upstream_package(proxy_pair, tmp_path):
     assert body2 == body
 
 
+def test_unreadable_ownership_serves_the_local_index_not_an_outage(proxy_pair, tmp_path):
+    """Who owns a name decides whether upstream may answer for it. When that
+    record cannot be read the proxy must not ask upstream — but it used to
+    answer 503 for a package whose index and files it already holds. It serves
+    what is local."""
+    upstream, proxy = proxy_pair["upstream"], proxy_pair["proxy"]
+    pkg = "heldlocal"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    _upload(upstream, wheel, pkg)
+    code, _, _ = http_get(f"{proxy['base_url']}/files/{pkg}/{wheel.name}")
+    assert code == 200
+    local_index = proxy["data_dir"] / "simple" / pkg / "index.json"
+    deadline = time.time() + 30
+    while not local_index.exists():
+        assert time.time() < deadline, "the proxy never indexed its cached file"
+        time.sleep(0.2)
+
+    # A directory where the ownership record belongs: every read of it errors.
+    origin = proxy["data_dir"] / "packages" / pkg / ".origin"
+    origin.unlink()
+    origin.mkdir()
+
+    data = get_index_json(proxy["simple"], pkg)
+    assert wheel.name in [f["filename"] for f in data["files"]]
+    assert "ownership unreadable" in proxy["log_path"].read_text(), (
+        "the ownership read did not fail, so this test proved nothing"
+    )
+
+
 @contextlib.contextmanager
 def _relaunched_proxy(pypiron_bin, data_dir, upstream_base_url):
     """Start a proxy over an existing data dir. Only a restart clears the 60s

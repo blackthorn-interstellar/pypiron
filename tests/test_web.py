@@ -474,6 +474,45 @@ def test_project_page_fills_request_host_from_shared_cache(disk_server, tmp_path
     assert "pypiron-base-url" not in b
 
 
+def _storage_reads(server) -> int:
+    _, body, _ = http_get(f"{server['base_url']}/metrics")
+    m = re.search(r'^pypiron_storage_ops_total\{op="read"\} (\d+)$', body.decode(), re.M)
+    assert m, "storage read counter missing from /metrics"
+    return int(m.group(1))
+
+
+def test_unknown_version_404s_without_the_sidecar_scan(disk_server, tmp_path):
+    """An unknown version must 404 off the package listing alone. The full render
+    reads a sidecar per artifact file and its negative result is never cached, so
+    a client cycling `/project/<pkg>/<random>/` would otherwise force a full
+    package scan per request (request amplification). Counted in storage reads:
+    the miss costs less than one read per file, the real page at least that."""
+    files = 6
+    for n in range(files):
+        upload_legacy(
+            disk_server["legacy"],
+            make_wheel("scanpkg", f"{n + 1}.0.0", tmp_path),
+            username=disk_server["user"],
+            password=disk_server["password"],
+        )
+        wait_for_file_in_index(
+            disk_server["simple"], "scanpkg", f"scanpkg-{n + 1}.0.0-py3-none-any.whl"
+        )
+
+    before = _storage_reads(disk_server)
+    code, _, _ = http_get(f"{disk_server['base_url']}/project/scanpkg/9.9.9/")
+    assert code == 404
+    miss = _storage_reads(disk_server) - before
+    assert miss < files, f"unknown version paid for the per-file scan ({miss} reads)"
+
+    before = _storage_reads(disk_server)
+    code, body, _ = http_get(f"{disk_server['base_url']}/project/scanpkg/1.0.0/")
+    assert code == 200
+    assert "scanpkg==1.0.0" in body.decode()
+    hit = _storage_reads(disk_server) - before
+    assert hit >= files, f"the real page should read every sidecar; the counter saw {hit}"
+
+
 def test_version_page_redirect_does_not_reflect_traversal(disk_server, tmp_path):
     """A non-normalized name 301s to the canonical URL, but the (not-yet-
     validated) version segment is percent-encoded so a `..%2f..%2f` payload can't

@@ -3553,11 +3553,16 @@ async fn write_global_html_stamp(
 pub async fn global_package_names(state: &AppState, storage: &dyn Storage) -> Result<Vec<String>> {
     let mut guard = state.global_names.lock().await;
     if let (Some(cached), true) = (guard.as_ref(), storage.supports_leases()) {
-        let stored = storage
+        // Could not check is not stale: list the names already loaded.
+        match storage
             .head_etag(&format!("{SIMPLE_PREFIX}index.json"))
-            .await?;
-        if stored != cached.etag {
-            *guard = None;
+            .await
+        {
+            Ok(stored) if stored != cached.etag => *guard = None,
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = ?e, "package browser: stored index unreadable; listing the names already loaded")
+            }
         }
     }
     if guard.is_none() {

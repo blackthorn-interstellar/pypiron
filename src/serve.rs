@@ -629,16 +629,24 @@ async fn proxy_package_index(
     // Free in single-bucket mode (no I/O) and skipped by the recheck below.
     let before = match require_settled_package_read(state, storage, pkg).await {
         Ok(claim) => claim,
-        Err(e) => return ControlFlow::Break(read_error(e)),
+        Err(e) => {
+            warn!(error = ?e, %pkg, "proxy: ownership unreadable; serving the local index only");
+            return ControlFlow::Continue(true);
+        }
     };
     match proxy::eligible(state, storage, pkg).await {
         Ok(true) => {}
         Ok(false) => return ControlFlow::Continue(false),
         // Scope not read yet: serve what is local, else the retryable outage.
         Err(e) if e.is::<proxy::ScopePending>() => return ControlFlow::Continue(true),
-        // Origin unreadable is an outage: never answer "what owns this name"
-        // questions optimistically (the dependency-confusion direction).
-        Err(e) => return ControlFlow::Break(read_error(e)),
+        // Origin unreadable: never answer "what owns this name" optimistically
+        // (the dependency-confusion direction), so nothing comes from upstream.
+        // What is already local is still served; with nothing local the caller
+        // answers the retryable outage.
+        Err(e) => {
+            warn!(error = ?e, %pkg, "proxy: ownership unreadable; serving the local index only");
+            return ControlFlow::Continue(true);
+        }
     }
     let rendered = match proxy
         .package_index(state, storage, pkg, format.is_json())

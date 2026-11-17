@@ -1967,9 +1967,21 @@ impl Proxy {
             // already-cached artifact never re-fetches the listing — only the
             // durable `.project-status.json`, folded into the byte gate's
             // quarantined set by the audit sweep, blocks those bytes.
-            self.persist_observed_status(state, pkg, &found.status)
-                .await;
-            self.persist_observed_yanks(state, pkg, &found.files).await;
+            //
+            // Off the request: these are storage writes (and, multi-bucket, a
+            // wait on peers), and a read never waits on a write (dev/VISION.md).
+            // The page renders from the listing in hand either way.
+            if let Some(proxy) = state.proxy.clone() {
+                let (state, pkg, found) = (state.clone(), pkg.to_string(), found.clone());
+                tokio::spawn(async move {
+                    proxy
+                        .persist_observed_status(&state, &pkg, &found.status)
+                        .await;
+                    proxy
+                        .persist_observed_yanks(&state, &pkg, &found.files)
+                        .await;
+                });
+            }
         }
         let mut map = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();

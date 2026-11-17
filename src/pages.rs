@@ -638,28 +638,52 @@ async fn compute_download_board(state: &AppState) -> Vec<(String, u64)> {
     ranked
 }
 
-/// The download leaderboard, served from a short TTL cache so a public homepage
-/// (where every viewer sees the activity panel) doesn't rescan the counter store
-/// on every request. Returns up to the top 500 packages; callers slice as needed.
-async fn download_leaderboard(state: &AppState) -> Vec<(String, u64)> {
-    {
-        let guard = state
-            .download_board
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, board)) = guard.as_ref() {
-            if at.elapsed() < DOWNLOAD_BOARD_TTL {
-                return board.clone();
-            }
-        }
-    }
-    let board = compute_download_board(state).await;
-    let mut guard = state
+/// How long a page waits for a leaderboard refresh before serving the board it
+/// already has. A refresh normally reads a handful of new counter segments and
+/// lands well inside this; the first scan after a restart, or a slow store, does
+/// not, and the page must not wait on it.
+const DOWNLOAD_BOARD_WAIT: Duration = Duration::from_secs(1);
+
+/// One leaderboard refresh at a time, process-wide.
+static DOWNLOAD_BOARD_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cached_download_board(state: &AppState) -> Option<(bool, Vec<(String, u64)>)> {
+    let guard = state
         .download_board
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    *guard = Some((std::time::Instant::now(), board.clone()));
-    board
+    guard
+        .as_ref()
+        .map(|(at, board)| (at.elapsed() < DOWNLOAD_BOARD_TTL, board.clone()))
+}
+
+/// The download leaderboard, up to the top 500 packages; callers slice as
+/// needed. Served from memory: a board older than [`DOWNLOAD_BOARD_TTL`] is
+/// refreshed in a background task, and the request waits for that only up to
+/// [`DOWNLOAD_BOARD_WAIT`] before answering with the last board (empty when
+/// there has never been one). The refresh runs to completion either way, so a
+/// slow counter store costs a stale panel, never a slow or failed page.
+async fn download_leaderboard(state: &Arc<AppState>) -> Vec<(String, u64)> {
+    if let Some((true, board)) = cached_download_board(state) {
+        return board;
+    }
+    let task_state = state.clone();
+    let refresh = tokio::spawn(async move {
+        let _one = DOWNLOAD_BOARD_REFRESH.lock().await;
+        if matches!(cached_download_board(&task_state), Some((true, _))) {
+            return; // a refresh ahead of this one already landed
+        }
+        let board = compute_download_board(&task_state).await;
+        let mut guard = task_state
+            .download_board
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((std::time::Instant::now(), board));
+    });
+    let _ = tokio::time::timeout(DOWNLOAD_BOARD_WAIT, refresh).await;
+    cached_download_board(state)
+        .map(|(_, board)| board)
+        .unwrap_or_default()
 }
 
 /// Characters refused raw in a redirect path segment — anything that could

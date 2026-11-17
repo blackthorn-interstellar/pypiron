@@ -305,6 +305,32 @@ impl Config {
 /// recompute of the same inputs yields the identical object (idempotent freeze).
 type BucketMap = BTreeMap<String, BTreeMap<String, u64>>;
 
+/// Running totals for one open day, and what they were summed from, so the next
+/// scan reads only what is new (see [`Counters::summarize_open_day`]).
+#[derive(Default)]
+struct OpenDay {
+    /// Whether a scan has populated this yet.
+    started: bool,
+    /// The frozen rollup keys folded in. Any change means a compaction ran.
+    frozen: std::collections::BTreeSet<String>,
+    /// Per bucket, the segment keys folded in.
+    seen: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    totals: BTreeMap<String, u64>,
+    total: u64,
+    any: bool,
+}
+
+/// How one pass over an open day ended.
+enum Scan {
+    /// The totals are current. `complete` is false when a frozen rollup could
+    /// not be read: the answer stands for this query but is not kept.
+    Done { complete: bool },
+    /// Something already summed was compacted away; start over from nothing.
+    Stale,
+    /// The day's rollup prefix could not be listed; no answer this time.
+    Failed,
+}
+
 /// The on-disk shape of both a flushed segment and a frozen day-shard file.
 #[derive(Serialize, Deserialize, Default)]
 struct Segment {
@@ -462,6 +488,11 @@ pub struct Counters {
     /// flush until the next interval flush, so a failing bucket is retried once
     /// per interval rather than once per incoming event.
     flush_failed: AtomicBool,
+    /// What the live scan of each open `(metric, day)` has already summed. A
+    /// segment is written once and never changed, so a scan reads only the
+    /// segments that appeared since the last one. The lock is held across the
+    /// scan, which also makes concurrent queries share one.
+    open_days: tokio::sync::Mutex<std::collections::HashMap<(String, String), OpenDay>>,
 }
 
 impl Counters {
@@ -478,6 +509,7 @@ impl Counters {
             flush_wake: tokio::sync::Notify::new(),
             flush_due: AtomicBool::new(false),
             flush_failed: AtomicBool::new(false),
+            open_days: tokio::sync::Mutex::default(),
         }
     }
 
@@ -496,6 +528,7 @@ impl Counters {
             flush_wake: tokio::sync::Notify::new(),
             flush_due: AtomicBool::new(false),
             flush_failed: AtomicBool::new(false),
+            open_days: tokio::sync::Mutex::default(),
         }
     }
 
@@ -1156,7 +1189,9 @@ impl Counters {
     /// frozen shard file that raced in win over that shard's open segments. Open
     /// segments are summed across the pinned `primary` and every `peer` bucket, so
     /// a day split over buckets by a mid-day selection change stays whole; a peer
-    /// that is down contributes nothing (the declared loss). `None` when no shard
+    /// that is down contributes what was last summed from it, or nothing if it
+    /// was never reached (the declared loss). What each scan summed is remembered
+    /// ([`OpenDay`]), so the next one reads only the new segments. `None` when no shard
     /// on any reachable bucket has data for the day.
     async fn summarize_open_day(
         &self,
@@ -1165,75 +1200,39 @@ impl Counters {
         metric: &str,
         day: &str,
     ) -> Option<DaySummary> {
-        let mut totals: BTreeMap<String, u64> = BTreeMap::new();
-        let mut total: u64 = 0;
-        let mut any = false;
-
-        // Frozen shard files are near-always absent for an open day, but honor
-        // any that raced in — a leader ahead of this clock-behind querier whose
-        // best-effort summary write failed — so they still win over stragglers.
-        // Replicated, so the primary's copy stands in for the whole fleet; one
-        // prefix LIST replaces the 37 blind per-shard frozen GETs. A rollup is
-        // frozen per `(shard, bucket)`, so that pair is what it retires.
-        let mut frozen: std::collections::HashSet<(char, String)> =
-            std::collections::HashSet::new();
-        let day_prefix = format!("{DAY_PREFIX}{metric}/{day}/");
-        // A transient failure listing the frozen prefix must not be read as "no
-        // frozen shards": treating it as empty would then sum the open segments
-        // of shards that were already retired into a frozen rollup, undercounting
-        // the day. Bail to `None` so the next poll retries with a full picture —
-        // the same discipline `sum_segments` uses on a transient read.
-        let frozen_keys = match primary.list(&day_prefix).await {
-            Ok(keys) => keys,
-            Err(_) => return None,
-        };
-        for k in frozen_keys {
-            let Some((shard, bucket)) = frozen_shard_of(&k) else {
-                continue; // a _summary variant or a stray key
-            };
-            let bucket = bucket.to_string();
-            if let Ok(Some(bytes)) = primary.get(&k).await {
-                let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
-                fold_buckets(&seg.buckets, &mut totals, &mut total);
-                frozen.insert((shard, bucket));
-                any = true;
+        let mut days = self.open_days.lock().await;
+        // Days that have left the live window are never scanned again.
+        let oldest = day_str(
+            OffsetDateTime::now_utc()
+                .date()
+                .saturating_sub(time::Duration::days(self.cfg.grace_days + 1)),
+        );
+        days.retain(|(_, d), _| *d >= oldest);
+        let slot = (metric.to_string(), day.to_string());
+        let mut state = days.remove(&slot).unwrap_or_default();
+        // At most two passes: one on top of what is remembered and, when a
+        // compaction invalidated that, one from nothing (which cannot be stale).
+        for _ in 0..2 {
+            match scan_open_day(&mut state, primary, peers, metric, day).await {
+                Scan::Done { complete } => {
+                    let out = state
+                        .any
+                        .then(|| rank_summary(state.totals.clone(), state.total));
+                    if complete {
+                        days.insert(slot, state);
+                    }
+                    return out;
+                }
+                Scan::Stale => state = OpenDay::default(),
+                Scan::Failed => {
+                    if state.started {
+                        days.insert(slot, state);
+                    }
+                    return None;
+                }
             }
         }
-
-        // Open segments for every shard this bucket has not frozen, summed in one
-        // pass per reachable bucket. A per-bucket read failure drops only that
-        // bucket's share of the open day (the declared loss window), never the
-        // whole day. Segments are never replicated, so deduping by bucket identity
-        // makes the sum robust to the same bucket appearing twice — a selection
-        // switch racing between the pin and the peer enumeration — which would
-        // otherwise double-count.
-        let seg_prefix = format!("{SEG_PREFIX}{metric}/{day}/");
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for store in std::iter::once(primary).chain(peers.iter().map(|p| p.as_ref())) {
-            if !seen.insert(store.bucket().to_string()) {
-                continue;
-            }
-            let listed = match store.list(&seg_prefix).await {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            let open: Vec<String> = listed
-                .into_iter()
-                .filter(|k| {
-                    seg_shard_of(k)
-                        .is_some_and(|s| !frozen.contains(&(s, store.bucket().to_string())))
-                })
-                .collect();
-            if open.is_empty() {
-                continue;
-            }
-            if let Some(buckets) = sum_segments(store, &open).await {
-                fold_buckets(&buckets, &mut totals, &mut total);
-                any = true;
-            }
-        }
-
-        any.then(|| rank_summary(totals, total))
+        None
     }
 
     /// Sum the day-shard across every bucket: a bucket's frozen rollup wins over
@@ -1414,6 +1413,104 @@ fn seg_shard_of(key: &str) -> Option<char> {
     }
 }
 
+/// Bring `state` up to date with one open day's objects, reading only what it
+/// has not already summed.
+///
+/// Frozen shard files are near-always absent for an open day, but honor any
+/// that raced in — a leader ahead of this clock-behind querier whose best-effort
+/// summary write failed — so they still win over stragglers. Replicated, so the
+/// primary's copy stands in for the whole fleet; one prefix LIST replaces the 37
+/// blind per-shard frozen GETs. A rollup is frozen per `(shard, bucket)`, so
+/// that pair is what it retires.
+///
+/// Segments are immutable and only a compaction deletes them, so a remembered
+/// segment that is gone, or any change to the frozen set, means the remembered
+/// totals count something a rollup now holds: [`Scan::Stale`], and the caller
+/// starts over.
+async fn scan_open_day(
+    state: &mut OpenDay,
+    primary: &dyn ObjectStore,
+    peers: &[Box<dyn ObjectStore>],
+    metric: &str,
+    day: &str,
+) -> Scan {
+    let mut complete = true;
+    let day_prefix = format!("{DAY_PREFIX}{metric}/{day}/");
+    // A transient failure listing the frozen prefix must not be read as "no
+    // frozen shards": treating it as empty would then sum the open segments
+    // of shards that were already retired into a frozen rollup, undercounting
+    // the day. Bail so the next poll retries with a full picture — the same
+    // discipline `sum_segments` uses on a transient read.
+    let frozen_now: std::collections::BTreeSet<String> = match primary.list(&day_prefix).await {
+        // A `_summary` variant or a stray key is not a frozen shard.
+        Ok(keys) => keys
+            .into_iter()
+            .filter(|k| frozen_shard_of(k).is_some())
+            .collect(),
+        Err(_) => return Scan::Failed,
+    };
+    if state.started && frozen_now != state.frozen {
+        return Scan::Stale;
+    }
+    let mut frozen: std::collections::HashSet<(char, String)> = std::collections::HashSet::new();
+    for k in &frozen_now {
+        let Some((shard, bucket)) = frozen_shard_of(k) else {
+            continue;
+        };
+        if state.started {
+            frozen.insert((shard, bucket.to_string()));
+            continue; // already folded in
+        }
+        if let Ok(Some(bytes)) = primary.get(k).await {
+            let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
+            fold_buckets(&seg.buckets, &mut state.totals, &mut state.total);
+            frozen.insert((shard, bucket.to_string()));
+            state.any = true;
+        } else {
+            complete = false;
+        }
+    }
+    state.frozen = frozen_now;
+    state.started = true;
+
+    // Open segments for every shard this bucket has not frozen, summed in one
+    // pass per reachable bucket. A per-bucket read failure leaves that bucket
+    // at what was last summed from it, never drops the whole day. Segments are
+    // never replicated, so deduping by bucket identity makes the sum robust to
+    // the same bucket appearing twice — a selection switch racing between the
+    // pin and the peer enumeration — which would otherwise double-count.
+    let seg_prefix = format!("{SEG_PREFIX}{metric}/{day}/");
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for store in std::iter::once(primary).chain(peers.iter().map(|p| p.as_ref())) {
+        let bucket = store.bucket().to_string();
+        if !visited.insert(bucket.clone()) {
+            continue;
+        }
+        let listed = match store.list(&seg_prefix).await {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let open: std::collections::HashSet<String> = listed
+            .into_iter()
+            .filter(|k| seg_shard_of(k).is_some_and(|s| !frozen.contains(&(s, bucket.clone()))))
+            .collect();
+        let seen = state.seen.entry(bucket).or_default();
+        if seen.iter().any(|k| !open.contains(k)) {
+            return Scan::Stale;
+        }
+        let fresh: Vec<String> = open.into_iter().filter(|k| !seen.contains(k)).collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        if let Some(buckets) = sum_segments(store, &fresh).await {
+            fold_buckets(&buckets, &mut state.totals, &mut state.total);
+            seen.extend(fresh);
+            state.any = true;
+        }
+    }
+    Scan::Done { complete }
+}
+
 /// Sum a set of segment objects into one [`BucketMap`]. Returns `None` on any
 /// transient read failure, so a caller never acts on a partial view — and on a
 /// segment that was listed but is gone. Only a compaction deletes segments, so
@@ -1423,22 +1520,33 @@ fn seg_shard_of(key: &str) -> Option<char> {
 /// the segments that could correct it were deleted.
 async fn sum_segments(store: &dyn ObjectStore, seg_keys: &[String]) -> Option<BucketMap> {
     let mut acc: BucketMap = BTreeMap::new();
-    for k in seg_keys {
-        match store.get(k).await {
-            Ok(Some(bytes)) => {
-                let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
-                for (bucket, keys) in seg.buckets {
-                    let dest = acc.entry(bucket).or_default();
-                    for (key, c) in keys {
-                        *dest.entry(key).or_insert(0) += c;
+    // Addition commutes, so the reads run side by side: a busy day is thousands
+    // of small objects, each a round trip on S3.
+    for batch in seg_keys.chunks(SEGMENT_READ_CONCURRENCY) {
+        let mut reads = Vec::with_capacity(batch.len());
+        for k in batch {
+            reads.push(store.get(k));
+        }
+        for read in futures::future::join_all(reads).await {
+            match read {
+                Ok(Some(bytes)) => {
+                    let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
+                    for (bucket, keys) in seg.buckets {
+                        let dest = acc.entry(bucket).or_default();
+                        for (key, c) in keys {
+                            *dest.entry(key).or_insert(0) += c;
+                        }
                     }
                 }
+                Ok(None) | Err(_) => return None,
             }
-            Ok(None) | Err(_) => return None,
         }
     }
     Some(acc)
 }
+
+/// Segment reads in flight at once in [`sum_segments`].
+const SEGMENT_READ_CONCURRENCY: usize = 16;
 
 /// Parsed view of ONE bucket's `_counters/` key space for a compaction pass.
 /// Rollups authored by another bucket and mirrored here are deliberately absent
@@ -2594,6 +2702,67 @@ mod tests {
             2
         );
         assert_eq!(sums[&day].top["flask/flask-3.0.0-py3-none-any.whl"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeat_open_day_query_reads_only_the_new_segments() {
+        // The homepage leaderboard re-reads the open days every minute. Segments
+        // never change, so a second query must not fetch the ones already summed.
+        let store = MemStore::default();
+        let today = day_str(OffsetDateTime::now_utc().date());
+        for n in 0..3 {
+            store
+                .put(
+                    &format!("{SEG_PREFIX}downloads/{today}/r/inc-{n}.json"),
+                    seg_bytes("requests/r-1.0.whl", 1),
+                )
+                .await
+                .unwrap();
+        }
+        let c = engine(store.clone(), Config::default());
+        let d = OffsetDateTime::now_utc().date();
+        assert_eq!(c.query_summaries("downloads", d, d).await[&today].total, 3);
+
+        // Make every already-summed segment unreadable, then add one more.
+        *store.fail_get.lock().unwrap() = Some("/inc-".to_string());
+        store
+            .put(
+                &format!("{SEG_PREFIX}downloads/{today}/r/late-0.json"),
+                seg_bytes("requests/r-1.0.whl", 5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            c.query_summaries("downloads", d, d).await[&today].total,
+            8,
+            "the old segments were re-read, or the new one was missed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_day_compacted_after_a_query_is_not_double_counted() {
+        // What a scan remembered is void once a compaction folds those segments
+        // into a rollup: counting both would double the day.
+        let store = MemStore::default();
+        let d = OffsetDateTime::now_utc().date();
+        let today = day_str(d);
+        let seg = format!("{SEG_PREFIX}downloads/{today}/r/inc-0.json");
+        store
+            .put(&seg, seg_bytes("requests/r-1.0.whl", 4))
+            .await
+            .unwrap();
+        let c = engine(store.clone(), Config::default());
+        assert_eq!(c.query_summaries("downloads", d, d).await[&today].total, 4);
+
+        store
+            .put(
+                &frozen_key("downloads", &today, 'r', store.bucket()),
+                seg_bytes("requests/r-1.0.whl", 4),
+            )
+            .await
+            .unwrap();
+        store.delete(&[seg]).await.unwrap();
+        assert_eq!(c.query_summaries("downloads", d, d).await[&today].total, 4);
     }
 
     #[tokio::test]

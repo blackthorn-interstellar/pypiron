@@ -392,9 +392,10 @@ jobs:
           # and keep asking: a run that registers a moment after the PR opens is
           # otherwise never approved and then never seen.
           sec=0
-          for _ in $(seq 1 12); do
-            for rid in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
-                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id'); do
+          for pass in $(seq 1 12); do
+            parked=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
+                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id' || true)
+            for rid in $parked; do
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$rid/approve" \
                 || echo "::warning::could not approve run $rid — merge may stall on an expected check"
             done
@@ -404,7 +405,12 @@ jobs:
             # whatever the dispatch above already started.
             sec=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&per_page=100" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/security.yaml") | select(.conclusion != "action_required")] | length' || echo 0)
-            if [ "${sec:-0}" -gt 0 ]; then break; fi
+            # Not just "Security is moving": a run parked a beat later is never
+            # approved, and on a protected branch its empty check suite hides
+            # the dispatched run's checks, so the merge dies on "required status
+            # checks are expected" (seen on ultravin PR #119, 2026-11-16).
+            # Sweep for a minute, and until a pass finds nothing parked.
+            if [ "${sec:-0}" -gt 0 ] && [ "$pass" -ge 6 ] && [ -z "$parked" ]; then break; fi
             sleep 10
           done
           if [ "${sec:-0}" -eq 0 ]; then
@@ -736,15 +742,21 @@ jobs:
           gh workflow run docker.yml --ref "$BRANCH"
           head=$(gh pr view "$BRANCH" --json headRefOid --jq .headRefOid)
           sec=0
-          for _ in $(seq 1 12); do
-            for rid in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
-                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id'); do
+          for pass in $(seq 1 12); do
+            parked=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
+                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id' || true)
+            for rid in $parked; do
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$rid/approve" \
                 || echo "::warning::could not approve run $rid — merge may stall on an expected check"
             done
             sec=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&per_page=100" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/security.yaml") | select(.conclusion != "action_required")] | length' || echo 0)
-            if [ "${sec:-0}" -gt 0 ]; then break; fi
+            # Not just "Security is moving": a run parked a beat later is never
+            # approved, and on a protected branch its empty check suite hides
+            # the dispatched run's checks, so the merge dies on "required status
+            # checks are expected" (seen on ultravin PR #119, 2026-11-16).
+            # Sweep for a minute, and until a pass finds nothing parked.
+            if [ "${sec:-0}" -gt 0 ] && [ "$pass" -ge 6 ] && [ -z "$parked" ]; then break; fi
             sleep 10
           done
           if [ "${sec:-0}" -eq 0 ]; then
@@ -1123,15 +1135,21 @@ jobs:
           gh workflow run docker.yml --ref "$BRANCH"
           head=$(git rev-parse HEAD)
           sec=0
-          for _ in $(seq 1 12); do
-            for rid in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
-                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id'); do
+          for pass in $(seq 1 12); do
+            parked=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=action_required&head_sha=$head" \
+                --jq '.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | select(.path == ".github/workflows/ci.yml" or .path == ".github/workflows/security.yaml") | .id' || true)
+            for rid in $parked; do
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$rid/approve" \
                 || echo "::warning::could not approve run $rid — merge may stall on an expected check"
             done
             sec=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&per_page=100" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/security.yaml") | select(.conclusion != "action_required")] | length' || echo 0)
-            if [ "${sec:-0}" -gt 0 ]; then break; fi
+            # Not just "Security is moving": a run parked a beat later is never
+            # approved, and on a protected branch its empty check suite hides
+            # the dispatched run's checks, so the merge dies on "required status
+            # checks are expected" (seen on ultravin PR #119, 2026-11-16).
+            # Sweep for a minute, and until a pass finds nothing parked.
+            if [ "${sec:-0}" -gt 0 ] && [ "$pass" -ge 6 ] && [ -z "$parked" ]; then break; fi
             sleep 10
           done
           if [ "${sec:-0}" -eq 0 ]; then

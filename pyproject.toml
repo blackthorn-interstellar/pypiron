@@ -53,12 +53,11 @@ package = false
 # every resolve. Cargo's twin is `global-min-publish-age` in
 # .cargo/config.toml; the nightly lane (bump_deps.py) fails if they differ.
 exclude-newer = "14 days"
-# Security releases skip the cooldown: pin the package's cutoff to the fix's
-# release day in `exclude-newer-package = { pkg = "<RFC 3339>" }`. A dated
-# entry is a frozen cap, so it must go once the rolling window passes it —
-# the nightly lane (bump_deps.py) fails until it does.
-# soupsieve: GHSA-mmhr-3c5m-f64f (selector-matching DoS), fixed in 4.0.
-exclude-newer-package = { soupsieve = "2026-11-03T23:59:59Z" }
+# Security releases skip the cooldown: `exclude-newer-package = { pkg =
+# "<RFC 3339>" }`, right under `exclude-newer`, pins one package's cutoff to
+# its fix's upload time. The nightly lane (bump_deps.py) writes the entry when
+# an advisory names a fix inside the window, and drops it once the rolling
+# window passes it — a dated entry is a frozen cap, not an exception, by then.
 
 [dependency-groups]
 dev = [

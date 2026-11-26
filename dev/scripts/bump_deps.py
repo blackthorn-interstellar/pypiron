@@ -4,24 +4,41 @@ Freshly published releases are where supply-chain compromises live; an
 unattended nightly bump should never be the first installer. Both resolvers
 enforce the release-age cooldown themselves: uv through `[tool.uv]
 exclude-newer` in pyproject.toml, cargo through `[registry]
-global-min-publish-age` in .cargo/config.toml (Rust 1.100+). `cooldown` runs
-after `uv lock --upgrade` and `cargo update`: it refuses to go on when the two
-windows disagree or a dated security exception has outlived the window, then
-writes the report that becomes the PR body.
+global-min-publish-age` in .cargo/config.toml (Rust 1.100+). The one thing that
+skips the window is a security fix: a release an advisory names as the fix is
+taken the night it is known, whatever its age.
+
+`expire` runs before the resolvers and drops dated cooldown exceptions the
+window has caught up with. `cooldown` runs after `uv lock --upgrade` and `cargo
+update`: it refuses to go on when the two windows disagree, takes advisory
+fixes past the cooldown, then writes the report that becomes the PR body.
+`baseline` answers the merge gate's question: does this branch carry an
+advisory master does not?
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import subprocess
 import sys
 import tomllib
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
 Move = tuple[str, str, str]  # (name, old_version, new_version)
+Pin = tuple[str, str, str]  # (OSV ecosystem, name, version)
+
+OSV = "https://api.osv.dev/v1"
+LOCKS = {"Cargo.lock": "crates.io", "fuzz/Cargo.lock": "crates.io", "uv.lock": "PyPI"}
+PLAIN_VERSION = re.compile(r"\d+(\.\d+)*")  # a pre-release is never a fix target
+EXCEPTIONS_LINE = re.compile(r"^exclude-newer-package = \{.*\}\n", re.M)
+WINDOW_LINE = re.compile(r'^exclude-newer = "[^"\n]*"\n', re.M)
 
 
 def log(msg: str) -> None:
@@ -116,15 +133,204 @@ def expired_exceptions(pyproject_text: str, cutoff: datetime) -> list[str]:
     return out
 
 
+def set_exceptions(pyproject_text: str, exceptions: dict[str, str]) -> str:
+    """pyproject.toml with `[tool.uv] exclude-newer-package` set to exactly these.
+
+    The entry is one inline-table line, kept right under `exclude-newer`; an
+    empty set removes the line.
+    """
+    line = ""
+    if exceptions:
+        body = ", ".join(f'{name} = "{when}"' for name, when in sorted(exceptions.items()))
+        line = f"exclude-newer-package = {{ {body} }}\n"
+    if EXCEPTIONS_LINE.search(pyproject_text):
+        out = EXCEPTIONS_LINE.sub(lambda _: line, pyproject_text, count=1)
+    else:
+        out = WINDOW_LINE.sub(lambda m: m.group() + line, pyproject_text, count=1)
+    got = tomllib.loads(out).get("tool", {}).get("uv", {}).get("exclude-newer-package", {})
+    if got != exceptions:
+        raise ValueError("could not rewrite [tool.uv] exclude-newer-package in pyproject.toml")
+    return out
+
+
+def vkey(version: str) -> tuple[int, ...]:
+    """Numeric release key; trailing zeros dropped so 4.0 == 4.0.0."""
+    m = PLAIN_VERSION.match(version)
+    parts = [int(x) for x in m.group().split(".")] if m else []
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def pypi_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def lowest_fix(vuln: dict, ecosystem: str, name: str, version: str) -> str | None:
+    """The lowest release above `version` that an OSV record names as a fix."""
+    best = None
+    for affected in vuln.get("affected", []):
+        pkg = affected.get("package", {})
+        if pkg.get("ecosystem") != ecosystem or pypi_name(pkg.get("name", "")) != pypi_name(name):
+            continue
+        for rng in affected.get("ranges", []):
+            for event in rng.get("events", []) if rng.get("type") != "GIT" else []:
+                fix = event.get("fixed", "")
+                if not PLAIN_VERSION.fullmatch(fix) or vkey(fix) <= vkey(version):
+                    continue
+                if best is None or vkey(fix) < vkey(best):
+                    best = fix
+    return best
+
+
+def fix_targets(found: dict[Pin, list[dict]]) -> dict[Pin, str]:
+    """pin -> the release that clears every advisory on it that has a fix."""
+    out = {}
+    for pin, vulns in found.items():
+        fixes = [f for f in (lowest_fix(v, *pin) for v in vulns) if f]
+        if fixes:
+            out[pin] = max(fixes, key=vkey)
+    return out
+
+
+def advisory_keys(found: dict[Pin, list[dict]], pins: set[Pin]) -> set[tuple[str, str, str]]:
+    """(ecosystem, name, advisory id) for these pins — version left out on purpose.
+
+    A bump that moves a package from one affected version to another has not
+    added a finding.
+    """
+    return {
+        (eco, name, v["id"]) for (eco, name, ver) in pins for v in found.get((eco, name, ver), [])
+    }
+
+
+def http_json(url: str, body: dict | None = None) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "nightly-deps"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.load(resp)
+
+
+def osv_findings(pins: set[Pin]) -> dict[Pin, list[dict]]:
+    """pin -> its live OSV records (RustSec, GHSA, PyPA — what the scanners read)."""
+    order = sorted(pins)
+    records: dict[str, dict] = {}
+    out: dict[Pin, list[dict]] = {}
+    for i in range(0, len(order), 500):
+        chunk = order[i : i + 500]
+        queries = [{"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in chunk]
+        results = http_json(f"{OSV}/querybatch", {"queries": queries})["results"]
+        for pin, result in zip(chunk, results, strict=True):
+            for ref in result.get("vulns", []):
+                if ref["id"] not in records:
+                    records[ref["id"]] = http_json(f"{OSV}/vulns/{ref['id']}")
+                if "withdrawn" not in records[ref["id"]]:
+                    out.setdefault(pin, []).append(records[ref["id"]])
+    return out
+
+
+def lock_pins(read) -> dict[str, set[Pin]]:
+    """lockfile path -> its pins; `read(path)` supplies the text."""
+    return {
+        path: {(eco, name, v) for name, vs in versions(read(path)).items() for v in vs}
+        for path, eco in LOCKS.items()
+    }
+
+
+def tree_pins() -> dict[str, set[Pin]]:
+    return lock_pins(lambda path: (ROOT / path).read_text())
+
+
+def take_fixes(cutoff: datetime) -> tuple[list[str], list[str]]:
+    """Move every pin with an advisory to its fix, cooldown or not.
+
+    Returns report lines: fixes taken, and fixes that exist but could not be
+    reached mechanically (a semver-major jump, a constraint elsewhere in the
+    tree). Those stay findings for the merge gate and a human to judge.
+    """
+    before = tree_pins()
+    targets = fix_targets(osv_findings(set().union(*before.values())))
+    pyproject = ROOT / "pyproject.toml"
+    for path, pins in before.items():
+        for eco, name, version in sorted(pins & targets.keys()):
+            fix = targets[(eco, name, version)]
+            log(f"{path}: {name} {version} has an advisory fixed in {fix}")
+            if eco == "crates.io":
+                manifest = (
+                    ["--manifest-path", "fuzz/Cargo.toml"] if path.startswith("fuzz/") else []
+                )
+                cmd = ["cargo", "update", *manifest, f"{name}@{version}", "--precise", fix]
+                log("$ CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow " + " ".join(cmd))
+                env = dict(os.environ, CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE="allow")
+                subprocess.run(cmd, cwd=ROOT, env=env, check=False)
+                continue
+            files = http_json(f"https://pypi.org/pypi/{name}/{fix}/json")["urls"]
+            uploaded = max(f["upload_time_iso_8601"] for f in files)
+            if datetime.fromisoformat(uploaded) < cutoff:
+                continue  # not the cooldown holding it back; an exception would change nothing
+            text = pyproject.read_text()
+            current = (
+                tomllib.loads(text).get("tool", {}).get("uv", {}).get("exclude-newer-package", {})
+            )
+            pyproject.write_text(set_exceptions(text, {**current, pypi_name(name): uploaded}))
+            subprocess.run(["uv", "lock", "--upgrade-package", name], cwd=ROOT, check=False)
+    after = tree_pins()
+    taken, missed = [], []
+    for path, pins in before.items():
+        for eco, name, version in sorted(pins & targets.keys()):
+            fix = targets[(eco, name, version)]
+            gone = (eco, name, version) not in after[path]
+            (taken if gone else missed).append(f"`{name}` {version} → {fix} ({path})")
+    return taken, missed
+
+
+def cmd_expire(args: argparse.Namespace) -> int:
+    pyproject = ROOT / "pyproject.toml"
+    text = pyproject.read_text()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
+    expired = expired_exceptions(text, cutoff)
+    if expired:
+        current = tomllib.loads(text)["tool"]["uv"]["exclude-newer-package"]
+        keep = {name: when for name, when in current.items() if name not in expired}
+        pyproject.write_text(set_exceptions(text, keep))
+        log(
+            f"dropped cooldown exceptions the {args.days}-day window has passed: "
+            + ", ".join(expired)
+        )
+    return 0
+
+
+def cmd_baseline(args: argparse.Namespace) -> int:
+    def at(ref: str) -> set[Pin]:
+        pins = lock_pins(lambda path: sh(["git", "show", f"{ref}:{path}"], capture=True).stdout)
+        return set().union(*pins.values())
+
+    base, head = at(args.base), at(args.head)
+    found = osv_findings(base | head)
+    carried = advisory_keys(found, head)
+    new = carried - advisory_keys(found, base)
+
+    # Names come out of the branch's lockfiles, which nothing has vetted, and
+    # these lines end up in an issue and a PR comment.
+    def render(keys: set[tuple[str, str, str]]) -> str:
+        return ", ".join(
+            re.sub(r"[^A-Za-z0-9._-]", "?", f"{n}") + f" {i}" for _, n, i in sorted(keys)
+        )
+
+    lines = [f"new={render(new)}", f"open={render(carried)}"]
+    log("advisories on the branch that master does not carry: " + (render(new) or "none"))
+    log("advisories on the branch in all: " + (render(carried) or "none"))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write("\n".join(lines) + "\n")
+    return 0
+
+
 def cmd_cooldown(args: argparse.Namespace) -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
-    expired = expired_exceptions((ROOT / "pyproject.toml").read_text(), cutoff)
-    if expired:
-        log(
-            "expired cooldown exceptions in pyproject.toml [tool.uv] exclude-newer-package "
-            f"(the {args.days}-day window has passed them; delete them): " + ", ".join(expired)
-        )
-        return 1
     cargo_window = (
         tomllib.loads((ROOT / ".cargo/config.toml").read_text())
         .get("registry", {})
@@ -145,6 +351,14 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     ):
         sh(["git", "checkout", "--", "uv.lock"])
         log("uv.lock moved outside its package pins only — restored HEAD's copy")
+
+    # "Could not check" is not "bad": with the advisory database unreachable the
+    # bump goes ahead inside the cooldown and the scanners still judge the PR.
+    try:
+        taken, missed = take_fixes(cutoff)
+    except OSError as exc:
+        log(f"advisory lookup failed, no security fix taken past the cooldown: {exc}")
+        taken, missed = [], ["advisory lookup failed — nothing was checked tonight"]
 
     py_clean, py_unclean = lock_moves("uv.lock")
     cargo_clean, cargo_unclean = lock_moves("Cargo.lock")
@@ -169,6 +383,18 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
             "",
             markdown_moves(fuzz_clean, fuzz_unclean),
             "",
+            "### Security fixes",
+            "",
+            "An advisory's fix skips the cooldown. Taken tonight (already in the tables above):",
+            "",
+            *([f"- {line}" for line in taken] or ["- none needed"]),
+            *(
+                ["", "A fix exists but could not be reached without a manifest change:", ""]
+                if missed
+                else []
+            ),
+            *[f"- {line}" for line in missed],
+            "",
         ]
     )
     out = Path(args.report)
@@ -181,10 +407,19 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("cooldown", help="check the cooldown config and write the PR report")
+    c = sub.add_parser(
+        "cooldown", help="check the windows, take advisory fixes, write the PR report"
+    )
     c.add_argument("--days", type=int, default=14)
     c.add_argument("--report", default=".local/deps/report.md")
     c.set_defaults(fn=cmd_cooldown)
+    e = sub.add_parser("expire", help="drop dated cooldown exceptions the window has passed")
+    e.add_argument("--days", type=int, default=14)
+    e.set_defaults(fn=cmd_expire)
+    b = sub.add_parser("baseline", help="list advisories a ref carries that another does not")
+    b.add_argument("--base", required=True)
+    b.add_argument("--head", required=True)
+    b.set_defaults(fn=cmd_baseline)
     args = ap.parse_args(argv)
     return args.fn(args)
 

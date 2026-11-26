@@ -27,6 +27,7 @@ def test_fuzz_lock_artifact_verification(tmp_path, consumer, mutation):
         ("uv.lock", "UV_LOCK_SHA"),
         ("Cargo.lock", "CARGO_LOCK_SHA"),
         ("fuzz/Cargo.lock", "FUZZ_LOCK_SHA"),
+        ("pyproject.toml", "PYPROJECT_SHA"),
         ("report.md", "REPORT_SHA"),
     ]:
         dest = bank / path

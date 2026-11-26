@@ -88,8 +88,11 @@ env:
   #   .gitleaks.toml    the secret-scan allowlist
   #   .semgrepignore    exempts paths from the SAST gate (absent today; adding
   #                     one is exactly the move this blocks)
+  #   osv-scanner.toml  osv-scanner's ignore list, read from beside any
+  #                     lockfile (absent today; an agent told to clear an
+  #                     advisory must not be able to do it by ignoring it)
   #
-  # Two of those do not exist yet. That is deliberate: the guard reads the
+  # Three of those do not exist yet. That is deliberate: the guard reads the
   # branch's diff, and CREATING one of these is the attack, not editing it.
   #
   # Widening this list means the lane hands off to a human more often. That is
@@ -104,7 +107,7 @@ env:
   # lane sat needs-human for three nights (PR #82, 2026-11-23..25). cargo-deny
   # is NOT here: it also judges licenses, bans and sources.
   ADVISORY_CHECKS: '(cargo-audit|sca \(osv-scanner\)|sca \(pip-audit\))'
-  GUARDED_PATHS: '^(\.github/|\.cargo/|dev/scripts/|dev/ops/|GNUmakefile$|[Mm]akefile$|build\.rs$|Dockerfile$|deny\.toml$|\.gitleaks\.toml$|\.semgrepignore$)'
+  GUARDED_PATHS: '^(\.github/|\.cargo/|dev/scripts/|dev/ops/|GNUmakefile$|[Mm]akefile$|build\.rs$|Dockerfile$|deny\.toml$|\.gitleaks\.toml$|\.semgrepignore$|(.*/)?osv-scanner\.toml$)'
 
 jobs:
   # Is the repair agent wired up at all? `secrets` is not available in a
@@ -850,8 +853,8 @@ jobs:
         run: |
           set -euo pipefail
           # Judge the head SHA's own runs and check runs, never `gh pr checks
-          # --watch`. That reads the PR's rollup, and the dispatched runs join
-          # the rollup late: on 2026-11-20 and 2026-11-22 it held only the
+          # --watch`. That reads the PR's rollup, which is not a reliable view of
+          # the dispatched runs: on 2026-11-20 and 2026-11-22 it held only the
           # code-scanning and snyk results a minute in, the watch returned green
           # within seconds, and PRs #80 and #81 merged with cargo-audit and
           # osv-scanner already red and the test suite still running. So wait

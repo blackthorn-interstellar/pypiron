@@ -224,6 +224,10 @@ def osv_findings(pins: set[Pin]) -> dict[Pin, list[dict]]:
         queries = [{"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in chunk]
         results = http_json(f"{OSV}/querybatch", {"queries": queries})["results"]
         for pin, result in zip(chunk, results, strict=True):
+            if result.get("next_page_token"):  # a truncated answer would undercount
+                raise ValueError(
+                    f"OSV paged its answer for {pin[1]} {pin[2]}; refusing a partial list"
+                )
             for ref in result.get("vulns", []):
                 if ref["id"] not in records:
                     records[ref["id"]] = http_json(f"{OSV}/vulns/{ref['id']}")
@@ -346,7 +350,13 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     # An empty night has to *look* empty: the caller decides whether to open a PR
     # by asking git whether the lockfiles moved, so options-only churn would send
     # it off to branch and commit a bump that does not exist.
-    if only_metadata_changed(
+    # Unless pyproject.toml moved too: `expire` dropping an exception changes
+    # uv.lock's recorded options to match, and restoring HEAD's copy would ship
+    # a pyproject.toml and a uv.lock that disagree.
+    pyproject_moved = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", "pyproject.toml"], cwd=ROOT, check=False
+    ).returncode
+    if not pyproject_moved and only_metadata_changed(
         sh(["git", "show", "HEAD:uv.lock"], capture=True).stdout, (ROOT / "uv.lock").read_text()
     ):
         sh(["git", "checkout", "--", "uv.lock"])
@@ -356,7 +366,7 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     # bump goes ahead inside the cooldown and the scanners still judge the PR.
     try:
         taken, missed = take_fixes(cutoff)
-    except OSError as exc:
+    except (OSError, ValueError, KeyError) as exc:
         log(f"advisory lookup failed, no security fix taken past the cooldown: {exc}")
         taken, missed = [], ["advisory lookup failed — nothing was checked tonight"]
 

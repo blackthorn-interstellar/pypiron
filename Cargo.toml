@@ -14,7 +14,7 @@ categories = ["development-tools", "web-programming"]
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.7", features = ["macros", "json", "multipart"] }
+axum = { version = "0.7", features = ["json", "multipart"] }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -44,12 +44,10 @@ md-5 = "0.11"
 # Offline PEP 740 (Sigstore bundle) verification — all pure-Rust RustCrypto, no
 # network, no unsafe. p256: DSSE leaf signature, Rekor v1 SET, and CT SCT (all
 # ECDSA-P256/SHA-256). p384: the Fulcio cert chain (ECDSA-P384/SHA-384).
-# ed25519-dalek: held for Rekor v2 ("Log2025") checkpoint verification, which
-# replaces the SET there and is not built yet. x509-cert: parse/re-encode Fulcio
-# certs. See src/attest.rs; the trust root is embedded (src/assets/).
+# x509-cert: parse/re-encode Fulcio certs. See src/attest.rs; the trust root is
+# embedded (src/assets/).
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
-ed25519-dalek = { version = "2", default-features = false }
 x509-cert = { version = "0.2", default-features = false, features = ["pem"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # gzip handles upstream Simple-index/JSON responses; wheels are already

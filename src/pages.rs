@@ -104,26 +104,46 @@ pub async fn projects_page(
     // the slot on wake and serve its bytes. Single-flight, the same shape
     // project_cache.rs gives each package page. A closed semaphore (never — it is
     // static and nothing closes it) degrades to today's behavior, not a panic.
-    let _render_permit = if cacheable {
-        if let Some(body) = state.projects_page_cached(pinned.generation) {
+    let (_render_permit, cache_epoch) = if cacheable {
+        if let (Some(body), _) = state.projects_page_cached(pinned.generation) {
             return html_ok_bytes(body);
         }
         let permit = PROJECTS_PAGE_RENDER.acquire().await.ok();
-        if let Some(body) = state.projects_page_cached(pinned.generation) {
+        let (cached, epoch) = state.projects_page_cached(pinned.generation);
+        if let Some(body) = cached {
             return html_ok_bytes(body);
         }
-        permit
+        (permit, epoch)
     } else {
-        None
+        (None, 0)
     };
     let names = match worker::global_package_names(&state, pinned.storage.as_ref()).await {
         Ok(names) => names,
         Err(e) => return page_error(read_error(e), "", "/", "Home"),
     };
-    let html = html::projects_html(&page_context(&state, &headers), &names, query);
+    let ctx = page_context(&state, &headers);
+    let html = if names.len() >= 10_000 {
+        let q = query.to_string();
+        match tokio::task::spawn_blocking(move || html::projects_html(&ctx, &names, &q)).await {
+            Ok(rendered) => rendered,
+            Err(_) => {
+                return page_error(
+                    axum::response::IntoResponse::into_response((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "project list render failed".to_string(),
+                    )),
+                    "",
+                    "/",
+                    "Home",
+                );
+            }
+        }
+    } else {
+        html::projects_html(&ctx, &names, query)
+    };
     if cacheable {
         let body = bytes::Bytes::from(html);
-        state.store_projects_page(pinned.generation, body.clone());
+        state.store_projects_page(pinned.generation, cache_epoch, body.clone());
         return html_ok_bytes(body);
     }
     html_ok(html)
@@ -263,16 +283,31 @@ async fn render_project(
     // (a quarantined package's view is emptied while its page still renders).
     if let Some(requested) = requested_version {
         let view_key = format!("{SIMPLE_PREFIX}{pkg}/index.json");
-        match storage.get_bytes(&view_key).await {
-            Ok(body) => {
-                if let Some(versions) = versions_from_package_index(&body) {
-                    if !versions.is_empty() && !versions.iter().any(|known| known == requested) {
-                        return no_such_version(&pkg);
-                    }
+        // Reuse index_cache when the read and write pins point at the same
+        // bucket so repeated unknown-version probes stay in RAM.
+        let view_bytes = if state.read_pin().index == write_pin.index {
+            match state
+                .index_cache
+                .get(storage.as_ref(), &view_key, generation)
+                .await
+            {
+                Ok(Some((identity, _))) => Some(identity.body),
+                Ok(None) => None,
+                Err(e) => return storage_error(e, &pkg),
+            }
+        } else {
+            match storage.get_bytes(&view_key).await {
+                Ok(body) => Some(bytes::Bytes::from(body)),
+                Err(e) if storage::is_not_found(&e) => None,
+                Err(e) => return storage_error(e, &pkg),
+            }
+        };
+        if let Some(body) = view_bytes {
+            if let Some(versions) = versions_from_package_index(&body) {
+                if !versions.is_empty() && !versions.iter().any(|known| known == requested) {
+                    return no_such_version(&pkg);
                 }
             }
-            Err(e) if storage::is_not_found(&e) => {}
-            Err(e) => return storage_error(e, &pkg),
         }
     }
     let before = match require_settled_package_read(state, storage.as_ref(), &pkg).await {
@@ -358,19 +393,17 @@ async fn render_project(
     let unblocked = views::malware_scrubbed_files(state, storage.as_ref(), &pkg, &files).await;
     let selected = match &unblocked {
         Some(clean) if !pinned => {
+            let clean_set: std::collections::HashSet<String> =
+                clean.iter().filter_map(html::file_version).collect();
             let clean_versions: Vec<String> = versions
                 .iter()
-                .filter(|v| {
-                    clean
-                        .iter()
-                        .any(|f| html::file_version(f).as_ref() == Some(*v))
-                })
+                .filter(|v| clean_set.contains(*v))
                 .cloned()
                 .collect();
             if clean_versions.is_empty() {
                 selected
             } else {
-                default_display_version(&files, &clean_versions)
+                default_display_version(clean, &clean_versions)
             }
         }
         _ => selected,
@@ -586,10 +619,7 @@ fn advisory_row(
 async fn download_summary(state: &AppState, pkg: &str) -> Vec<(String, u64)> {
     let to = OffsetDateTime::now_utc().date();
     let from = to.saturating_sub(time::Duration::days(29));
-    let series = state
-        .counters
-        .query_package("downloads", pkg, from, to)
-        .await;
+    let series = crate::admin::cached_package_series(state, "downloads", pkg, from, to).await;
     let mut by_ver: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for files in series.values() {
         for (filename, count) in files {
@@ -618,6 +648,9 @@ pub fn rank_packages(
     let mut by_pkg: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for s in summaries.values() {
         for (k, v) in &s.top {
+            if k == counters::OVERFLOW_KEY {
+                continue;
+            }
             let pkg = k.split('/').next().unwrap_or(k);
             *by_pkg.entry(pkg.to_string()).or_insert(0) += v;
         }
@@ -644,45 +677,74 @@ async fn compute_download_board(state: &AppState) -> Vec<(String, u64)> {
 /// not, and the page must not wait on it.
 const DOWNLOAD_BOARD_WAIT: Duration = Duration::from_secs(1);
 
-/// One leaderboard refresh at a time, process-wide.
-static DOWNLOAD_BOARD_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Clears `refreshing` and wakes any cold waiter when the single background
+/// leaderboard refresh completes (or unwinds).
+struct BoardRefreshGuard {
+    board: crate::app::DownloadBoard,
+}
 
-fn cached_download_board(state: &AppState) -> Option<(bool, Vec<(String, u64)>)> {
-    let guard = state
-        .download_board
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .map(|(at, board)| (at.elapsed() < DOWNLOAD_BOARD_TTL, board.clone()))
+impl Drop for BoardRefreshGuard {
+    fn drop(&mut self) {
+        let mut guard = self.board.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.refreshing = false;
+        drop(guard);
+        self.board.notify.notify_waiters();
+    }
 }
 
 /// The download leaderboard, up to the top 500 packages; callers slice as
-/// needed. Served from memory: a board older than [`DOWNLOAD_BOARD_TTL`] is
-/// refreshed in a background task, and the request waits for that only up to
-/// [`DOWNLOAD_BOARD_WAIT`] before answering with the last board (empty when
-/// there has never been one). The refresh runs to completion either way, so a
-/// slow counter store costs a stale panel, never a slow or failed page.
+/// needed. Single-flight per [`AppState`]: at most one background refresh runs
+/// at a time. When a stale board exists and a refresh is already running,
+/// callers return the stale board immediately without stalling or spawning
+/// extra tasks.
 async fn download_leaderboard(state: &Arc<AppState>) -> Vec<(String, u64)> {
-    if let Some((true, board)) = cached_download_board(state) {
-        return board;
-    }
-    let task_state = state.clone();
-    let refresh = tokio::spawn(async move {
-        let _one = DOWNLOAD_BOARD_REFRESH.lock().await;
-        if matches!(cached_download_board(&task_state), Some((true, _))) {
-            return; // a refresh ahead of this one already landed
-        }
-        let board = compute_download_board(&task_state).await;
-        let mut guard = task_state
+    let (should_spawn, notified) = {
+        let mut guard = state
             .download_board
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = Some((std::time::Instant::now(), board));
-    });
-    let _ = tokio::time::timeout(DOWNLOAD_BOARD_WAIT, refresh).await;
-    cached_download_board(state)
-        .map(|(_, board)| board)
+        if let Some((at, board)) = guard.board.as_ref() {
+            if at.elapsed() < DOWNLOAD_BOARD_TTL || guard.refreshing {
+                return board.clone();
+            }
+            guard.refreshing = true;
+            (true, state.download_board.notify.notified())
+        } else if guard.refreshing {
+            (false, state.download_board.notify.notified())
+        } else {
+            guard.refreshing = true;
+            (true, state.download_board.notify.notified())
+        }
+    };
+    // Register the waiter before spawning so a fast refresh cannot notify before
+    // this task begins awaiting.
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if should_spawn {
+        let task_state = state.clone();
+        tokio::spawn(async move {
+            let _guard = BoardRefreshGuard {
+                board: task_state.download_board.clone(),
+            };
+            let board = compute_download_board(&task_state).await;
+            let mut guard = task_state
+                .download_board
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.board = Some((std::time::Instant::now(), board));
+        });
+    }
+    let _ = tokio::time::timeout(DOWNLOAD_BOARD_WAIT, notified).await;
+    state
+        .download_board
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .board
+        .as_ref()
+        .map(|(_, board)| board.clone())
         .unwrap_or_default()
 }
 
@@ -709,9 +771,20 @@ const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
 /// (not a pre-release/dev) that isn't fully yanked, like pypi.org — falling back
 /// to the newest overall, then to empty (legacy artifacts with no version).
 fn default_display_version(files: &[render::FileMetadata], versions: &[String]) -> String {
+    // One O(F) pass over files instead of scanning all files per version.
+    let mut has_unyanked: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::with_capacity(versions.len());
+    for f in files {
+        if let Some(ver) = html::file_version(f) {
+            let entry = has_unyanked.entry(ver).or_insert(false);
+            if matches!(f.yanked, Yanked::Flag(false)) {
+                *entry = true;
+            }
+        }
+    }
     versions
         .iter()
-        .find(|v| !is_prerelease(v) && !fully_yanked(files, v))
+        .find(|v| !is_prerelease(v) && has_unyanked.get(*v).copied().unwrap_or(true))
         .or_else(|| versions.first())
         .cloned()
         .unwrap_or_default()
@@ -722,15 +795,6 @@ fn is_prerelease(v: &str) -> bool {
     v.parse::<pep440_rs::Version>()
         .map(|ver| ver.any_prerelease())
         .unwrap_or(false)
-}
-
-/// Whether every file of `version` is yanked (so the release shouldn't headline).
-fn fully_yanked(files: &[render::FileMetadata], version: &str) -> bool {
-    let mut vers = files
-        .iter()
-        .filter(|f| html::file_version(f).as_deref() == Some(version))
-        .peekable();
-    vers.peek().is_some() && vers.all(|f| !matches!(f.yanked, Yanked::Flag(false)))
 }
 
 /// The newest-uploaded file of `version` for which `want` holds — used to pick

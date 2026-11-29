@@ -287,7 +287,7 @@ pub struct Proxy {
     /// The SSRF allow-list shared by the client's DNS resolver and the pre-flight
     /// literal check in [`ssrf::guarded_get`].
     guard: Arc<Guard>,
-    listings: Mutex<HashMap<String, CacheEntry>>,
+    listings: Mutex<ListingsCache>,
     /// [`Proxy::removed_upstream_index`] results, held as long as the upstream
     /// 404 they answer: `(expires, views)`, `None` for a name with no cached
     /// mirror files (so a typo'd name costs one origin read per TTL, not one
@@ -1010,7 +1010,7 @@ impl Proxy {
             )
             .build()?,
             guard,
-            listings: Mutex::new(HashMap::new()),
+            listings: Mutex::new(ListingsCache::default()),
             removed: Mutex::new(HashMap::new()),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             presence: PresenceCache::new(PRESENCE_TTL, MAX_PRESENCE),
@@ -1847,7 +1847,7 @@ impl Proxy {
             Some(SMALL_FETCH_TIMEOUT),
         )
         .await
-        .and_then(|r| r.error_for_status().map_err(Into::into))
+        .and_then(ssrf::require_success)
         {
             Ok(resp) => resp,
             Err(e) => {
@@ -1906,7 +1906,7 @@ impl Proxy {
             Some(SMALL_FETCH_TIMEOUT),
         )
         .await
-        .and_then(|r| r.error_for_status().map_err(Into::into))
+        .and_then(ssrf::require_success)
         {
             Ok(resp) => resp,
             Err(e) => {
@@ -1961,7 +1961,7 @@ impl Proxy {
             .fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let fetched = self.fetch_listing(state, pkg).await;
-        if let Ok(Listing::Found(found)) = &fetched {
+        if let Ok((Listing::Found(found), observed_yanks)) = &fetched {
             // Persist the observed upstream status durably. The in-memory listing
             // renders the freeze, but a lockfile-pinned `/files/...` download of an
             // already-cached artifact never re-fetches the listing — only the
@@ -1972,21 +1972,24 @@ impl Proxy {
             // wait on peers), and a read never waits on a write (dev/VISION.md).
             // The page renders from the listing in hand either way.
             if let Some(proxy) = state.proxy.clone() {
-                let (state, pkg, found) = (state.clone(), pkg.to_string(), found.clone());
+                let (state, pkg, status, yanks) = (
+                    state.clone(),
+                    pkg.to_string(),
+                    found.status.clone(),
+                    observed_yanks.clone(),
+                );
                 tokio::spawn(async move {
-                    proxy
-                        .persist_observed_status(&state, &pkg, &found.status)
-                        .await;
-                    proxy
-                        .persist_observed_yanks(&state, &pkg, &found.files)
-                        .await;
+                    proxy.persist_observed_status(&state, &pkg, &status).await;
+                    if let Some(yanks) = yanks {
+                        proxy.persist_observed_yanks(&state, &pkg, &yanks).await;
+                    }
                 });
             }
         }
-        let mut map = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let entry = match fetched {
-            Ok(listing) => CacheEntry {
+            Ok((listing, _)) => CacheEntry {
                 listing,
                 fetched: now,
                 expires: now + LISTING_TTL,
@@ -1997,19 +2000,23 @@ impl Proxy {
                     .proxy_listing_errors
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(%pkg, upstream = %self.upstream, error=?e, "proxy: upstream listing fetch failed");
-                after_error(map.remove(pkg), now, now.saturating_duration_since(started))
+                after_error(
+                    cache.remove(pkg),
+                    now,
+                    now.saturating_duration_since(started),
+                )
             }
         };
         let served = entry.served();
-        map.insert(pkg.to_string(), entry);
-        evict_listings(&mut map, now, pkg);
+        cache.insert(pkg.to_string(), entry);
+        cache.evict(now, pkg);
         served
     }
 
     /// Cached listing lookup: `None` when absent or expired.
     fn cached_listing(&self, pkg: &str) -> Option<Listing<Arc<Found>>> {
-        let map = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(pkg)?;
+        let cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.map.get(pkg)?;
         (Instant::now() < entry.expires).then(|| entry.served())
     }
 
@@ -2017,8 +2024,8 @@ impl Proxy {
     /// expired or not, except a listing past [`LISTING_MAX_STALE`]. `None` when
     /// there is nothing to serve, so the caller waits for the refresh.
     fn stale_listing(&self, pkg: &str) -> Option<Listing<Arc<Found>>> {
-        let map = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(pkg)?;
+        let cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.map.get(pkg)?;
         let too_old = matches!(entry.listing, Listing::Found(_))
             && Instant::now().saturating_duration_since(entry.fetched) >= LISTING_MAX_STALE;
         (!too_old).then(|| entry.served())
@@ -2108,8 +2115,13 @@ impl Proxy {
     /// poll stale.
     ///
     /// [`relay_yank`]: crate::publish::relay_yank
-    async fn persist_observed_yanks(&self, state: &AppState, pkg: &str, upstream: &[SimpleFile]) {
-        if state.mutations_fenced() {
+    async fn persist_observed_yanks(
+        &self,
+        state: &AppState,
+        pkg: &str,
+        upstream: &HashMap<String, crate::sidecar::Yanked>,
+    ) {
+        if state.mutations_fenced() || upstream.is_empty() {
             return;
         }
         let pinned = state.pin();
@@ -2126,11 +2138,14 @@ impl Proxy {
                 return;
             }
         };
+        if local.is_empty() {
+            return;
+        }
         for file in &local {
-            let Some(seen) = upstream.iter().find(|f| f.filename == file.filename) else {
+            let Some(seen) = upstream.get(&file.filename) else {
                 continue;
             };
-            let desired = seen.yanked.normalized();
+            let desired = seen.normalized();
             if file.yanked.settles(&desired) {
                 continue;
             }
@@ -2220,8 +2235,9 @@ impl Proxy {
     /// files are exactly what the proxy would serve: the listing is already
     /// filtered by the mirror filters and the published scope.
     async fn follow_project(&self, state: &AppState, follow: &Follow, pkg: &str) {
-        // Never ask upstream about a name the server owns, nor one excluded.
-        if self.name_fully_denied(pkg) {
+        // Never ask upstream about a reserved private name, a locally private
+        // name, or one excluded by the denylist.
+        if state.private.matches(pkg) || self.name_fully_denied(pkg) {
             return;
         }
         match is_private(state.pin().storage.as_ref(), pkg).await {
@@ -2398,13 +2414,28 @@ impl Proxy {
         }
     }
 
-    async fn fetch_listing(&self, state: &AppState, pkg: &str) -> Result<Listing<Arc<Found>>> {
+    async fn fetch_listing(
+        &self,
+        state: &AppState,
+        pkg: &str,
+    ) -> Result<(
+        Listing<Arc<Found>>,
+        Option<HashMap<String, crate::sidecar::Yanked>>,
+    )> {
         let Some(index) =
             simple::fetch_index(&self.client, &self.upstream, pkg, Some(SMALL_FETCH_TIMEOUT))
                 .await?
         else {
-            return Ok(Listing::Missing);
+            return Ok((Listing::Missing, None));
         };
+        // Capture unfiltered upstream yanks before applying rolling
+        // `--exclude-older` / scope / malware filters so an upstream yank on a
+        // previously cached file that aged past a filter still persists.
+        let observed_yanks: HashMap<String, crate::sidecar::Yanked> = index
+            .files
+            .iter()
+            .map(|f| (f.filename.clone(), f.yanked.clone()))
+            .collect();
         // Relay the upstream PEP 792 status verbatim (default active). An
         // upstream-quarantined project returns no files anyway, so the marker
         // rides along with a naturally empty listing. A status we cannot parse
@@ -2481,12 +2512,15 @@ impl Proxy {
         } else {
             &metas
         };
-        Ok(Listing::Found(Arc::new(Found {
-            html: rendered(render::pep503_project_html(pkg, render_metas, &status)),
-            json: rendered(render::pep691_project_json(pkg, render_metas, &status)),
-            files,
-            status,
-        })))
+        Ok((
+            Listing::Found(Arc::new(Found {
+                html: rendered(render::pep503_project_html(pkg, render_metas, &status)),
+                json: rendered(render::pep691_project_json(pkg, render_metas, &status)),
+                files,
+                status,
+            })),
+            Some(observed_yanks),
+        ))
     }
 
     /// Stream the artifact to the upload spool (hashing on the way) and
@@ -2544,7 +2578,7 @@ impl Proxy {
                 tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
             }
         }
-        Err(last_err.expect("at least one attempt"))
+        Err(last_err.unwrap_or_else(|| anyhow!("download failed for {}", file.filename)))
     }
 
     async fn download_once(
@@ -2571,9 +2605,9 @@ impl Proxy {
         } else {
             "unsized-artifact ceiling"
         };
-        let resp = ssrf::guarded_get(&self.client, &self.guard, url.clone(), Some(deadline))
-            .await?
-            .error_for_status()?;
+        let resp = ssrf::require_success(
+            ssrf::guarded_get(&self.client, &self.guard, url.clone(), Some(deadline)).await?,
+        )?;
         // Cheapest possible check first: an upstream that admits the body is over
         // the ceiling is refused before a single byte reaches the spool.
         if let Some(declared) = resp.content_length() {
@@ -2584,12 +2618,12 @@ impl Proxy {
                 );
             }
         }
-        // Disk admission, before the first spooled byte: the declared size must
-        // fit in the spool filesystem's free space minus what running fills
-        // still have to write, minus a floor. Unsized bodies reserve nothing and
-        // rely on the re-check below. Concurrency itself stays unbounded.
+        // Disk admission, before the first spooled byte: use the listing size
+        // or the HTTP Content-Length so unsized listings (API 1.0, devpi, etc.)
+        // still reserve upfront disk budget when Content-Length is known.
+        let reserve_size = file.size.or(resp.content_length());
         let mut reservation =
-            crate::spool_space::Reservation::reserve(&state.spool_dir, file.size)?;
+            crate::spool_space::Reservation::reserve(&state.spool_dir, reserve_size)?;
         let mut recheck_at = crate::spool_space::RECHECK_BYTES;
         let mut spool = UploadSpool::new(&state.spool_dir).await?;
         // Upstream answered 200 and there is a file to follow: this is where a
@@ -2779,37 +2813,63 @@ async fn adopt_standing_sidecar(
         .is_some())
 }
 
-/// Keep the listings cache inside [`MAX_LISTINGS`] and [`MAX_LISTING_BYTES`]:
-/// first drop everything expired (those would be re-fetched anyway), and if
-/// that wasn't enough, evict the soonest-expiring entries down to half of both
-/// bounds so this stays amortized O(1) per insert. `keep` is the entry just
-/// inserted: it is being served now, and alone it may exceed the byte budget.
-fn evict_listings(map: &mut HashMap<String, CacheEntry>, now: Instant, keep: &str) {
-    let over = |map: &HashMap<String, CacheEntry>, count: usize, bytes: usize| {
-        map.len() > count || map.values().map(CacheEntry::weight).sum::<usize>() > bytes
-    };
-    if !over(map, MAX_LISTINGS, MAX_LISTING_BYTES) {
-        return;
-    }
-    map.retain(|k, e| e.expires > now || k == keep);
-    if !over(map, MAX_LISTINGS, MAX_LISTING_BYTES) {
-        return;
-    }
-    let mut by_age: Vec<(String, Instant, usize)> = map
-        .iter()
-        .filter(|(k, _)| *k != keep)
-        .map(|(k, e)| (k.clone(), e.expires, e.weight()))
-        .collect();
-    by_age.sort_by_key(|(_, expires, _)| *expires);
-    let mut count = map.len();
-    let mut bytes: usize = map.values().map(CacheEntry::weight).sum();
-    for (k, _, weight) in by_age {
-        if count <= MAX_LISTINGS / 2 && bytes <= MAX_LISTING_BYTES / 2 {
-            break;
+/// Listing cache with an O(1)-maintained byte weight so the common-case bound
+/// check on every insert does not scan up to `MAX_LISTINGS` entries under the
+/// global `listings` mutex.
+#[derive(Default)]
+struct ListingsCache {
+    map: HashMap<String, CacheEntry>,
+    total_bytes: usize,
+}
+
+impl ListingsCache {
+    fn insert(&mut self, key: String, entry: CacheEntry) {
+        self.total_bytes += entry.weight();
+        if let Some(old) = self.map.insert(key, entry) {
+            self.total_bytes -= old.weight();
         }
-        map.remove(&k);
-        count -= 1;
-        bytes -= weight;
+    }
+
+    fn remove(&mut self, key: &str) -> Option<CacheEntry> {
+        let old = self.map.remove(key)?;
+        self.total_bytes -= old.weight();
+        Some(old)
+    }
+
+    /// Keep the listings cache inside [`MAX_LISTINGS`] and [`MAX_LISTING_BYTES`]:
+    /// first drop everything expired, and if still over, evict soonest-expiring
+    /// entries down to half of both bounds. `keep` is the entry just inserted.
+    fn evict(&mut self, now: Instant, keep: &str) {
+        if self.map.len() <= MAX_LISTINGS && self.total_bytes <= MAX_LISTING_BYTES {
+            return;
+        }
+        let mut freed = 0usize;
+        self.map.retain(|k, e| {
+            let keep_entry = e.expires > now || k == keep;
+            if !keep_entry {
+                freed += e.weight();
+            }
+            keep_entry
+        });
+        self.total_bytes -= freed;
+        if self.map.len() <= MAX_LISTINGS && self.total_bytes <= MAX_LISTING_BYTES {
+            return;
+        }
+        let mut by_age: Vec<(String, Instant, usize)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .map(|(k, e)| (k.clone(), e.expires, e.weight()))
+            .collect();
+        by_age.sort_by_key(|(_, expires, _)| *expires);
+        for (k, _, weight) in by_age {
+            if self.map.len() <= MAX_LISTINGS / 2 && self.total_bytes <= MAX_LISTING_BYTES / 2 {
+                break;
+            }
+            if self.map.remove(&k).is_some() {
+                self.total_bytes -= weight;
+            }
+        }
     }
 }
 
@@ -2850,17 +2910,17 @@ mod tests {
             fetched: now,
             expires,
         };
-        let mut map = HashMap::new();
+        let mut cache = ListingsCache::default();
         // Each weighs a quarter of the budget: four fit, the fifth does not.
         for i in 0..4u64 {
-            map.insert(format!("p{i}"), big(now + Duration::from_secs(10 + i)));
-            evict_listings(&mut map, now, &format!("p{i}"));
+            cache.insert(format!("p{i}"), big(now + Duration::from_secs(10 + i)));
+            cache.evict(now, &format!("p{i}"));
         }
-        assert_eq!(map.len(), 4);
-        map.insert("new".to_string(), big(now + Duration::from_secs(60)));
-        evict_listings(&mut map, now, "new");
+        assert_eq!(cache.map.len(), 4);
+        cache.insert("new".to_string(), big(now + Duration::from_secs(60)));
+        cache.evict(now, "new");
         // Soonest-expiring go first, down to half the budget; the new entry stays.
-        let mut left: Vec<&str> = map.keys().map(String::as_str).collect();
+        let mut left: Vec<&str> = cache.map.keys().map(String::as_str).collect();
         left.sort_unstable();
         assert_eq!(left, ["new", "p3"]);
     }

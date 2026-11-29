@@ -719,7 +719,8 @@ impl Metrics {
             dests.sort();
             for dest in dests {
                 out.push_str(&format!(
-                    "pypiron_replication_marker_backlog{{dest=\"{dest}\"}} {}\n",
+                    "pypiron_replication_marker_backlog{{dest=\"{}\"}} {}\n",
+                    prometheus_label(dest),
                     backlog[dest]
                 ));
             }

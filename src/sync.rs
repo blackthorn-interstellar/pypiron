@@ -2357,18 +2357,20 @@ pub async fn run_sync(
         )
         .await?;
         let discovered_count = discovered.len();
-        for name in discovered {
-            let mut already_present = false;
-            for spec in &mut resolved.mirror.include_packages {
-                if spec.name == name {
-                    // A matching ownership pattern means the whole project,
-                    // even when an exact include for the same name carried a
-                    // narrower version specifier.
-                    spec.specifiers = None;
-                    already_present = true;
-                }
+        let discovered_set: HashSet<String> = discovered.iter().cloned().collect();
+        let mut present: HashSet<String> =
+            HashSet::with_capacity(resolved.mirror.include_packages.len());
+        for spec in &mut resolved.mirror.include_packages {
+            if discovered_set.contains(&spec.name) {
+                // A matching ownership pattern means the whole project,
+                // even when an exact include for the same name carried a
+                // narrower version specifier.
+                spec.specifiers = None;
             }
-            if !already_present {
+            present.insert(spec.name.clone());
+        }
+        for name in discovered {
+            if present.insert(name.clone()) {
                 resolved.mirror.include_packages.push(PackageSpec {
                     name,
                     specifiers: None,
@@ -2561,7 +2563,10 @@ async fn sync_one_package(
             .filter(|c| c.config == cfg_key)
             // Destination gate: a file the destination lost since (an admin
             // delete, a restored backup) is a gap no upstream ETag can see.
-            .filter(|c| c.dest == dest_held)
+            // Also require `local_fetch.is_ok()` so a transient destination
+            // error never matches a legacy `dest: None` cursor and gets
+            // swallowed by a 304.
+            .filter(|c| local_fetch.is_ok() && c.dest == dest_held)
             // Watermark gate: a relative `--exclude-newer` hashes stably (so the
             // config matches run to run), so the cursor itself must notice when a
             // held-back file ages in. Replay the ETag only while the *current*
@@ -3371,18 +3376,19 @@ async fn fetch_requires(
     let mut last_err = None;
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         let fetched = async {
-            let resp = crate::ssrf::guarded_get_with(
-                client,
-                &resolved.guard,
-                url.clone(),
-                None,
-                |req, hop| match hop_auth(resolved.source_auth.as_ref(), hop) {
-                    Some((u, p)) => req.basic_auth(u, Some(p)),
-                    None => req,
-                },
-            )
-            .await?
-            .error_for_status()?;
+            let resp = crate::ssrf::require_success(
+                crate::ssrf::guarded_get_with(
+                    client,
+                    &resolved.guard,
+                    url.clone(),
+                    None,
+                    |req, hop| match hop_auth(resolved.source_auth.as_ref(), hop) {
+                        Some((u, p)) => req.basic_auth(u, Some(p)),
+                        None => req,
+                    },
+                )
+                .await?,
+            )?;
             crate::ssrf::read_capped(resp, crate::wheel::MAX_METADATA_BYTES, "metadata file").await
         }
         .await;
@@ -3426,7 +3432,7 @@ async fn download_provenance(
             None => req,
         })
         .await
-        .and_then(|r| r.error_for_status().map_err(Into::into))
+        .and_then(crate::ssrf::require_success)
         {
             Ok(resp) => resp,
             Err(e) => {
@@ -3560,21 +3566,23 @@ async fn download_once(
         // sharing the server's spool filesystem stops short of ENOSPC.
         let deadline =
             crate::proxy::download_deadline(file.size, crate::proxy::download_grace());
-        let resp = crate::ssrf::guarded_get_with(client, guard, url, Some(deadline), |req, hop| {
-            match hop_auth(source_auth, hop) {
-                Some((u, p)) => req.basic_auth(u, Some(p)),
-                None => req,
-            }
-        })
-        .await?
-        .error_for_status()?;
+        let resp = crate::ssrf::require_success(
+            crate::ssrf::guarded_get_with(client, guard, url, Some(deadline), |req, hop| {
+                match hop_auth(source_auth, hop) {
+                    Some((u, p)) => req.basic_auth(u, Some(p)),
+                    None => req,
+                }
+            })
+            .await?,
+        )?;
         if let Some(declared) = resp.content_length().filter(|len| *len > max_bytes) {
             bail!(
                 "{} declares Content-Length {declared}, over its download ceiling ({max_bytes} bytes)",
                 file.filename
             );
         }
-        let mut reservation = crate::spool_space::Reservation::reserve(spool_dir, file.size)?;
+        let reserve_size = file.size.or(resp.content_length());
+        let mut reservation = crate::spool_space::Reservation::reserve(spool_dir, reserve_size)?;
         let mut recheck_at = crate::spool_space::RECHECK_BYTES;
         let mut spool = UploadSpool::new(spool_dir).await?;
         let mut stream = resp.bytes_stream();

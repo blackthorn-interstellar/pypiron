@@ -318,6 +318,10 @@ struct OpenDay {
     totals: BTreeMap<String, u64>,
     total: u64,
     any: bool,
+    /// Cached `DaySummary` computed from `totals`; invalidated only when a
+    /// scan folds in new frozen shards or segments, avoiding cloning/ranking
+    /// `totals` on unchanged polls.
+    summary: Option<DaySummary>,
 }
 
 /// How one pass over an open day ended.
@@ -344,7 +348,7 @@ struct Segment {
 
 /// A compacted day's headline view (one tiny object per day): grand total plus
 /// the busiest keys, so a dashboard never has to read the whole registry.
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct DaySummary {
     pub total: u64,
     /// `key -> count`, the top-N by count.
@@ -911,8 +915,8 @@ impl Counters {
         // undercounted on every peer: those days wait for a pass that freezes all.
         let mut unfinished: std::collections::HashSet<(String, String)> = Default::default();
         for ((metric, day, shard), seg_keys) in &layout.segments {
-            if day.as_str() >= close_cutoff {
-                continue; // still open (or within grace)
+            if day.as_str() >= close_cutoff || day.as_str() < retain_cutoff {
+                continue; // still open (or already past retention — let retention drop them)
             }
             if layout
                 .frozen
@@ -1037,7 +1041,7 @@ impl Counters {
             let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
             fold_buckets(&seg.buckets, &mut totals, &mut total);
         }
-        let summary = rank_summary(totals, total);
+        let summary = rank_summary(&totals, total);
         let key = summary_key(metric, day, name);
         store
             .put(&key, serde_json::to_vec(&summary).unwrap_or_default())
@@ -1065,13 +1069,27 @@ impl Counters {
         let tags = selector.bucket_tags();
         let shard = shard_of(pkg);
         let prefix = format!("{pkg}/");
-        let mut day = from;
-        loop {
-            let ds = day_str(day);
-            if let Some(buckets) = self
-                .read_day_shard(store.as_ref(), &peers, &tags, metric, &ds, shard)
-                .await
-            {
+        let days = date_range_days(from, to);
+        // Fetch all days in the window concurrently (bounded) instead of 30
+        // sequential RTTs on S3.
+        use futures::StreamExt as _;
+        let results: Vec<(String, Option<BucketMap>)> = futures::stream::iter(days)
+            .map(|ds| {
+                let store = store.as_ref();
+                let peers = &peers;
+                let tags = &tags;
+                async move {
+                    let buckets = self
+                        .read_day_shard(store, peers, tags, metric, &ds, shard)
+                        .await;
+                    (ds, buckets)
+                }
+            })
+            .buffer_unordered(SEGMENT_READ_CONCURRENCY)
+            .collect()
+            .await;
+        for (ds, buckets) in results {
+            if let Some(buckets) = buckets {
                 let mut per_key: BTreeMap<String, u64> = BTreeMap::new();
                 for keys_at in buckets.values() {
                     for (key, c) in keys_at {
@@ -1084,13 +1102,6 @@ impl Counters {
                     out.insert(ds, per_key);
                 }
             }
-            if day >= to {
-                break;
-            }
-            day = match day.next_day() {
-                Some(d) => d,
-                None => break,
-            };
         }
         out
     }
@@ -1133,27 +1144,41 @@ impl Counters {
                 .date()
                 .saturating_sub(time::Duration::days(self.cfg.grace_days + 1)),
         );
-        let mut day = from;
-        loop {
-            let ds = day_str(day);
-            // Sum every bucket's variant: each summarizes only the segments that
-            // bucket held, so the day's total is their sum, never either half.
-            // The total is exact; the merged top-N inherits the per-variant
-            // truncation each summary already applied, same as it always has.
-            let mut totals: BTreeMap<String, u64> = BTreeMap::new();
-            let mut total: u64 = 0;
-            let mut summarized = 0;
-            for tag in &tags {
-                if let Ok(Some(bytes)) = store.get(&summary_key(metric, &ds, tag)).await {
-                    if let Ok(s) = serde_json::from_slice::<DaySummary>(&bytes) {
-                        total += s.total;
-                        for (key, c) in s.top {
-                            *totals.entry(key).or_insert(0) += c;
-                        }
-                        summarized += 1;
-                    }
+        let days = date_range_days(from, to);
+        // Fetch all closed-day per-bucket summaries concurrently (bounded) so
+        // 30-day dashboards take ~2 RTTs on S3 instead of 30–60 sequential GETs.
+        use futures::StreamExt as _;
+        let fetches: Vec<(String, String)> = days
+            .iter()
+            .flat_map(|ds| tags.iter().map(move |tag| (ds.clone(), tag.clone())))
+            .collect();
+        let fetched: Vec<(String, Option<DaySummary>)> = futures::stream::iter(fetches)
+            .map(|(ds, tag)| {
+                let store = store.as_ref();
+                async move {
+                    let parsed = match store.get(&summary_key(metric, &ds, &tag)).await {
+                        Ok(Some(bytes)) => serde_json::from_slice::<DaySummary>(&bytes).ok(),
+                        _ => None,
+                    };
+                    (ds, parsed)
                 }
+            })
+            .buffer_unordered(SEGMENT_READ_CONCURRENCY)
+            .collect()
+            .await;
+        let mut by_day: BTreeMap<String, (BTreeMap<String, u64>, u64, usize)> = BTreeMap::new();
+        for (ds, summary) in fetched {
+            if let Some(s) = summary {
+                let entry = by_day.entry(ds).or_default();
+                entry.1 += s.total;
+                for (key, c) in s.top {
+                    *entry.0.entry(key).or_insert(0) += c;
+                }
+                entry.2 += 1;
             }
+        }
+        for ds in days {
+            let (totals, total, summarized) = by_day.remove(&ds).unwrap_or_default();
             // A recent day missing a bucket's summary is read live, which
             // honors every rollup already frozen and sums the segments not yet
             // rolled up: the summaries present would hide the other buckets'
@@ -1167,17 +1192,8 @@ impl Counters {
             if let Some(s) = scanned {
                 out.insert(ds, s);
             } else if summarized > 0 {
-                out.insert(ds, rank_summary(totals, total));
+                out.insert(ds, rank_summary(&totals, total));
             }
-            // An older closed day with no summary on any bucket has no data:
-            // skip the scan.
-            if day >= to {
-                break;
-            }
-            day = match day.next_day() {
-                Some(d) => d,
-                None => break,
-            };
         }
         out
     }
@@ -1215,9 +1231,14 @@ impl Counters {
         for _ in 0..2 {
             match scan_open_day(&mut state, primary, peers, metric, day).await {
                 Scan::Done { complete } => {
-                    let out = state
-                        .any
-                        .then(|| rank_summary(state.totals.clone(), state.total));
+                    let out = if state.any {
+                        if state.summary.is_none() {
+                            state.summary = Some(rank_summary(&state.totals, state.total));
+                        }
+                        state.summary.clone()
+                    } else {
+                        None
+                    };
                     if complete {
                         days.insert(slot, state);
                     }
@@ -1466,6 +1487,7 @@ async fn scan_open_day(
             fold_buckets(&seg.buckets, &mut state.totals, &mut state.total);
             frozen.insert((shard, bucket.to_string()));
             state.any = true;
+            state.summary = None;
         } else {
             complete = false;
         }
@@ -1506,6 +1528,7 @@ async fn scan_open_day(
             fold_buckets(&buckets, &mut state.totals, &mut state.total);
             seen.extend(fresh);
             state.any = true;
+            state.summary = None;
         }
     }
     Scan::Done { complete }
@@ -1628,16 +1651,49 @@ fn shard_of(key: &str) -> char {
     }
 }
 
+/// All `YYYY-MM-DD` day strings in the inclusive range `[from, to]`.
+fn date_range_days(from: Date, to: Date) -> Vec<String> {
+    let mut days = Vec::new();
+    let mut day = from;
+    loop {
+        days.push(day_str(day));
+        if day >= to {
+            break;
+        }
+        day = match day.next_day() {
+            Some(d) => d,
+            None => break,
+        };
+    }
+    days
+}
+
 /// Total + top-50 (count desc, then key asc) — the on-disk [`DaySummary`] shape,
 /// shared by the freeze path ([`Counters::write_summary`]) and the live read
-/// fallback ([`Counters::summarize_day_live`]) so both produce identical bytes.
-fn rank_summary(totals: BTreeMap<String, u64>, total: u64) -> DaySummary {
-    let mut ranked: Vec<(String, u64)> = totals.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(50);
+/// fallback ([`Counters::summarize_open_day`]) so both produce identical bytes.
+///
+/// Borrows `totals` (no full-map clone), selects the top 50 in O(N) via
+/// `select_nth_unstable_by` before sorting only those 50, and excludes
+/// [`OVERFLOW_KEY`] from `top` (it stays in `total`) so forged-name floods
+/// never take the #1 leaderboard slot.
+fn rank_summary(totals: &BTreeMap<String, u64>, total: u64) -> DaySummary {
+    let mut ranked: Vec<(&str, u64)> = totals
+        .iter()
+        .filter(|(k, _)| k.as_str() != OVERFLOW_KEY)
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    let cmp = |a: &(&str, u64), b: &(&str, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+    if ranked.len() > 50 {
+        ranked.select_nth_unstable_by(50, cmp);
+        ranked.truncate(50);
+    }
+    ranked.sort_unstable_by(cmp);
     DaySummary {
         total,
-        top: ranked.into_iter().collect(),
+        top: ranked
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
     }
 }
 
@@ -3301,5 +3357,16 @@ mod tests {
         set.insert("c");
         assert!(!set.contains("a"), "oldest insertion evicted");
         assert!(set.contains("b") && set.contains("c"));
+    }
+
+    #[test]
+    fn rank_summary_excludes_overflow_from_top_but_keeps_total() {
+        let mut totals = BTreeMap::new();
+        totals.insert(OVERFLOW_KEY.to_string(), 9_999);
+        totals.insert("real/real-1.0-py3-none-any.whl".to_string(), 5);
+        let summary = rank_summary(&totals, 10_004);
+        assert_eq!(summary.total, 10_004);
+        assert!(!summary.top.contains_key(OVERFLOW_KEY));
+        assert_eq!(summary.top.get("real/real-1.0-py3-none-any.whl"), Some(&5));
     }
 }

@@ -20,7 +20,6 @@ use time::OffsetDateTime;
 use zip::ZipArchive;
 
 use crate::clock::now_utc;
-use crate::names::normalize_pkg_name;
 
 /// Per-entry ceiling inside the zip. OSV records are KBs; this only refuses a
 /// decompression bomb hiding in one member.
@@ -106,7 +105,10 @@ impl VersionScope {
         match self {
             VersionScope::AllVersions => true,
             VersionScope::Exact(versions) => match version.parse::<Version>() {
-                Ok(_) => versions.iter().any(|v| version_eq(v, version)),
+                Ok(parsed) => versions.iter().any(|v| match v.parse::<Version>() {
+                    Ok(candidate) => candidate == parsed,
+                    Err(_) => v == version,
+                }),
                 Err(_) => true, // fail closed
             },
             VersionScope::Ranges(ranges) => match version.parse::<Version>() {
@@ -352,15 +354,6 @@ pub fn advisories_for<'a>(
         .unwrap_or_default()
 }
 
-/// Compare two raw version strings for equality: parsed PEP 440 when both read,
-/// else raw string equality (legacy/malformed versions still compare exactly).
-fn version_eq(a: &str, b: &str) -> bool {
-    match (a.parse::<Version>(), b.parse::<Version>()) {
-        (Ok(va), Ok(vb)) => va == vb,
-        _ => a == b,
-    }
-}
-
 // ---- OSV wire structs (tolerant: every field defaulted, unknowns ignored) ---
 
 #[derive(Deserialize)]
@@ -580,8 +573,7 @@ fn truncated(s: &str, max: usize) -> String {
 /// Normalize an OSV package name to a servable PEP 503 name, or `None` if it
 /// isn't one (hostile/garbage names never become map keys).
 fn checked_osv_name(raw: &str) -> Option<String> {
-    let name = normalize_pkg_name(raw);
-    (!name.is_empty()).then_some(name)
+    crate::names::checked_pkg_name(raw)
 }
 
 /// Determine the version scope of one PyPI affected clause. Always yields a
@@ -671,7 +663,18 @@ fn parse_ranges(ranges: &[OsvRange]) -> Vec<(Version, Option<RangeEnd>)> {
                 if let Some(prev) = open.take() {
                     pairs.push((prev, None));
                 }
-                open = Some(intro.parse().unwrap_or_else(|_| Version::new([0])));
+                // `introduced: "0"` in OSV means "since the beginning of time",
+                // which must include PEP 440 pre-/dev-releases below `0` (such
+                // as `0.0.0a1` and `0.0.0.dev0`). `0.dev0` is the absolute PEP
+                // 440 minimum and preserves `FloorFile`'s tuple schema.
+                let parsed = if intro == "0" {
+                    Version::new([0]).with_dev(Some(0))
+                } else {
+                    intro
+                        .parse()
+                        .unwrap_or_else(|_| Version::new([0]).with_dev(Some(0)))
+                };
+                open = Some(parsed);
             } else if let Some((end, inclusive)) = event.end() {
                 if let Some(intro) = open.take() {
                     let end = end.parse::<Version>().ok().map(|v| {
@@ -1403,5 +1406,20 @@ mod tests {
                 "{name} must not exempt"
             );
         }
+    }
+
+    #[test]
+    fn introduced_zero_range_matches_prereleases_below_zero_and_checked_name_rejects_garbage() {
+        let mut rec = mal_exact("MAL-2026-99", "badpkg", "0.0.0");
+        rec["affected"][0]["versions"] = serde_json::json!([]);
+        rec["affected"][0]["ranges"] = serde_json::json!([
+            {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}
+        ]);
+        let db = parse_feed(&osv_zip(&[("a.json", rec)])).unwrap();
+        assert!(!blocking_advisories(&db, "badpkg", Some("0.0.0a1")).is_empty());
+        assert!(!blocking_advisories(&db, "badpkg", Some("0.0.0.dev0")).is_empty());
+        assert!(blocking_advisories(&db, "badpkg", Some("1.0.0")).is_empty());
+        assert!(checked_osv_name("not valid / name").is_none());
+        assert!(checked_osv_name(&"a".repeat(300)).is_none());
     }
 }

@@ -247,19 +247,39 @@ pub(crate) async fn refresh(
                     to_read.push((pkg, source));
                 }
             }
-            None if current.is_some() => gone.push(pkg),
+            None if current.is_some() => {
+                // Under a slow full audit, a tick may have uploaded metadata
+                // after the shard was listed; re-list before deleting.
+                if scope == Scope::All {
+                    match relisted(state, storage, &pkg).await? {
+                        Some(fresh) if Some(&fresh) != current => to_read.push((pkg, fresh)),
+                        Some(_) => {}
+                        None => gone.push(pkg),
+                    }
+                } else {
+                    gone.push(pkg);
+                }
+            }
             _ => {}
         }
     }
     if scope == Scope::All {
-        for (c, shard) in &shards {
-            let seen = seen.get(c);
-            gone.extend(
+        let missing: Vec<String> = shards
+            .iter()
+            .flat_map(|(c, shard)| {
+                let seen = seen.get(c);
                 shard
                     .keys()
-                    .filter(|pkg| !seen.is_some_and(|s| s.contains(*pkg)))
-                    .cloned(),
-            );
+                    .filter(move |pkg| !seen.is_some_and(|s| s.contains(*pkg)))
+                    .cloned()
+            })
+            .collect();
+        for pkg in missing {
+            // Confirm a package absent from the audit listing wasn't uploaded
+            // after its shard was walked.
+            if relisted(state, storage, &pkg).await?.is_none() {
+                gone.push(pkg);
+            }
         }
     }
     let read: Vec<(String, Option<Forward>)> = stream::iter(to_read)

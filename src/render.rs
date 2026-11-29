@@ -190,9 +190,15 @@ pub fn pep503_project_html(
                 encode_double_quoted_attribute(reason)
             )),
         }
-        body.push_str(&format!(
-            r##"<a href="/files/{pkg_attr}/{fname_attr}#sha256={sha_attr}"{attrs}>{fname_text}</a><br/>"##
-        ));
+        if f.sha256.is_empty() {
+            body.push_str(&format!(
+                r##"<a href="/files/{pkg_attr}/{fname_attr}"{attrs}>{fname_text}</a><br/>"##
+            ));
+        } else {
+            body.push_str(&format!(
+                r##"<a href="/files/{pkg_attr}/{fname_attr}#sha256={sha_attr}"{attrs}>{fname_text}</a><br/>"##
+            ));
+        }
     }
     body.push_str("</body></html>");
     body
@@ -281,7 +287,9 @@ pub fn pep691_project_json(
         .iter()
         .map(|f| {
             let mut hashes = HashMap::new();
-            hashes.insert("sha256".to_string(), f.sha256.clone());
+            if !f.sha256.is_empty() {
+                hashes.insert("sha256".to_string(), f.sha256.clone());
+            }
             Pep691File {
                 filename: f.filename.clone(),
                 url: format!("/files/{package}/{}", file_url_segment(&f.filename)),

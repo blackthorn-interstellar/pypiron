@@ -1039,24 +1039,44 @@ pub async fn publish_record(
         // rule a replicated copy applies — repair debris the body contradicts,
         // never touch private truth — so the two writers cannot disagree.
         let sc_key = sidecar_key(&key);
-        let created = storage
-            .put_if_absent(&sc_key, sc_bytes.clone(), Some("application/json"))
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Failed to store mirror sidecar: {e}"),
-                )
-            })?;
-        if created.is_none() {
-            replicate::install_or_verify_mirror_sidecar(storage, &sc_key, &sc)
+        if resumed {
+            // Resumed upload over a missing or 0-byte power-cut sidecar: use
+            // `fill_empty_sidecar` so a 0-byte residue is replaced via CAS
+            // instead of tripping EOF inside JSON parsing.
+            let stored = fill_empty_sidecar(storage, &sc_key, sc_bytes.clone())
                 .await
                 .map_err(|e| {
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        format!("Failed to converge mirror sidecar: {e}"),
+                        format!("Failed to store mirror sidecar: {e}"),
                     )
                 })?;
+            if !stored {
+                if let Err(e) = intent.commit().await {
+                    warn!(error=?e, "legacy: failed to close duplicate-upload intent marker");
+                }
+                return Err((StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")));
+            }
+        } else {
+            let created = storage
+                .put_if_absent(&sc_key, sc_bytes.clone(), Some("application/json"))
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Failed to store mirror sidecar: {e}"),
+                    )
+                })?;
+            if created.is_none() {
+                replicate::install_or_verify_mirror_sidecar(storage, &sc_key, &sc)
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("Failed to converge mirror sidecar: {e}"),
+                        )
+                    })?;
+            }
         }
     }
 
@@ -1110,7 +1130,11 @@ pub async fn publish_record(
         Ok((false, _)) => {}
         Ok((true, frozen)) => {
             if !state.buckets.is_multi() {
-                let _ = storage.delete_keys(std::slice::from_ref(&key)).await;
+                if is_mirror {
+                    let _ = storage.delete_keys(&[key.clone(), sidecar_key(&key)]).await;
+                } else {
+                    let _ = storage.delete_keys(std::slice::from_ref(&key)).await;
+                }
             }
             if let Err(e) = intent.commit().await {
                 warn!(error=?e, "legacy: failed to close fenced upload intent");

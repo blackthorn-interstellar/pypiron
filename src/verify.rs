@@ -117,9 +117,17 @@ pub async fn verify_storage(
 
     let packages: Vec<(&String, &Vec<ObjectMeta>)> = truth.iter().collect();
     for chunk in packages.chunks(PACKAGE_CONCURRENCY) {
-        let checks = chunk
-            .iter()
-            .map(|(pkg, objects)| check_package(storage, pkg, objects, deep, denylist, blocks));
+        let checks = chunk.iter().map(|(pkg, objects)| {
+            check_package(
+                storage,
+                pkg,
+                objects,
+                views.get(*pkg).map(Vec::as_slice).unwrap_or(&[]),
+                deep,
+                denylist,
+                blocks,
+            )
+        });
         for result in futures::future::join_all(checks).await {
             let (pkg, has_artifacts, mut divs) = result?;
             if has_artifacts {
@@ -273,6 +281,7 @@ async fn check_package(
     storage: &dyn Storage,
     pkg: &str,
     objects: &[ObjectMeta],
+    view_objects: &[ObjectMeta],
     deep: bool,
     denylist: &Denylist,
     blocks: Option<&AdvisoryState>,
@@ -378,12 +387,14 @@ async fn check_package(
                 Ok(sc) => sc,
                 Err(e) => {
                     // The worker omits the file from the index rather than
-                    // fabricate metadata; expected views do the same.
+                    // fabricate metadata; count it as unrenderable so
+                    // `has_artifacts` matches `worker::rebuild_package_indexes`.
                     divs.push(Divergence {
                         kind: "corrupt-sidecar",
                         package: pkg.to_string(),
                         detail: format!("{filename}: {e}"),
                     });
+                    suppressed += 1;
                     continue;
                 }
             };
@@ -481,7 +492,8 @@ async fn check_package(
     }
     if !has_artifacts {
         for suffix in ["index.html", "index.json"] {
-            if storage.head_exists(&format!("{base}{suffix}")).await? {
+            let view_key = format!("{base}{suffix}");
+            if view_objects.iter().any(|o| o.key == view_key) {
                 divs.push(Divergence {
                     kind: "orphan-view",
                     package: pkg.to_string(),

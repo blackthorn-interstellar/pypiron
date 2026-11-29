@@ -213,9 +213,11 @@ struct Entries {
 }
 
 impl Entries {
-    /// Adopt the caller's selection generation, clearing first if it changed.
+    /// Adopt a newer selection generation, clearing first. Generations only
+    /// move upward: an in-flight request from an obsolete generation must not
+    /// wipe or downgrade the current generation's cache.
     fn reconcile_generation(&mut self, generation: u64) {
-        if self.generation != generation {
+        if generation > self.generation {
             self.map.clear();
             self.body_bytes = 0;
             self.refilling.clear();
@@ -337,33 +339,55 @@ impl IndexCache {
         let next = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries.reconcile_generation(generation);
-            match entries
-                .map
-                .get(key)
-                .map(|e| (e.cached.clone(), e.fetched.elapsed() < self.ttl))
-            {
-                // Fresh: serve it.
-                Some((cached, true)) => Next::Serve(cached.into_pair()),
-                // Expired, someone else already refilling: serve the stale copy.
-                Some((cached, false)) if entries.refilling.contains_key(key) => {
-                    Next::Serve(cached.into_pair())
-                }
-                // Expired with no refill in flight, or a cold miss: load under
-                // the key's fill token (cold readers share one — nothing stale
-                // to serve them meanwhile).
-                state => Next::Load {
-                    stale: state.map(|(cached, _)| cached),
-                    token: entries
-                        .refilling
-                        .entry(key.to_string())
-                        .or_default()
-                        .clone(),
-                },
+            if generation < entries.generation {
+                // Obsolete bucket generation: bypass the cache without touching
+                // the newer generation's entries or refilling tokens.
+                None
+            } else {
+                Some(
+                    match entries
+                        .map
+                        .get(key)
+                        .map(|e| (e.cached.clone(), e.fetched.elapsed() < self.ttl))
+                    {
+                        // Fresh: serve it.
+                        Some((cached, true)) => Next::Serve(cached.into_pair()),
+                        // Expired, someone else already refilling: serve the stale copy.
+                        Some((cached, false)) if entries.refilling.contains_key(key) => {
+                            Next::Serve(cached.into_pair())
+                        }
+                        // Expired with no refill in flight, or a cold miss: load under
+                        // the key's fill token (cold readers share one — nothing stale
+                        // to serve them meanwhile).
+                        state => Next::Load {
+                            stale: state.map(|(cached, _)| cached),
+                            token: entries
+                                .refilling
+                                .entry(key.to_string())
+                                .or_default()
+                                .clone(),
+                        },
+                    },
+                )
             }
         };
 
-        let (stale, guard) = match next {
-            Next::Serve(pair) => {
+        let (stale, mut guard) = match next {
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                let cached = match storage.get_bytes(key).await {
+                    Ok(bytes) if bytes.len() >= GZIP_OFFLOAD_MIN_BYTES => {
+                        tokio::task::spawn_blocking(move || reuse_or_build(None, bytes))
+                            .await
+                            .context("compressing a fetched index")?
+                    }
+                    Ok(bytes) => reuse_or_build(None, bytes),
+                    Err(e) if is_not_found(&e) => Cached::Missing,
+                    Err(e) => return Err(e),
+                };
+                return Ok(cached.into_pair());
+            }
+            Some(Next::Serve(pair)) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(pair);
             }
@@ -372,7 +396,7 @@ impl IndexCache {
             // forever refilling (which would pin every later read to the stale
             // entry). Declared before the lock below so its drop never re-locks
             // a mutex this scope still holds.
-            Next::Load { stale, token } => (
+            Some(Next::Load { stale, token }) => (
                 stale,
                 RefillGuard {
                     entries: &self.entries,
@@ -404,16 +428,22 @@ impl IndexCache {
 
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reconcile_generation(generation);
-        // Cache only under a token that is still current. One an invalidation
-        // (or a bucket switch) revoked means these bytes were read before the
-        // drop: this request still gets them, RAM does not.
-        if entries.refilling.get(key).is_some_and(|current| {
-            guard
-                .token
-                .as_ref()
-                .is_some_and(|t| Arc::ptr_eq(current, t))
-        }) {
+        // Cache only under a matching generation and a token that is still
+        // current. One an invalidation (or a bucket switch) revoked means these
+        // bytes were read before the drop: this request still gets them, RAM
+        // does not.
+        if generation == entries.generation
+            && entries.refilling.get(key).is_some_and(|current| {
+                guard
+                    .token
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(current, t))
+            })
+        {
             entries.refilling.remove(key);
+            // Disarm before releasing the lock so RefillGuard::drop avoids a
+            // redundant mutex re-acquisition on the hot insert path.
+            guard.token = None;
             entries.insert(
                 key.to_string(),
                 Entry {
@@ -422,6 +452,9 @@ impl IndexCache {
                 },
             );
             entries.enforce_cap(self.max_bytes, self.ttl);
+        } else {
+            // Token was already revoked or superseded by a newer generation.
+            guard.token = None;
         }
         drop(entries);
         Ok(cached.into_pair())
@@ -541,7 +574,7 @@ struct FenceEntries {
 
 impl FenceEntries {
     fn reconcile_generation(&mut self, generation: u64) {
-        if self.generation != generation {
+        if generation > self.generation {
             self.map.clear();
             self.weight = 0;
             self.generation = generation;
@@ -599,7 +632,7 @@ struct PresignEntries {
 
 impl PresignEntries {
     fn reconcile_generation(&mut self, generation: u64) {
-        if self.generation != generation {
+        if generation > self.generation {
             self.map.clear();
             self.weight = 0;
             self.generation = generation;
@@ -673,6 +706,9 @@ impl ArtifactServeCache {
     pub fn fence_verdict(&self, key: &str, generation: u64) -> Option<bool> {
         let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
         fences.reconcile_generation(generation);
+        if generation < fences.generation {
+            return None;
+        }
         let (visible, checked) = fences.map.get(key)?;
         (checked.elapsed() < self.fence_ttl).then_some(*visible)
     }
@@ -685,6 +721,9 @@ impl ArtifactServeCache {
     pub fn record_fence_verdict(&self, key: &str, visible: bool, generation: u64) {
         let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
         fences.reconcile_generation(generation);
+        if generation < fences.generation {
+            return;
+        }
         fences.insert(key, visible);
         fences.enforce_caps(
             FENCE_CACHE_MAX_ENTRIES,
@@ -696,6 +735,9 @@ impl ArtifactServeCache {
     pub fn fresh(&self, key: &str, generation: u64) -> Option<Arc<str>> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reconcile_generation(generation);
+        if generation < entries.generation {
+            return None;
+        }
         let (url, signed) = entries.map.get(key)?;
         (signed.elapsed() < self.ttl).then(|| url.clone())
     }
@@ -703,6 +745,9 @@ impl ArtifactServeCache {
     pub fn put(&self, key: &str, url: Arc<str>, generation: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reconcile_generation(generation);
+        if generation < entries.generation {
+            return;
+        }
         entries.insert(key, url);
         entries.enforce_caps(PRESIGN_CACHE_MAX_ENTRIES, PRESIGN_CACHE_MAX_BYTES, self.ttl);
     }
@@ -1444,5 +1489,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage.get_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_never_wipes_or_downgrades_newer_cache() {
+        let storage = InMemStorage::default();
+        storage.insert("simple/foo/index.json", b"gen1".to_vec());
+        let cache = IndexCache::new(Duration::from_secs(60));
+        cache
+            .get(&storage, "simple/foo/index.json", 1)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_count(), 1);
+
+        // An in-flight gen-0 request bypasses the cache without clearing gen-1.
+        cache
+            .get(&storage, "simple/foo/index.json", 0)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_count(), 2);
+
+        // Gen-1 is still warm in RAM (no extra storage GET).
+        cache
+            .get(&storage, "simple/foo/index.json", 1)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_count(), 2);
+
+        // Same for ArtifactServeCache presign & fence entries.
+        let serve = ArtifactServeCache::new(Duration::from_secs(60));
+        serve.put("k", Arc::from("https://gen1"), 1);
+        serve.record_fence_verdict("k", true, 1);
+        serve.put("k", Arc::from("https://gen0"), 0);
+        serve.record_fence_verdict("k", false, 0);
+        assert_eq!(serve.fresh("k", 0), None);
+        assert_eq!(serve.fence_verdict("k", 0), None);
+        assert_eq!(serve.fresh("k", 1).as_deref(), Some("https://gen1"));
+        assert_eq!(serve.fence_verdict("k", 1), Some(true));
     }
 }

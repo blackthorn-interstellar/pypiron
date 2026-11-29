@@ -77,12 +77,8 @@ pub(crate) fn signal_for_error(error: &Error) -> BucketSignal {
             if crate::storage::object_store_is_missing_bucket(store) {
                 return BucketSignal::HttpStatus(503);
             }
-            if let ObjectStoreError::NotFound { source, .. } = store {
-                return if crate::storage::message_is_missing_bucket(&source.to_string()) {
-                    BucketSignal::HttpStatus(503)
-                } else {
-                    BucketSignal::Success
-                };
+            if matches!(store, ObjectStoreError::NotFound { .. }) {
+                return BucketSignal::Success;
             }
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
@@ -425,6 +421,12 @@ impl Storage for ObservedStorage {
         content_type: Option<&str>,
     ) -> Result<bool> {
         let result = self.inner.put_file_if_absent(key, path, content_type).await;
+        self.record(&result);
+        result
+    }
+
+    async fn put_file(&self, key: &str, path: &Path, content_type: Option<&str>) -> Result<()> {
+        let result = self.inner.put_file(key, path, content_type).await;
         self.record(&result);
         result
     }

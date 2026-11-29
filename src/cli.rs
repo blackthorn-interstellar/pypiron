@@ -235,16 +235,24 @@ pub struct RebuildIndexArgs {
 /// loopback — the probe runs inside the container, regardless of which
 /// interface the server binds to.
 fn loopback_health_url(bind: Option<&str>) -> Result<String> {
-    let port = match bind {
-        None => 8080,
-        Some(addr) => addr
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok())
-            .with_context(|| {
-                format!("cannot read a port from bind address '{addr}'; pass --url or set PYPIRON_HEALTHCHECK_URL")
-            })?,
+    let (host, port) = match bind {
+        None => ("127.0.0.1", 8080),
+        Some(addr) => {
+            let (raw_host, port) = addr
+                .rsplit_once(':')
+                .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+                .with_context(|| {
+                    format!("cannot read a port from bind address '{addr}'; pass --url or set PYPIRON_HEALTHCHECK_URL")
+                })?;
+            let host = if raw_host == "[::1]" {
+                "[::1]"
+            } else {
+                "127.0.0.1"
+            };
+            (host, port)
+        }
     };
-    Ok(format!("http://127.0.0.1:{port}/health"))
+    Ok(format!("http://{host}:{port}/health"))
 }
 
 /// One-shot probe for container/orchestrator health checks: GET `/health` and
@@ -376,46 +384,29 @@ pub async fn run_create_token(args: CreateTokenArgs) -> Result<()> {
     Ok(())
 }
 
-/// Point a maintenance command (verify-index, rebuild-index) at the same
-/// storage the server uses, by folding the `[serve]` storage config from
-/// pypiron.toml under its CLI/env args. Without this, `--config` would be a
-/// silent no-op on these commands and a file-only operator would audit the
-/// default `./data` disk store instead of their real (e.g. S3) backend — a
-/// false "converged" for the exact backup-recovery case they exist for. Echoes
-/// the resolved backend so an operator can see what they're pointed at.
+/// Point a maintenance command (verify-index, rebuild-index, origin release,
+/// buckets migrate) at the same storage the server uses, returning the loaded
+/// `ConfigFile` so the caller reuses it instead of re-reading `pypiron.toml`.
 pub fn apply_maintenance_config(
     storage: &mut StorageArgs,
     config_path: Option<&std::path::Path>,
     matches: &clap::ArgMatches,
-    subcommand: &str,
-) -> Result<()> {
+    command_path: &[&str],
+) -> Result<config::ConfigFile> {
     let file = config::load(config_path)?;
-    let m = matches
-        .subcommand_matches(subcommand)
-        .expect("dispatched subcommand always matches");
-    merge_storage_file(storage, &file.serve, m)?;
-    eprintln!("{subcommand}: storage backend {}", storage.describe());
-    Ok(())
-}
-
-pub fn apply_nested_maintenance_config(
-    storage: &mut StorageArgs,
-    config_path: Option<&std::path::Path>,
-    matches: &clap::ArgMatches,
-    command: &str,
-    subcommand: &str,
-) -> Result<()> {
-    let file = config::load(config_path)?;
-    let command_matches = matches
-        .subcommand_matches(command)
-        .and_then(|parent| parent.subcommand_matches(subcommand))
-        .expect("dispatched nested subcommand always matches");
-    merge_storage_file(storage, &file.serve, command_matches)?;
+    let mut current = matches;
+    for &segment in command_path {
+        current = current
+            .subcommand_matches(segment)
+            .expect("dispatched subcommand always matches");
+    }
+    merge_storage_file(storage, &file.serve, current)?;
     eprintln!(
-        "{command} {subcommand}: storage backend {}",
+        "{}: storage backend {}",
+        command_path.join(" "),
         storage.describe()
     );
-    Ok(())
+    Ok(file)
 }
 
 pub async fn run_origin_release(args: OriginReleaseArgs) -> Result<()> {
@@ -1367,6 +1358,18 @@ mod tests {
         assert_eq!(
             parse_serve(&["--max-concurrent-artifact-writes", "0"]).max_concurrent_artifact_writes,
             0
+        );
+    }
+
+    #[test]
+    fn loopback_health_url_preserves_ipv6_loopback() {
+        assert_eq!(
+            loopback_health_url(Some("[::1]:9090")).unwrap(),
+            "http://[::1]:9090/health"
+        );
+        assert_eq!(
+            loopback_health_url(Some("0.0.0.0:9090")).unwrap(),
+            "http://127.0.0.1:9090/health"
         );
     }
 }

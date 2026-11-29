@@ -201,7 +201,7 @@ async fn cached_summaries(
 /// per-package twin of [`cached_summaries`]. Computes and stores on a cold or
 /// expired entry; the worker drops the whole cache after each counter flush, so
 /// a same-node poll never lags its own writes past a flush interval.
-async fn cached_package_series(
+pub(crate) async fn cached_package_series(
     state: &AppState,
     metric: &str,
     pkg: &str,
@@ -384,14 +384,19 @@ pub(crate) async fn advisories_feed_get(
     // memory — a sync poll (HEAD/304) then costs no 32 MB read and no re-hash.
     let storage_etag = match advisories::feed_storage_etag(storage.as_ref()).await {
         Ok(Some(e)) => e,
-        Ok(None) => return not_found("no advisory snapshot"),
+        Ok(None) => {
+            if let Ok(mut memo) = state.unloaded_feed.try_lock() {
+                *memo = None;
+            }
+            return not_found("no advisory snapshot");
+        }
         Err(e) => return read_error(e),
     };
     let snap = state.advisory_snapshot();
     if snap.storage_etag.as_deref() == Some(storage_etag.as_str()) {
         if let (Some(sha), Some(zip)) = (&snap.zip_sha256, &snap.zip) {
             // The snapshot is current again: drop the slow path's copy, if any.
-            if let Ok(mut memo) = UNLOADED_FEED.try_lock() {
+            if let Ok(mut memo) = state.unloaded_feed.try_lock() {
                 *memo = None;
             }
             // Refcount bump, not a 32 MB copy: the snapshot's buffer *is* the
@@ -405,18 +410,29 @@ pub(crate) async fn advisories_feed_get(
     // That state can last, and the route is open to any reader, so the read and
     // hash happen once per stored etag, under the lock: every other request,
     // HEAD and 304 included, waits for that one read and then shares its buffer.
-    let mut memo = UNLOADED_FEED.lock().await;
+    let mut memo = state.unloaded_feed.lock().await;
     if memo.as_ref().map(|m| m.storage_etag.as_str()) != Some(storage_etag.as_str()) {
         let bytes = match advisories::stored_feed_bytes(storage.as_ref()).await {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return not_found("no advisory snapshot"),
+            Ok(None) => {
+                *memo = None;
+                return not_found("no advisory snapshot");
+            }
             Err(e) => return read_error(e),
         };
+        // Hash off the async worker thread (zip can be up to MAX_FEED_BYTES).
+        let zip = Arc::new(bytes);
+        let for_hash = zip.clone();
+        let sha =
+            match tokio::task::spawn_blocking(move || crate::hash::sha256_hex(&for_hash)).await {
+                Ok(sha) => sha,
+                Err(e) => return read_error(anyhow::anyhow!("advisory hash task failed: {e}")),
+            };
         // Hashed from the bytes read, so the ETag always matches the body served.
         *memo = Some(UnloadedFeed {
             storage_etag,
-            etag: format!("\"{}\"", crate::hash::sha256_hex(&bytes)),
-            zip: Arc::new(bytes),
+            etag: format!("\"{sha}\""),
+            zip,
         });
     }
     let Some(feed) = memo.as_ref() else {
@@ -428,14 +444,11 @@ pub(crate) async fn advisories_feed_get(
 
 /// The stored zip as last read by [`advisories_feed_get`]'s slow path, keyed by
 /// the storage etag it was read under.
-struct UnloadedFeed {
+pub struct UnloadedFeed {
     storage_etag: String,
     etag: String,
     zip: Arc<Vec<u8>>,
 }
-
-static UNLOADED_FEED: tokio::sync::Mutex<Option<UnloadedFeed>> =
-    tokio::sync::Mutex::const_new(None);
 
 /// Backs a `Bytes` with the snapshot's `Arc<Vec<u8>>` so the two share one
 /// buffer. `Bytes::from_owner` wants `AsRef<[u8]>`, and `Arc<T>`'s only `AsRef`
@@ -505,9 +518,9 @@ pub(crate) async fn advisories_feed_put(
             )
         })?;
     // Validate before persisting — the stored copy is what every node loads, so
-    // a garbage PUT must never overwrite a good snapshot. Parse off the runtime.
-    let bytes = body.to_vec();
-    let for_parse = bytes.clone();
+    // a garbage PUT must never overwrite a good snapshot. Parse off the runtime
+    // using an O(1) refcounted Bytes clone so peak RAM stays 1× (not 3×).
+    let for_parse = body.clone();
     match tokio::task::spawn_blocking(move || advisories::parse_snapshot(&for_parse)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
@@ -523,6 +536,7 @@ pub(crate) async fn advisories_feed_put(
             ))
         }
     }
+    let bytes = body.to_vec();
     // Write-through to every healthy bucket: the selected bucket is authoritative
     // (its etag drives the reload); peers get it best-effort so a failover to any
     // bucket serves the admin-pushed snapshot. Single-bucket mode writes once.
@@ -625,18 +639,24 @@ pub(crate) async fn sync_local_index(
         return Err((StatusCode::NOT_FOUND, "no such package".to_string()));
     };
     let pinned = state.pin();
-    // Read the claim directly rather than reusing the settled observation below:
-    // that one is `None` on a single-bucket server, which would report every
-    // package unclaimed. A storage error propagates instead of degrading to
-    // "unclaimed" — the caller must not learn a weaker origin than the truth.
-    let owner = origin::read_origin_claim(pinned.storage.as_ref(), &pkg)
-        .await
-        .map_err(|e| internal("read", e))?
-        .map_or(origin::UNCLAIMED, origin::OriginState::as_str);
-    let origin_header = (header::HeaderName::from_static(ORIGIN_HEADER), owner);
     let before = require_settled_package_read(&state, pinned.storage.as_ref(), &pkg)
         .await
         .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
+    // On multi-bucket, derive `x-pypiron-origin` from the settled observation
+    // `before` (one fewer `.origin` GET and no TOCTOU between the header and
+    // the before/after coherence fence). On single-bucket `before` is None, so
+    // read `.origin` directly.
+    let owner = if state.buckets.is_multi() {
+        before
+            .as_ref()
+            .map_or(origin::UNCLAIMED, |claim| claim.state.as_str())
+    } else {
+        origin::read_origin_claim(pinned.storage.as_ref(), &pkg)
+            .await
+            .map_err(|e| internal("read", e))?
+            .map_or(origin::UNCLAIMED, origin::OriginState::as_str)
+    };
+    let origin_header = (header::HeaderName::from_static(ORIGIN_HEADER), owner);
     if state.buckets.is_multi()
         && before
             .as_ref()

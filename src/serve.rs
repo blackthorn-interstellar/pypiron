@@ -791,7 +791,7 @@ fn render_index_variant(
         _ => (identity, None),
     };
 
-    let revalidated = if_none_match(headers, &[&*variant.etag, &*identity.etag]);
+    let revalidated = if_none_match(headers, &[&*variant.etag]);
 
     let mut builder = Response::builder()
         .header(header::ETAG, &*variant.etag)
@@ -894,6 +894,17 @@ async fn serve_companion(
         .await
         {
             return upstream;
+        }
+    } else if !state.buckets.is_multi() {
+        // Single-bucket fence check only when serving locally stored companion bytes
+        // (avoids extra HEADs on uncached upstream probes). On storage error, keep
+        // serving what was already loaded ("could not check is not bad").
+        match single_bucket_file_visible(state, pins.read, &artifact_key).await {
+            Ok(true) => {}
+            Ok(false) => return not_found("artifact is fenced"),
+            Err(error) => {
+                warn!(key = %artifact_key, error = ?error, "single-bucket companion fence check failed; serving cached companion");
+            }
         }
     }
     stamp_artifact_cache(state, &mut resp);
@@ -1014,16 +1025,7 @@ pub(crate) async fn files_get(
     // Only a plain whole-file GET qualifies — a ranged read needs the committed
     // artifact, and a companion is never big enough to matter.
     let tee_allowed = dl_key.is_some() && headers.get(header::RANGE).is_none();
-    let streaming = match proxy_ensure_artifact(
-        &state,
-        &write_pinned.storage,
-        &pkg,
-        &filename,
-        write_pinned.generation,
-        tee_allowed,
-    )
-    .await
-    {
+    let streaming = match proxy_ensure_artifact(&state, &pins, &pkg, &filename, tee_allowed).await {
         ProxyEnsure::Fail(resp) => return resp,
         ProxyEnsure::Serve { filled } => {
             if filled {
@@ -1326,29 +1328,39 @@ fn tee_response(
 /// Proxy hook for artifact downloads: fetch-and-commit on a local miss.
 async fn proxy_ensure_artifact(
     state: &Arc<AppState>,
-    storage: &Arc<dyn Storage>,
+    pins: &Pins<'_>,
     pkg: &str,
     filename: &str,
-    generation: u64,
     tee_allowed: bool,
 ) -> ProxyEnsure {
     let Some(proxy) = state.proxy.as_ref() else {
         return ProxyEnsure::Serve { filled: false };
     };
     let key = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
-    // Warm-hit fast path: an artifact already in local storage is always safe to
-    // serve as-is. The origin/eligibility fence exists to gate *upstream fetches*,
-    // not local delivery, so a cached file skips it entirely — and skips the
-    // origin read it would cost — and falls through to normal serving. This is the
-    // whole optimization: a warm proxied download drops from three storage ops
-    // (origin read + existence HEAD + serve) to one (serve).
+    // Warm-hit fast path: check the read pin first so a download served from a
+    // local/near replica never depends on the write bucket being reachable
+    // (availability beats write-home reachability on reads).
     match proxy
-        .artifact_cached_locally(storage.as_ref(), &key, generation)
+        .artifact_cached_locally(pins.read.storage.as_ref(), &key, pins.read.generation)
         .await
     {
         Ok(true) => return ProxyEnsure::Serve { filled: false },
         Ok(false) => {}
-        Err(e) => return ProxyEnsure::Fail(read_error(e)),
+        Err(e) if pins.same_pin => return ProxyEnsure::Fail(read_error(e)),
+        Err(e) => {
+            warn!(%pkg, %filename, error = ?e, "proxy: read-pin presence check failed; falling back to write pin");
+        }
+    }
+    let storage = &pins.write.storage;
+    if !pins.same_pin {
+        match proxy
+            .artifact_cached_locally(storage.as_ref(), &key, pins.write.generation)
+            .await
+        {
+            Ok(true) => return ProxyEnsure::Serve { filled: false },
+            Ok(false) => {}
+            Err(e) => return ProxyEnsure::Fail(read_error(e)),
+        }
     }
     // Local miss: the full fence applies before any upstream contact. A private or
     // out-of-scope name stops here and never reaches upstream. `eligible` has no

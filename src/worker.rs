@@ -381,11 +381,9 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
             if let Some(next) =
                 health.apply_selection(change.to, || state.buckets.switch(change.to))
             {
-                // These caches describe the selected bucket, not the process.
-                // Index and presign caches clear through their generation tags;
-                // reset the remaining selected-bucket views explicitly.
-                *state.global_names.lock().await = None;
-                *state.inventory.lock().await = InventoryMap::default();
+                // Selected-bucket views (`global_names`, `inventory`, index and
+                // presign caches) all reconcile lazily on their generation tags,
+                // so the health loop never awaits a request-path mutex here.
                 info!(
                     from = %state.buckets.handles()[change.from].name,
                     to = %state.buckets.handles()[change.to].name,
@@ -596,9 +594,15 @@ impl Periodic {
     }
 
     /// `interval`, cut to the retry interval while the last run stands failed.
+    /// Adds `took_secs` on failure so a failing job that outlasts `RETRY_INTERVAL`
+    /// still waits a full retry backoff after completion instead of spinning.
     fn interval(&self, interval: std::time::Duration) -> std::time::Duration {
         if self.failed() {
-            interval.min(RETRY_INTERVAL)
+            interval
+                .min(RETRY_INTERVAL)
+                .saturating_add(std::time::Duration::from_secs(
+                    self.took_secs.load(Ordering::Relaxed),
+                ))
         } else {
             interval
         }
@@ -667,6 +671,8 @@ pub async fn run_worker_until(
     // old lease and constructs a manager on the new bucket before any leader
     // work proceeds; authority never crosses buckets.
     let mut lease: Option<LeaseManager> = None;
+    let mut lease_held = false;
+    let mut last_lease_check: Option<Instant> = None;
     let mut warm_leases: Vec<Option<LeaseManager>> =
         (0..state.buckets.len()).map(|_| None).collect();
     let mut authority_generation = None;
@@ -784,6 +790,8 @@ pub async fn run_worker_until(
                 }
             }
             authority_generation = Some(selected.generation);
+            lease_held = false;
+            last_lease_check = None;
             if selected.storage.supports_leases() {
                 lease = Some(LeaseManager::new(selected.storage.clone(), state.lease_ttl));
             }
@@ -794,9 +802,25 @@ pub async fn run_worker_until(
                 }
             }
         }
+        // Throttle lease checks under rapid `worker_nudge` upload bursts:
+        // when we already hold the lease, renewing every `ttl / 3` (at least
+        // `worker_interval`) avoids hammering `_leader/lease.json` past GCS's
+        // 1 write/sec per-object limit while still renewing well before expiry.
+        // Followers re-check at most once per `worker_interval`.
+        let lease_check_interval = if lease_held {
+            (state.lease_ttl / 3).max(state.worker_interval)
+        } else {
+            state.worker_interval
+        };
         let is_leader = match &lease {
             None => true,
-            Some(lm) => bounded_lease_check(&state, selected.index, lm).await,
+            Some(lm) => {
+                if last_lease_check.is_none_or(|t| t.elapsed() >= lease_check_interval) {
+                    lease_held = bounded_lease_check(&state, selected.index, lm).await;
+                    last_lease_check = Some(Instant::now());
+                }
+                lease_held
+            }
         };
         // Refresh the in-memory inventory from the persisted view ONCE on boot
         // (a starting display, including a restart's last-known value), then
@@ -1187,7 +1211,7 @@ pub async fn run_worker_until(
         }
         tokio::select! {
             _ = sleep(state.worker_interval) => {}
-            _ = state.worker_nudge.notified() => {}
+            _ = state.worker_nudge.notified(), if !tick_rerun => {}
             _ = state.counters.flush_signal() => {}
             _ = async {
                 if let Some(task) = tick_task.as_mut() {
@@ -1525,7 +1549,9 @@ pub async fn audit(
     // (`projects` = packages with stored artifacts, not the global name set's
     // `live`, which conservatively keeps failed-rebuild names listed.)
     let totals = {
+        let generation = state.pin().generation;
         let mut inv = state.inventory.lock().await;
+        inv.reconcile_generation(generation);
         inv.pkgs = pkg_stats.into_iter().collect();
         inv.ready = true;
         inv.dirty = false;
@@ -2179,15 +2205,48 @@ async fn audit_shard(
                     error!(package=%pkg, error=?e, "audit: selection changed before package batch");
                     return failed(pkg);
                 }
-                if state.buckets.is_multi() {
+                // Fast path: when the package's truth + view fingerprint has not
+                // moved since the last certified audit (and the listing shows no
+                // interrupted delete or orphan companion), skip origin and
+                // quarantine maintenance so steady-state multi-bucket sweeps stay
+                // O(churn) instead of reading every sidecar of every private
+                // package.
+                if fingerprint_unchanged
+                    && interrupted_deletes.is_empty()
+                    && orphan_companions.is_empty()
+                {
+                    let genesis_shas = if collect_deltas && need_full_shas {
+                        match current_package_shas(storage, &state.sidecar_cache, &pkg).await {
+                            Ok(shas) => Some(shas),
+                            Err(e) => {
+                                warn!(package=%pkg, error=?e, "audit: genesis sha read failed; the package is committed by a later audit");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    return PackageVerdict {
+                        pkg,
+                        outcome: AuditOutcome::Unchanged {
+                            fp,
+                            live: has_package_view,
+                            genesis_shas,
+                        },
+                        maintenance_failed: false,
+                    };
+                }
+                let origin_obs = if state.buckets.is_multi() {
                     match crate::origin::read_origin_observation(storage, &pkg).await {
-                        Ok(_) => {}
+                        Ok(obs) => obs,
                         Err(e) => {
                             error!(package=%pkg, error=?e, "audit: origin unreadable; deferring maintenance");
                             return failed(pkg);
                         }
                     }
-                }
+                } else {
+                    None
+                };
                 let mut maintenance_failed = false;
                 let mut maintenance_changed = false;
                 // Complete any delete that crashed after its tombstone but before
@@ -2241,7 +2300,12 @@ async fn audit_shard(
                 // and both name a project upstream lists. Freeing one would let
                 // an uploader take a public name private; `pypiron origin
                 // release` is the deliberate path.
-                if has_artifacts && state.buckets.is_multi() {
+                if has_artifacts
+                    && state.buckets.is_multi()
+                    && origin_obs
+                        .as_ref()
+                        .is_some_and(|c| c.state == crate::origin::OriginState::Private)
+                {
                     match crate::replicate::quarantine_mirror_artifacts(storage, &pkg).await {
                         Ok(0) => {}
                         Ok(count) => {
@@ -2256,15 +2320,6 @@ async fn audit_shard(
                 }
                 let unchanged = fingerprint_unchanged && !maintenance_changed;
                 if unchanged {
-                    // Provably unchanged since the fingerprint was written.
-                    // Logical liveness follows the materialized package view,
-                    // not physical artifacts: frozen/quarantined canonical
-                    // evidence deliberately stays in `packages/` while dead.
-                    // Only the genesis pass needs this package's shas (its
-                    // rebuild didn't run); steady state contributes no delta.
-                    // A genesis read that fails yields no delta, and the
-                    // collector then drops this package's fingerprint so the
-                    // next audit rebuilds it and commits it as churn.
                     let genesis_shas = if collect_deltas && need_full_shas && !maintenance_failed {
                         match current_package_shas(storage, &state.sidecar_cache, &pkg).await {
                             Ok(shas) => Some(shas),
@@ -2286,6 +2341,21 @@ async fn audit_shard(
                         maintenance_failed,
                     };
                 }
+                // Maintenance mutated `packages/<pkg>/`, invalidating the
+                // pre-maintenance `truth_fp`. Re-snapshot truth before
+                // rebuilding so `certify_audit_rebuild` can certify on this
+                // pass instead of forcing a re-arm and second rebuild.
+                let truth_fp = if maintenance_changed {
+                    match storage.list_all(&format!("{PACKAGES_PREFIX}{pkg}/")).await {
+                        Ok(post) => {
+                            let refs: Vec<&ObjectMeta> = post.iter().collect();
+                            fingerprint(&refs, &[])
+                        }
+                        Err(_) => truth_fp,
+                    }
+                } else {
+                    truth_fp
+                };
                 match rebuild_selected_package(state, storage, &pkg, None, OnFailure::Rearm).await {
                     Ok(rebuilt) => {
                         // The rebuild's own sidecar reads produced the shas;
@@ -2363,22 +2433,30 @@ async fn audit_shard(
                 }
                 AuditOutcome::Rebuilt { certified, shas } => {
                     out.rebuilt += 1;
-                    match (&certified, &shas) {
-                        // A rebuilt package's delta is not committed yet, so
-                        // the shard keeps its previous fingerprint (the next
-                        // audit rebuilds it again unless the checkpoint lands
-                        // and `audit` records the new one).
-                        (Some((fp, _)), Some(_)) => {
-                            if let Some(previous) = stored.get(&pkg) {
-                                fresh.insert(pkg.clone(), previous.clone());
+                    if maintenance_failed {
+                        // Withhold advancing the fingerprint so failed
+                        // maintenance retries on the next sweep.
+                        if let Some(previous) = stored.get(&pkg) {
+                            fresh.insert(pkg.clone(), previous.clone());
+                        }
+                    } else {
+                        match (&certified, &shas) {
+                            // A rebuilt package's delta is not committed yet, so
+                            // the shard keeps its previous fingerprint (the next
+                            // audit rebuilds it again unless the checkpoint lands
+                            // and `audit` records the new one).
+                            (Some((fp, _)), Some(_)) => {
+                                if let Some(previous) = stored.get(&pkg) {
+                                    fresh.insert(pkg.clone(), previous.clone());
+                                }
+                                out.pending_fps.push((pkg.clone(), fp.clone()));
                             }
-                            out.pending_fps.push((pkg.clone(), fp.clone()));
+                            (Some((fp, _)), None) => {
+                                fresh.insert(pkg.clone(), fp.clone());
+                            }
+                            // No fingerprint: the next audit rebuilds it.
+                            (None, _) => {}
                         }
-                        (Some((fp, _)), None) => {
-                            fresh.insert(pkg.clone(), fp.clone());
-                        }
-                        // No fingerprint: the next audit rebuilds it.
-                        (None, _) => {}
                     }
                     // Even an uncertified pass's map is a real past state; the
                     // next pass commits the newer one.
@@ -2754,8 +2832,20 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
     // so one slow 5,000-file rebuild never head-of-line blocks the tiny
     // rebuilds behind it — that stall showed up as a 73s visibility p99 for
     // unrelated packages. One failing package must not starve the namespace.
+    /// Aborts any remaining spawned rebuild tasks if `tick()` is cancelled
+    /// (leadership loss, bucket switch, or graceful shutdown), preventing
+    /// detached writes against the old bucket or stale `inventory` updates.
+    struct AbortOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            for handle in &self.0 {
+                handle.abort();
+            }
+        }
+    }
+
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PACKAGE_SWEEP_CONCURRENCY));
-    let mut handles = Vec::with_capacity(work.len());
+    let mut handles = AbortOnDrop(Vec::with_capacity(work.len()));
     for DirtyWork {
         package,
         keys,
@@ -2768,7 +2858,7 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
         // this tick spawns writes to the same bucket it captured at entry.
         let storage = pinned.storage.clone();
         let (index, generation) = (pinned.index, pinned.generation);
-        handles.push(tokio::spawn(async move {
+        handles.0.push(tokio::spawn(async move {
             let _permit = semaphore.acquire().await;
             // `(still_live, published)`: the views follow truth whatever the
             // quarantined set does, so a failed set publish holds only the
@@ -2814,7 +2904,7 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
     let mut consumed: Vec<String> = Vec::new();
     let mut ready = Vec::new();
     let mut newest = Vec::new();
-    for handle in handles {
+    for handle in handles.0.drain(..) {
         match handle.await {
             Ok((pkg, keys, stale_intents, Some((live_now, published, newest_file)))) => {
                 newest.push((pkg.clone(), newest_file));
@@ -2883,6 +2973,7 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
     // per tick, never one per package.
     let pending = {
         let mut inv = state.inventory.lock().await;
+        inv.reconcile_generation(pinned.generation);
         if inv.ready && inv.dirty {
             inv.dirty = false;
             Some(inv.totals())
@@ -2892,10 +2983,11 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
     };
     if let Some(totals) = pending {
         if !publish_inventory(state, storage, totals).await {
-            // Persist failed; re-arm dirty so the next tick retries instead of
-            // waiting for the next change or sweep. (A concurrent rebuild may
-            // have re-set it already — harmless, the flush is idempotent.)
-            state.inventory.lock().await.dirty = true;
+            // Persist failed; re-arm dirty only if generation has not moved.
+            let mut inv = state.inventory.lock().await;
+            if inv.generation == pinned.generation {
+                inv.dirty = true;
+            }
         }
     }
     // Markers are consumed LAST — they are the transaction log, and must
@@ -2991,12 +3083,13 @@ async fn rebuild_selected_package(
     omit: Option<&str>,
     on_failure: OnFailure,
 ) -> Result<RebuiltPackage> {
+    let generation = state.pin().generation;
     let rebuilt = rebuild_package_indexes(state, storage, pkg, omit, on_failure).await?;
-    state
-        .inventory
-        .lock()
-        .await
-        .upsert(pkg, PkgStat::from_raw(&rebuilt.raw_artifacts));
+    let mut inv = state.inventory.lock().await;
+    inv.reconcile_generation(generation);
+    if inv.generation == generation {
+        inv.upsert(pkg, PkgStat::from_raw(&rebuilt.raw_artifacts));
+    }
     Ok(rebuilt)
 }
 
@@ -3411,9 +3504,20 @@ pub struct InventoryMap {
     pkgs: std::collections::HashMap<String, PkgStat>,
     ready: bool,
     dirty: bool,
+    generation: u64,
 }
 
 impl InventoryMap {
+    /// Adopt a newer bucket selection generation, resetting stale stats lazily
+    /// so the health loop never awaits `state.inventory.lock()`.
+    fn reconcile_generation(&mut self, generation: u64) {
+        if generation > self.generation {
+            self.pkgs.clear();
+            self.ready = false;
+            self.dirty = false;
+            self.generation = generation;
+        }
+    }
     /// Idempotent: set this package's absolute stats and flag a change. An
     /// empty package (no artifacts) is removed. Safe from any caller — two
     /// rebuilds of the same package converge to the same map.
@@ -3448,6 +3552,9 @@ impl InventoryMap {
 /// parse; against this it costs a hash lookup.
 pub struct GlobalNames {
     etag: Option<String>,
+    /// Selection generation this cache was loaded under; stale entries are
+    /// ignored/replaced lazily without the health loop awaiting this mutex.
+    generation: u64,
     /// Ordered, so the global views render from it without a sort — at 780k
     /// names a clone-and-sort per change was a tenth of a second.
     names: BTreeSet<String>,
@@ -3551,30 +3658,56 @@ async fn write_global_html_stamp(
 /// peers can write, one HEAD checks it against the stored index and a moved
 /// ETag reloads it: a follower lists what the leader published.
 pub async fn global_package_names(state: &AppState, storage: &dyn Storage) -> Result<Vec<String>> {
-    let mut guard = state.global_names.lock().await;
-    if let (Some(cached), true) = (guard.as_ref(), storage.supports_leases()) {
-        // Could not check is not stale: list the names already loaded.
-        match storage
+    let generation = state.pin().generation;
+    // Check RAM cache under a brief lock; drop the lock BEFORE any storage I/O
+    // so a stalled bucket never blocks the worker or bucket-health failover.
+    let cached_hit = {
+        let guard = state.global_names.lock().await;
+        guard
+            .as_ref()
+            .filter(|g| g.generation == generation)
+            .map(|g| {
+                let etag = g.etag.clone();
+                let names = (!storage.supports_leases())
+                    .then(|| g.names.iter().cloned().collect::<Vec<_>>());
+                (etag, names)
+            })
+    };
+    if let Some((cached_etag, fast_names)) = cached_hit {
+        if let Some(names) = fast_names {
+            return Ok(names);
+        }
+        // Where peers can write, check the stored ETag outside the lock.
+        // "Could not check" is not stale: serve the names already loaded.
+        let still_current = match storage
             .head_etag(&format!("{SIMPLE_PREFIX}index.json"))
             .await
         {
-            Ok(stored) if stored != cached.etag => *guard = None,
-            Ok(_) => {}
+            Ok(stored) => stored == cached_etag,
             Err(e) => {
-                warn!(error = ?e, "package browser: stored index unreadable; listing the names already loaded")
+                warn!(error = ?e, "package browser: stored index unreadable; listing the names already loaded");
+                true
+            }
+        };
+        if still_current {
+            let guard = state.global_names.lock().await;
+            if let Some(g) = guard.as_ref().filter(|g| g.generation == generation) {
+                return Ok(g.names.iter().cloned().collect());
             }
         }
     }
-    if guard.is_none() {
-        *guard = Some(load_global_names(storage).await?);
+    let mut loaded = load_global_names(storage).await?;
+    loaded.generation = generation;
+    let out: Vec<String> = loaded.names.iter().cloned().collect();
+    // Store only if this generation is still current (never overwrite a newer
+    // bucket's cache with an obsolete generation's names).
+    if state.pin().generation == generation {
+        let mut guard = state.global_names.lock().await;
+        if guard.as_ref().is_none_or(|g| g.generation <= generation) {
+            *guard = Some(loaded);
+        }
     }
-    Ok(guard
-        .as_ref()
-        .expect("just loaded")
-        .names
-        .iter()
-        .cloned()
-        .collect())
+    Ok(out)
 }
 
 /// The global index only changes when the *set of package names* changes —
@@ -3661,19 +3794,23 @@ async fn update_global_index_locked(
     // ETag) — and each earns its dirty marker exactly once.
     let mut failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for _attempt in 0..4 {
-        if guard.is_none() {
-            *guard = Some(load_global_names(storage).await?);
+        let generation = state.pin().generation;
+        if guard.as_ref().is_none_or(|g| g.generation != generation) {
+            let mut loaded = load_global_names(storage).await?;
+            loaded.generation = generation;
+            *guard = Some(loaded);
         }
         // Re-prove each dead observation against fresh truth inside the locked
-        // attempt, after the load: any add serialized before us (this node's
-        // tick shares the lock; a peer's write predating our load) implies its
-        // artifact landed before this listing, so the fingerprint has moved and
-        // the remove is dropped. An add landing after the load loses to the CAS
-        // below, and the retry re-proves. Confirmation is per-attempt — a lost
-        // CAS means the world moved.
+        // attempt, after the load, ONLY when the package is actually present in
+        // `cached.names`. Deleted/excluded packages keep their `.origin` /
+        // tombstones forever, so checking absent names would run 2 serial LISTs
+        // per dead package on every audit sweep for a guaranteed no-op.
         let mut confirmed: Vec<&str> = Vec::new();
         for (pkg, observed) in dead {
             if failed.contains(pkg) {
+                continue;
+            }
+            if !guard.as_ref().is_some_and(|g| g.names.contains(pkg)) {
                 continue;
             }
             if package_fingerprint(storage, pkg).await? == *observed {
@@ -3688,7 +3825,9 @@ async fn update_global_index_locked(
                 mark_dirty(storage, pkg).await?;
             }
         }
-        let cached = guard.as_mut().expect("just loaded");
+        let Some(cached) = guard.as_mut() else {
+            anyhow::bail!("global names cache missing after load");
+        };
         let mut changed = false;
         for pkg in adds {
             changed |= cached.names.insert(pkg.clone());
@@ -3851,6 +3990,7 @@ pub async fn drain_dirty_uncached(state: &AppState, storage: &dyn Storage) -> Re
     let mut removes = Vec::new();
     let mut consumed = Vec::new();
     let mut healed = 0;
+    let mut ready = Vec::new();
     for DirtyWork {
         package,
         keys,
@@ -3862,41 +4002,36 @@ pub async fn drain_dirty_uncached(state: &AppState, storage: &dyn Storage) -> Re
             Ok(RebuiltPackage {
                 still_live: live, ..
             }) => {
-                // Same paused-writer hazard as the tick: a stale intent's
-                // writer may still mutate after this rebuild's listing, so
-                // re-arm before consuming or retain the originals.
-                if stale_intents > 0 {
-                    if let Err(e) = mark_dirty(storage, &package).await {
-                        error!(package=%package, error=?e, "replicate: could not re-arm dirty marker after healing stale intent; markers retained");
-                        continue;
-                    }
-                }
                 // State what this rebuild found — member or not — and let
                 // `update_global_index_uncached` dedup it against the global
                 // name set it loads, exactly as the selected-bucket tick does.
-                // Never diff it here against a probe of the package's *own*
-                // index view: that view is this function's own output, so a
-                // pass whose global write failed left the next pass reading its
-                // own leftovers, concluding the membership already matched, and
-                // dropping the delta for good — while consuming the markers
-                // that were the only remaining signal. An assertion has no such
-                // history: repeat it as often as you like and the first pass
-                // that reaches the global index converges it.
                 if live {
-                    adds.push(package);
+                    adds.push(package.clone());
                 } else {
-                    removes.push(package);
+                    removes.push(package.clone());
                 }
-                healed += stale_intents;
-                consumed.extend(keys);
+                ready.push((package, keys, stale_intents));
             }
             Err(e) => {
                 error!(package=%package, error=?e, "replicate: destination rebuild failed; markers retained")
             }
         }
     }
-    record_stale_intents_healed(state, healed);
+    // Defer stale-intent re-arming and metrics until *after* the global index
+    // update succeeds (matching `tick()`), so a failing global write never adds
+    // one new marker per tick forever while leaving the original intent intact.
     update_global_index_uncached(state, storage, &adds, &removes).await?;
+    for (package, keys, stale_intents) in ready {
+        if stale_intents > 0 {
+            if let Err(e) = mark_dirty(storage, &package).await {
+                error!(package=%package, error=?e, "replicate: could not re-arm dirty marker after healing stale intent; markers retained");
+                continue;
+            }
+        }
+        healed += stale_intents;
+        consumed.extend(keys);
+    }
+    record_stale_intents_healed(state, healed);
     if let Err(e) = storage.delete_keys(&consumed).await {
         warn!(error=?e, "replicate: could not consume destination dirty markers");
     }
@@ -4082,6 +4217,7 @@ async fn load_global_names(storage: &dyn Storage) -> Result<GlobalNames> {
         };
         return Ok(GlobalNames {
             etag,
+            generation: 0,
             names,
             html_etag,
             html_current: false,
@@ -4114,6 +4250,7 @@ async fn load_global_names(storage: &dyn Storage) -> Result<GlobalNames> {
             let names = derive_global_names(storage).await?;
             return Ok(GlobalNames {
                 etag,
+                generation: 0,
                 names,
                 html_etag,
                 html_current: false,
@@ -4123,6 +4260,7 @@ async fn load_global_names(storage: &dyn Storage) -> Result<GlobalNames> {
     };
     Ok(GlobalNames {
         etag,
+        generation: 0,
         names,
         html_etag,
         html_current: false,
@@ -4386,9 +4524,12 @@ async fn dirty_changed_block_names(
     let changed = snap.block_names_changed_since(memo.seen.as_deref());
     if !changed.is_empty() {
         let hosted: Vec<String> = {
+            let generation = state.pin().generation;
             let mut guard = state.global_names.lock().await;
-            if guard.is_none() {
-                *guard = Some(load_global_names(storage).await?);
+            if guard.as_ref().is_none_or(|g| g.generation != generation) {
+                let mut loaded = load_global_names(storage).await?;
+                loaded.generation = generation;
+                *guard = Some(loaded);
             }
             let names = guard.as_ref().map(|g| &g.names);
             changed
@@ -4604,10 +4745,12 @@ mod tests {
             worker_nudge: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             counters: Arc::new(crate::counters::Counters::disabled()),
-            download_board: Arc::new(std::sync::Mutex::new(None)),
+            download_board: crate::app::DownloadBoard::default(),
             summary_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             package_stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            projects_page_cache: Arc::new(std::sync::Mutex::new(None)),
+            projects_page_cache: Arc::new(std::sync::Mutex::new(
+                crate::app::ProjectsPageCacheState::default(),
+            )),
             proxy: None,
             denylist: None,
             proxy_stream_threshold: None,
@@ -4620,6 +4763,7 @@ mod tests {
                 crate::advisories::AdvisoryState::default(),
             ))),
             advisory_reload_asap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unloaded_feed: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -6421,7 +6565,7 @@ mod tests {
         // the parsed-sidecar memo first — as a restart would — so the rebuild
         // has to read it: an unchanged sidecar is otherwise never re-read.
         mark_dirty(storage.as_ref(), "alpha").await.unwrap();
-        state.sidecar_cache.take(storage.as_ref(), "alpha");
+        state.sidecar_cache.invalidate(storage.as_ref(), "alpha");
         storage.fail_reads_of(&sidecar_key(&format!("{PACKAGES_PREFIX}alpha/{FILE}")));
         tick(&state, &pinned).await.unwrap_err();
         storage.heal_reads();

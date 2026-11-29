@@ -7,13 +7,25 @@ server will write to it.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .helpers import find_free_port, make_wheel, upload_legacy, wait_for_file_in_index
+import pytest
+
+from .helpers import (
+    _http_request,
+    find_free_port,
+    kill_process_tree,
+    make_wheel,
+    upload_legacy,
+    wait_for_file_in_index,
+    wait_http_ok,
+)
 
 
 def _cli(pypiron_bin: Path, *args: str, env=None) -> subprocess.CompletedProcess:
@@ -115,3 +127,69 @@ def test_a_bucket_that_ignores_conditional_writes_is_refused(pypiron_bin: Path):
         store.shutdown()
     assert cp.returncode != 0
     assert "does not honour conditional writes" in cp.stderr, cp.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory permissions")
+def test_serve_boots_on_read_only_existing_data_dir(pypiron_bin: Path, tmp_path: Path):
+    """Availability rule: booting `serve` must not require a write to succeed.
+
+    When an existing data directory is mounted read-only (and even when
+    `.writer.lock` is absent), `serve` still boots and serves existing indexes
+    and wheels instead of failing startup on the lock file.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX read-only directory permissions")
+
+    data_dir = tmp_path / "ro-store"
+    pkg = "roboot"
+    pkg_dir = data_dir / "packages" / pkg
+    pkg_dir.mkdir(parents=True)
+    wheel = make_wheel(pkg, "1.0.0", tmp_path)
+    (pkg_dir / wheel.name).write_bytes(wheel.read_bytes())
+
+    rebuild = _cli(pypiron_bin, "rebuild-index", "--data-dir", str(data_dir))
+    assert rebuild.returncode == 0, rebuild.stdout + rebuild.stderr
+
+    # Remove the lock file so opening it for write on the read-only root would
+    # fail with EACCES unless serve degrades gracefully.
+    (data_dir / ".writer.lock").unlink(missing_ok=True)
+
+    dirs = [data_dir] + [p for p in data_dir.rglob("*") if p.is_dir()]
+    port = find_free_port()
+    base = f"http://127.0.0.1:{port}"
+    proc = None
+    try:
+        for d in reversed(dirs):
+            d.chmod(stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+
+        env = {**os.environ, "PYPIRON_ADVISORY_FEED": ""}
+        proc = subprocess.Popen(
+            [
+                str(pypiron_bin),
+                "serve",
+                "--data-dir",
+                str(data_dir),
+                "--bind-addr",
+                f"127.0.0.1:{port}",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_http_ok(f"{base}/health", timeout=15)
+
+        status, body, _ = _http_request(f"{base}/simple/{pkg}/")
+        assert status == 200
+        assert wheel.name.encode() in body
+
+        status, artifact, _ = _http_request(f"{base}/files/{pkg}/{wheel.name}")
+        assert status == 200
+        assert artifact == wheel.read_bytes()
+    finally:
+        if proc is not None:
+            kill_process_tree(proc)
+        for d in dirs:
+            try:
+                d.chmod(0o755)
+            except OSError:
+                pass

@@ -434,25 +434,28 @@ impl StorageArgs {
         Ok(storages)
     }
 
-    /// One storage handle per configured bucket, in preference order: a single
-    /// handle for disk/GCS/Azure or a lone S3 bucket, the full list for
-    /// multi-bucket S3. Only bucket 0 gets the crash-injection wrapper. This is
-    /// the read-only open; a process that writes opens through
-    /// [`build_all_exclusive`](Self::build_all_exclusive).
-    pub async fn build_all(&self) -> Result<Vec<Arc<dyn Storage>>> {
-        self.build_all_with(false).await
-    }
-
     /// [`build_all`](Self::build_all) for a process that writes: on disk it
     /// takes the data dir's exclusive lock and refuses when another writer
     /// holds it. Object stores are unaffected — their conditional writes are
     /// atomic across processes, which the format gate probes before any write.
     pub async fn build_all_exclusive(&self) -> Result<Vec<Arc<dyn Storage>>> {
-        self.build_all_with(true).await
+        self.build_all_with(DiskLockMode::Strict).await
     }
 
-    async fn build_all_with(&self, exclusive: bool) -> Result<Vec<Arc<dyn Storage>>> {
-        let mut handles = self.build_backends(exclusive).await?;
+    /// [`build_all_exclusive`](Self::build_all_exclusive) for `pypiron serve`:
+    /// still refuses when another live writer holds `.pypiron-lock`, but if an
+    /// existing disk root cannot open the lock file for write (read-only mount
+    /// or full disk), warns and boots unguarded so reads stay available.
+    pub async fn build_all_for_serve(&self) -> Result<Vec<Arc<dyn Storage>>> {
+        self.build_all_with(DiskLockMode::Serve).await
+    }
+
+    pub async fn build_all(&self) -> Result<Vec<Arc<dyn Storage>>> {
+        self.build_all_with(DiskLockMode::None).await
+    }
+
+    async fn build_all_with(&self, lock_mode: DiskLockMode) -> Result<Vec<Arc<dyn Storage>>> {
+        let mut handles = self.build_backends(lock_mode).await?;
         // Crash-consistency hook for the chaos tests: abort the process just
         // before the Nth mutating storage operation, on the node's default
         // bucket only. Inert without the env var; see
@@ -531,7 +534,7 @@ impl StorageArgs {
         }
     }
 
-    async fn build_backends(&self, exclusive: bool) -> Result<Vec<Arc<dyn Storage>>> {
+    async fn build_backends(&self, lock_mode: DiskLockMode) -> Result<Vec<Arc<dyn Storage>>> {
         let prefix = self.resolved_prefix()?;
         // No `--buckets` list is the disk default. Disk has no key namespace to
         // share, so the prefix is simply a subdirectory of the data dir — same
@@ -542,8 +545,11 @@ impl StorageArgs {
                 root.push(p);
             }
             return Ok(vec![Arc::new(
-                if exclusive && !shared_data_dir_for_tests() {
-                    DiskStorage::open_exclusive(root)?
+                if !matches!(lock_mode, DiskLockMode::None) && !shared_data_dir_for_tests() {
+                    DiskStorage::open_exclusive_mode(
+                        root,
+                        matches!(lock_mode, DiskLockMode::Serve),
+                    )?
                 } else {
                     DiskStorage::new(root)
                 },
@@ -631,7 +637,9 @@ impl StorageArgs {
         // override (the override wins).
         let endpoint = ov
             .and_then(|o| o.endpoint_url.clone())
-            .or_else(|| self.s3_endpoint_url.clone());
+            .or_else(|| self.s3_endpoint_url.clone())
+            .or_else(|| env_nonempty("AWS_ENDPOINT_URL"))
+            .or_else(|| env_nonempty("AWS_ENDPOINT"));
         let force_path_style = ov
             .and_then(|o| o.force_path_style)
             .unwrap_or(self.s3_force_path_style);
@@ -1083,6 +1091,20 @@ pub trait Storage: Send + Sync {
         path: &std::path::Path,
         content_type: Option<&str>,
     ) -> Result<bool>;
+
+    /// Unconditional overwrite from a local file — streams large repair bodies
+    /// without loading multi-GiB artifacts into RAM.
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        let bytes = fs::read(path)
+            .await
+            .with_context(|| format!("read spool {} for write", path.display()))?;
+        self.put_bytes(key, bytes, content_type).await
+    }
 
     /// Read full object bytes (indexes, sidecars — small files only).
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>>;
@@ -1676,15 +1698,12 @@ pub enum ArtifactBody<'a> {
     Spool(&'a std::path::Path),
 }
 
-impl ArtifactBody<'_> {
-    async fn read_all(&self) -> Result<Vec<u8>> {
-        match self {
-            ArtifactBody::Bytes(bytes) => Ok(bytes.clone()),
-            ArtifactBody::Spool(path) => fs::read(path)
-                .await
-                .with_context(|| format!("read spool {} for repair", path.display())),
-        }
-    }
+/// How [`StorageArgs`] opens the single-writer lock on disk.
+#[derive(Clone, Copy)]
+enum DiskLockMode {
+    None,
+    Strict,
+    Serve,
 }
 
 /// sha256 and length of what `key` holds, hashed as it streams: memory is one
@@ -1728,21 +1747,37 @@ pub async fn store_artifact_verified(
     content_type: Option<&str>,
     existing: Existing<'_>,
 ) -> Result<bool> {
-    let created = match &body {
-        ArtifactBody::Bytes(bytes) => bounded_artifact_write(
-            key,
-            expected_size,
-            storage.put_if_absent(key, bytes.clone(), content_type),
-        )
-        .await?
-        .is_some(),
-        ArtifactBody::Spool(path) => {
-            bounded_artifact_write(
+    // Consume owned `Bytes` directly under `Existing::Reject` so the common
+    // upload path never clones the whole buffer just in case a repair is needed.
+    let (created, repair_body) = match (body, matches!(existing, Existing::Repair(_))) {
+        (ArtifactBody::Bytes(bytes), false) => {
+            let ok = bounded_artifact_write(
+                key,
+                expected_size,
+                storage.put_if_absent(key, bytes, content_type),
+            )
+            .await?
+            .is_some();
+            (ok, None)
+        }
+        (ArtifactBody::Bytes(bytes), true) => {
+            let ok = bounded_artifact_write(
+                key,
+                expected_size,
+                storage.put_if_absent(key, bytes.clone(), content_type),
+            )
+            .await?
+            .is_some();
+            (ok, Some(ArtifactBody::Bytes(bytes)))
+        }
+        (ArtifactBody::Spool(path), need_repair) => {
+            let ok = bounded_artifact_write(
                 key,
                 expected_size,
                 storage.put_file_if_absent(key, path, content_type),
             )
-            .await?
+            .await?;
+            (ok, need_repair.then_some(ArtifactBody::Spool(path)))
         }
     };
     if created {
@@ -1783,20 +1818,32 @@ pub async fn store_artifact_verified(
     }
     // A wrong-sha body under an immutable key is stale crash debris (e.g. a
     // zero-byte object a 200-acked-but-failed write left behind). Overwrite it
-    // with the correct bytes and re-verify, so heal converges instead of
-    // bailing forever on an object nothing could repair.
+    // with the correct bytes (streaming when spooled) and re-verify, so heal
+    // converges without loading multi-GiB artifacts into RAM.
     tracing::warn!(
         key = %key,
         expected_sha = %expected_sha,
         "repairing artifact whose stored bytes do not match its sidecar"
     );
-    let correct = body.read_all().await?;
-    bounded_artifact_write(
-        key,
-        expected_size,
-        storage.put_bytes(key, correct, content_type),
-    )
-    .await?;
+    match repair_body {
+        Some(ArtifactBody::Bytes(correct)) => {
+            bounded_artifact_write(
+                key,
+                expected_size,
+                storage.put_bytes(key, correct, content_type),
+            )
+            .await?;
+        }
+        Some(ArtifactBody::Spool(path)) => {
+            bounded_artifact_write(
+                key,
+                expected_size,
+                storage.put_file(key, path, content_type),
+            )
+            .await?;
+        }
+        None => unreachable!("repair_body is always populated for Existing::Repair"),
+    }
     let (after_sha, _) = stream_sha256(storage, key)
         .await
         .with_context(|| format!("re-verify repaired artifact {key}"))?;
@@ -1927,16 +1974,45 @@ impl DiskStorage {
     /// lose index updates and race origin claims. The OS drops the lock when
     /// the process exits, however it exits.
     pub fn open_exclusive<P: Into<PathBuf>>(root: P) -> Result<Self> {
+        Self::open_exclusive_mode(root, false)
+    }
+
+    fn open_exclusive_mode<P: Into<PathBuf>>(
+        root: P,
+        tolerate_unwritable_existing: bool,
+    ) -> Result<Self> {
         let mut storage = Self::new(root);
-        std::fs::create_dir_all(&storage.root)
-            .with_context(|| format!("create data dir {}", storage.root.display()))?;
+        if !storage.root.is_dir() {
+            std::fs::create_dir_all(&storage.root)
+                .with_context(|| format!("create data dir {}", storage.root.display()))?;
+        }
         let path = storage.root.join(DISK_LOCK_FILE);
-        let file = std::fs::OpenOptions::new()
+        let file = match std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
-            .with_context(|| format!("open lock file {}", path.display()))?;
+        {
+            Ok(file) => file,
+            Err(error)
+                if tolerate_unwritable_existing
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ReadOnlyFilesystem
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::StorageFull
+                    ) =>
+            {
+                tracing::warn!(
+                    path = %path.display(), %error,
+                    "data dir is not writable; serving without the single-writer lock"
+                );
+                return Ok(storage);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("open lock file {}", path.display()))
+            }
+        };
         match file.try_lock() {
             Ok(()) => storage.lock = Some(file),
             Err(std::fs::TryLockError::WouldBlock) => bail!(
@@ -2008,31 +2084,57 @@ impl DiskStorage {
     }
 
     /// Crash-safe overwrite: write `bytes` to a temp sibling of `dest`, then
-    /// atomically rename it into place, removing the temp on a failed rename. A
-    /// crash leaves either the prior file or nothing at `dest`, never a torn
-    /// write (atomicity, not durability — see `put_bytes`). `ctx`, when set,
-    /// labels the rename failure.
+    /// atomically rename it into place, removing the temp on error or cancel.
     async fn write_rename(&self, dest: &Path, bytes: &[u8], ctx: Option<&str>) -> Result<()> {
         let tmp = self.tmp_sibling(dest)?;
+        let mut guard = TempFileGuard::new(&tmp);
         fs::write(&tmp, bytes).await?;
         if let Err(e) = fs::rename(&tmp, dest).await {
-            let _ = fs::remove_file(&tmp).await;
             let e = anyhow::Error::from(e);
             return Err(match ctx {
                 Some(c) => e.context(c.to_string()),
                 None => e,
             });
         }
+        guard.disarm();
         Ok(())
     }
 
     /// Crash-safe create-if-absent: write `bytes` to a temp sibling of `dest`,
     /// then hard-link it into place. `Ok(false)` means the destination already
-    /// existed; the temp is always removed.
+    /// existed; the temp is always removed even on error or future drop.
     async fn write_link(&self, dest: &Path, bytes: &[u8]) -> Result<bool> {
         let tmp = self.tmp_sibling(dest)?;
+        let mut guard = TempFileGuard::new(&tmp);
         fs::write(&tmp, bytes).await?;
-        self.link_atomic(&tmp, dest).await
+        let created = self.link_atomic(&tmp, dest).await;
+        guard.disarm();
+        created
+    }
+}
+
+/// Unlinks a disk `.tmp-*` staging file on error or future cancellation so an
+/// `ENOSPC` / timeout cannot pin a partial multi-GiB file until process exit.
+struct TempFileGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> TempFileGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
     }
 }
 
@@ -2172,8 +2274,33 @@ impl Storage for DiskStorage {
             Err(e) => return Err(anyhow::Error::from(e)),
         }
         let tmp = self.tmp_sibling(&p)?;
+        let mut guard = TempFileGuard::new(&tmp);
         fs::copy(path, &tmp).await?;
-        self.link_atomic(&tmp, &p).await
+        let created = self.link_atomic(&tmp, &p).await;
+        guard.disarm();
+        created
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        _content_type: Option<&str>,
+    ) -> Result<()> {
+        let p = self.resolve(key)?;
+        self.ensure_parent(&p).await?;
+        let tmp = self.tmp_sibling(&p)?;
+        let mut guard = TempFileGuard::new(&tmp);
+        match fs::hard_link(path, &tmp).await {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                fs::copy(path, &tmp).await?;
+            }
+            Err(e) => return Err(anyhow::Error::from(e)),
+        }
+        fs::rename(&tmp, &p).await?;
+        guard.disarm();
+        Ok(())
     }
 
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -2504,9 +2631,8 @@ fn s3_copy_target(
             format!("/{enc_dst_key}"),
         ))
     } else {
-        let base = endpoint
-            .ok_or_else(|| anyhow!("path-style S3 copy requires a configured endpoint"))?
-            .trim_end_matches('/');
+        let default_aws = format!("https://s3.{region}.amazonaws.com");
+        let base = endpoint.unwrap_or(&default_aws).trim_end_matches('/');
         Ok((
             format!("{base}/{bucket}/{enc_dst_key}"),
             endpoint_authority(base)?,
@@ -2604,9 +2730,8 @@ const PROBE_SUFFIX: &str = "-conditional-write-probe";
 /// rule already reaps.
 pub(crate) async fn conditional_writes_enforced(storage: &dyn Storage) -> Result<bool> {
     let key = format!(
-        "{STAGING_PREFIX}{}-{}{PROBE_SUFFIX}",
-        OffsetDateTime::now_utc().unix_timestamp_nanos(),
-        std::process::id()
+        "{STAGING_PREFIX}{}{PROBE_SUFFIX}",
+        crate::markers::marker_nonce()
     );
     // Each step gets the control-I/O bound to itself: a hung bucket must not
     // park startup, and a merely slow one must not fail it.
@@ -3212,6 +3337,7 @@ struct StagingGuard {
     staging: OsPath,
     upload: Option<Box<dyn object_store::MultipartUpload>>,
     armed: bool,
+    delete_on_drop: bool,
 }
 
 impl Drop for StagingGuard {
@@ -3226,11 +3352,14 @@ impl Drop for StagingGuard {
         let store = Arc::clone(&self.store);
         let staging = self.staging.clone();
         let upload = self.upload.take();
+        let delete_on_drop = self.delete_on_drop;
         rt.spawn(async move {
             if let Some(mut upload) = upload {
                 let _ = upload.abort().await;
             }
-            let _ = store.delete(&staging).await;
+            if delete_on_drop {
+                let _ = store.delete(&staging).await;
+            }
         });
     }
 }
@@ -3378,6 +3507,7 @@ impl Storage for ObjectStorage {
             staging: staging.clone(),
             upload: Some(upload),
             armed: true,
+            delete_on_drop: true,
         };
         if let Err(e) = self.upload_parts(&mut file, &mut guard).await {
             // Abort in line, keeping the upload in the guard until the abort
@@ -3396,7 +3526,7 @@ impl Storage for ObjectStorage {
             .await
         {
             Ok(()) => Ok(true),
-            Err(OsError::AlreadyExists { .. }) => Ok(false),
+            Err(OsError::AlreadyExists { .. } | OsError::Precondition { .. }) => Ok(false),
             Err(e) => Err(self.store_err(e, "publish", key)),
         };
         if let Err(error) = self.store.delete(&staging).await {
@@ -3404,6 +3534,59 @@ impl Storage for ObjectStorage {
         }
         guard.armed = false;
         outcome
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        let size = fs::metadata(path)
+            .await
+            .with_context(|| format!("stat upload spool {}", path.display()))?
+            .len();
+        if size <= MULTIPART_THRESHOLD {
+            let payload = read_payload(path)
+                .await
+                .with_context(|| format!("read upload spool {}", path.display()))?;
+            let opts = PutOptions {
+                mode: PutMode::Overwrite,
+                attributes: ct_attrs(content_type),
+                ..Default::default()
+            };
+            self.store
+                .put_opts(&self.oskey(key), payload, opts)
+                .await
+                .map_err(|error| self.store_err(error, "put", key))?;
+            return Ok(());
+        }
+        let mut file = fs::File::open(path)
+            .await
+            .with_context(|| format!("open upload spool {}", path.display()))?;
+        let dest = self.oskey(key);
+        let opts = PutMultipartOptions::from(ct_attrs(content_type));
+        let upload = self
+            .store
+            .put_multipart_opts(&dest, opts)
+            .await
+            .map_err(|error| self.store_err(error, "begin multipart", key))?;
+        let mut guard = StagingGuard {
+            store: Arc::clone(&self.store),
+            staging: dest,
+            upload: Some(upload),
+            armed: true,
+            delete_on_drop: false,
+        };
+        if let Err(e) = self.upload_parts(&mut file, &mut guard).await {
+            if let Some(upload) = guard.upload.as_mut() {
+                let _ = upload.abort().await;
+            }
+            guard.upload = None;
+            return Err(e);
+        }
+        guard.armed = false;
+        Ok(())
     }
 
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -3743,18 +3926,8 @@ fn rfc3339(mtime: std::time::SystemTime) -> Option<String> {
 
 /// A unique staging key for a large upload, namespaced by its final filename.
 fn staging_key(key: &str) -> String {
-    // A per-process atomic counter — not the clock alone — guarantees a distinct
-    // staging key per call. On a coarse-clock host two concurrent writes to the
-    // same key can read identical nanos, share one staging object, and clobber
-    // each other's bytes.
-    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
     let fname = key.rsplit('/').next().unwrap_or(key);
-    let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "{STAGING_PREFIX}{nanos}-{}-{seq}-{fname}",
-        std::process::id()
-    )
+    format!("{STAGING_PREFIX}{}-{fname}", crate::markers::marker_nonce())
 }
 
 /// S3's literal "null" version id means "no version" — a bucket whose
@@ -3910,6 +4083,15 @@ impl Storage for FaultInjectStorage {
     ) -> Result<bool> {
         self.count_mutation("put_file_if_absent", key);
         self.inner.put_file_if_absent(key, path, content_type).await
+    }
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        self.count_mutation("put_file", key);
+        self.inner.put_file(key, path, content_type).await
     }
     async fn delete_keys(&self, keys: &[String]) -> Result<()> {
         self.count_mutation("delete_keys", keys.first().map_or("", String::as_str));
@@ -4238,8 +4420,11 @@ mod tests {
         assert_eq!(url, "http://127.0.0.1:9000/b/packages/p/p-1.whl");
         assert_eq!(host, "127.0.0.1:9000");
         assert_eq!(uri, "/b/packages/p/p-1.whl");
-        // Path-style with no endpoint is a misconfiguration.
-        assert!(s3_copy_target(false, None, "b", "us-east-1", "k").is_err());
+        // Path-style against real AWS (no custom endpoint) targets the regional endpoint.
+        let (url, host, uri) = s3_copy_target(false, None, "b", "us-east-1", "k").unwrap();
+        assert_eq!(url, "https://s3.us-east-1.amazonaws.com/b/k");
+        assert_eq!(host, "s3.us-east-1.amazonaws.com");
+        assert_eq!(uri, "/b/k");
     }
 
     #[test]

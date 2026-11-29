@@ -131,15 +131,19 @@ pub(crate) async fn list_artifacts_for_claim(
             Some((filename, e.etag.as_deref()?))
         })
         .collect();
-    let memo = sidecars.take(storage, pkg);
+    let memo = sidecars.get(storage, pkg);
     let fresh = Mutex::new(PackageSidecars::default());
     // Read the package claim once. Besides typing a legacy sidecar backfill, it
     // suppresses a typed mirror record that finished after the claim became
     // private. Such bytes remain inert until replication quarantines them; they
     // must never be rendered or backfilled as fabricated private truth.
-    let mut metadata = Vec::with_capacity(artifacts.len());
-    for chunk in artifacts.chunks(SIDECAR_READ_CONCURRENCY) {
-        let loaded = futures::future::join_all(chunk.iter().map(|(entry, filename)| {
+    //
+    // `buffered(SIDECAR_READ_CONCURRENCY)` preserves exact listing order without
+    // 64-item chunk synchronization barriers and short-circuits on error.
+    use futures::StreamExt as _;
+    let futs: Vec<_> = artifacts
+        .iter()
+        .map(|(entry, filename)| {
             let etag = sidecar_etags.get(filename).copied();
             let metadata_etag = metadata_etags.get(filename).copied();
             load_file_metadata(
@@ -167,17 +171,19 @@ pub(crate) async fn list_artifacts_for_claim(
                     fresh: &fresh,
                 },
             )
-        }))
-        .await;
+        })
+        .collect();
+    let mut stream = futures::stream::iter(futs).buffered(SIDECAR_READ_CONCURRENCY);
+    let mut metadata = Vec::with_capacity(artifacts.len());
+    while let Some(file) = stream.next().await {
         // An availability error on any file fails the whole listing: a rebuild
         // must not derive a view from a partial read. Dropping a file it could
         // not confirm would look like a deletion and delete the view, consuming
         // the markers that were the only retry signal. Only a deliberate
         // `Ok(None)` omission is skipped.
-        for file in loaded {
-            metadata.extend(file?);
-        }
+        metadata.extend(file?);
     }
+    drop(stream);
     sidecars.put(
         storage,
         pkg,

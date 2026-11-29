@@ -172,7 +172,7 @@ impl Guard {
             .filter_map(Result::ok);
         Ok(Self {
             upstream_host,
-            allow_hosts: allow_hosts.iter().cloned().collect(),
+            allow_hosts: allow_hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
             allow_cidrs,
             proxy_hosts: proxy_env.filter_map(|v| proxy_host(&v)).collect(),
         })
@@ -337,13 +337,22 @@ where
             req = req.timeout(left);
         }
         let resp = req.send().await?;
-        if !resp.status().is_redirection() {
+        let status = resp.status();
+        // Follow only true redirect statuses; 304 Not Modified belongs to
+        // conditional callers (`If-None-Match`) and must never be followed.
+        let is_redirect = matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        if !is_redirect {
             return Ok(resp);
         }
         let Some(location) = resp.headers().get(reqwest::header::LOCATION) else {
-            // A 3xx with no Location isn't a redirect we can follow; hand it back
-            // and let the caller's error_for_status turn it into a clean error.
-            return Ok(resp);
+            bail!("upstream returned {status} redirect without a Location header fetching '{current}'");
         };
         let location = location
             .to_str()
@@ -358,6 +367,21 @@ where
         "too many redirects (> {MAX_REDIRECTS}) fetching upstream URL"
     ))
     .into())
+}
+
+/// Reject 4xx/5xx *and* unexpected non-2xx statuses (such as 300/304 on a
+/// non-conditional fetch), since `reqwest::Response::error_for_status()` lets
+/// 3xx responses pass through as `Ok`.
+pub(crate) fn require_success(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let resp = resp.error_for_status()?;
+    if !resp.status().is_success() {
+        bail!(
+            "unexpected HTTP status {} fetching '{}'",
+            resp.status(),
+            resp.url()
+        );
+    }
+    Ok(resp)
 }
 
 /// Read a response body into memory under `cap` bytes, so a hostile or

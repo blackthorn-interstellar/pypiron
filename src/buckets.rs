@@ -810,6 +810,9 @@ impl BucketSet {
         }
         report.unreachable_indices.sort_unstable();
         report.unreachable_indices.dedup();
+        if report.verified_indices.is_empty() && report.stamped_indices.is_empty() {
+            bail!("cannot migrate topology: no configured bucket accepted the new stamp");
+        }
         report.generation = Some(generation);
         self.set_topology_generation(generation);
         Ok(report)
@@ -843,18 +846,19 @@ pub async fn build_copy_matrix(handles: &[BucketHandle], reachable: &[usize]) ->
     if handles.len() < 2 {
         return CopyMatrix { eligible };
     }
-    // Resolve each backend's copy origin and credential identity once.
-    let mut origins: Vec<Option<CopyOrigin>> = Vec::with_capacity(handles.len());
-    let mut identities: Vec<Option<String>> = Vec::with_capacity(handles.len());
-    for handle in handles {
-        origins.push(handle.storage.copy_origin());
-        identities.push(
-            handle
-                .storage
-                .copy_credential_identity()
-                .await
-                .unwrap_or(None),
-        );
+    // Resolve copy origin and credential identity only for reachable handles
+    // (unreachable handles must not park boot on an unbounded probe).
+    let reachable_set: HashSet<usize> = reachable.iter().copied().collect();
+    let mut origins: Vec<Option<CopyOrigin>> = vec![None; handles.len()];
+    let mut identities: Vec<Option<String>> = vec![None; handles.len()];
+    for (index, handle) in handles.iter().enumerate() {
+        if !reachable_set.contains(&index) {
+            continue;
+        }
+        origins[index] = handle.storage.copy_origin();
+        identities[index] = bounded_topology_io(handle.storage.copy_credential_identity())
+            .await
+            .unwrap_or(None);
     }
     for &dst in reachable {
         for &src in reachable {
@@ -900,26 +904,22 @@ async fn verify_copy_cell(dst: &dyn Storage, src: &CopyOrigin) -> Result<()> {
         crate::storage::STAGING_PREFIX,
         crate::markers::marker_nonce()
     );
-    let outcome = dst
-        .server_side_copy(src, TOPOLOGY_STAMP_KEY, &scratch, 0)
-        .await;
+    let outcome =
+        bounded_topology_io(dst.server_side_copy(src, TOPOLOGY_STAMP_KEY, &scratch, 0)).await;
     if !matches!(outcome, Ok(CopyOutcome::Copied { .. })) {
         // Best-effort cleanup even on a non-copy (nothing likely landed).
-        let _ = dst.delete_keys(std::slice::from_ref(&scratch)).await;
+        let _ = bounded_topology_io(dst.delete_keys(std::slice::from_ref(&scratch))).await;
         match outcome {
             Ok(_) => bail!("destination reported the source is not copyable"),
             Err(e) => return Err(e),
         }
     }
     // Confirm the object landed (catches an S3 200-with-error-body phantom)
-    // before deleting the probe.
-    let present = dst
-        .stored_size(&scratch)
-        .await
-        .context("HEAD the copy probe object")?;
-    dst.delete_keys(std::slice::from_ref(&scratch))
-        .await
-        .context("delete the copy probe object")?;
+    // before deleting the probe. Always attempt cleanup even if HEAD fails.
+    let present = bounded_topology_io(dst.stored_size(&scratch)).await;
+    let deleted = bounded_topology_io(dst.delete_keys(std::slice::from_ref(&scratch))).await;
+    let present = present.context("HEAD the copy probe object")?;
+    deleted.context("delete the copy probe object")?;
     if present.is_none() {
         bail!("copy reported success but the probe object is absent");
     }

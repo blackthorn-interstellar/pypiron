@@ -215,7 +215,10 @@ impl Record {
 /// demotion fence ≻ body. A freeze and a tombstone read the same whatever the
 /// sidecar says; a demotion fence yields only to a private sidecar.
 pub fn classify_record(r: &Record) -> RecordState {
-    let private = r.sidecar.as_ref().and_then(|s| s.origin.as_deref()) == Some(PRIVATE);
+    // A private sidecar with no body is a torn record, not private truth, so a
+    // demotion fence only yields when private bytes actually stand at the key.
+    let private =
+        r.has_artifact && r.sidecar.as_ref().and_then(|s| s.origin.as_deref()) == Some(PRIVATE);
     if let Some(state) = classify_marks(r, r.sidecar.is_some(), private) {
         return state;
     }
@@ -680,9 +683,10 @@ pub(crate) mod tests {
                 let sidecar = has(SIDECAR_SUFFIX).then(|| sc("x", origin, Yanked::Flag(false), 0));
                 let full = classify_record(&Record::from_listing(has, sidecar, None));
                 let listed = classify_listing(has);
-                // The one reading a listing cannot make: a private sidecar
-                // under a bare demotion fence.
+                // The one reading a listing cannot make: a private body +
+                // sidecar under a bare demotion fence.
                 if origin == PRIVATE
+                    && has("")
                     && has(SIDECAR_SUFFIX)
                     && has(MIRROR_QUARANTINED_SUFFIX)
                     && !has(TOMBSTONE_SUFFIX)
@@ -1599,7 +1603,7 @@ pub(crate) mod tests {
                 None => None,
             };
             let fenced = r.frozen || r.tombstoned;
-            let demoted = r.mirror_quarantined && written != Some(PRIVATE);
+            let demoted = r.mirror_quarantined && !(r.has_artifact && written == Some(PRIVATE));
             let body = r.has_artifact && !fenced && !demoted;
             let rows = [
                 r.frozen.then_some(Frozen {

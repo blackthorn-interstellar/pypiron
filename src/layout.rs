@@ -210,6 +210,13 @@ pub async fn write_singleton(
     bytes: Vec<u8>,
     content_type: Option<&str>,
 ) -> Result<()> {
+    if replicas.is_empty() {
+        primary
+            .put_bytes(key, bytes, content_type)
+            .await
+            .with_context(|| format!("writing control singleton {key}"))?;
+        return Ok(());
+    }
     primary
         .put_bytes(key, bytes.clone(), content_type)
         .await
@@ -219,23 +226,30 @@ pub async fn write_singleton(
 }
 
 /// Best-effort write-through of an already-authored singleton to peer buckets.
-/// Used after the primary write, and standalone by the poll refresh which has
-/// already persisted the primary copy.
+/// Runs peers concurrently with a payload-scaled timeout so a stalled peer
+/// never parks the leader worker loop or admin request for the SDK's 1-hour
+/// failover ceiling.
 pub async fn write_through(
     replicas: &[ReplicaTarget<'_>],
     key: &str,
     bytes: &[u8],
     content_type: Option<&str>,
 ) {
-    for replica in replicas {
-        if let Err(error) = replica
-            .storage
-            .put_bytes(key, bytes.to_vec(), content_type)
-            .await
+    let size = bytes.len() as u64;
+    futures::future::join_all(replicas.iter().map(|replica| async move {
+        if let Err(error) = crate::storage::bounded_artifact_write(
+            key,
+            size,
+            replica
+                .storage
+                .put_bytes(key, bytes.to_vec(), content_type),
+        )
+        .await
         {
             warn!(bucket = %replica.name, key, error = ?error, "control singleton write-through failed; reseed will heal");
         }
-    }
+    }))
+    .await;
 }
 
 #[cfg(test)]

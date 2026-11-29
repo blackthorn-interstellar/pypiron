@@ -83,6 +83,16 @@ impl Storage for CountedStorage {
         self.inner.put_file_if_absent(key, path, content_type).await
     }
 
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        content_type: Option<&str>,
+    ) -> Result<()> {
+        self.count(StorageOp::Write);
+        self.inner.put_file(key, path, content_type).await
+    }
+
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
         self.count(StorageOp::Read);
         self.inner.get_bytes(key).await

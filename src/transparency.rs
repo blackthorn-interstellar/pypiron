@@ -94,12 +94,14 @@ pub fn chain_key(seq: u64) -> String {
     format!("{CHAIN_PREFIX}{seq:0width$}.json", width = SEQ_WIDTH)
 }
 
-/// Parse the seq out of a chain-link key, or `None` if it is not one.
+/// Parse the seq out of a canonical fixed-width chain-link key, or `None` if it
+/// is not one. Rejects non-canonical names (`1.json`, `+0.json`) so stray keys
+/// cannot DoS `read_head` or duplicate sequence numbers in `load_chain`.
 pub(crate) fn seq_from_key(key: &str) -> Option<u64> {
-    key.strip_prefix(CHAIN_PREFIX)?
-        .strip_suffix(".json")?
-        .parse()
-        .ok()
+    let stem = key.strip_prefix(CHAIN_PREFIX)?.strip_suffix(".json")?;
+    (stem.len() == SEQ_WIDTH && stem.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| stem.parse().ok())
+        .flatten()
 }
 
 /// One hash-chained checkpoint. Field order is the on-disk byte order; keep it
@@ -740,6 +742,23 @@ pub async fn run_verify_chain(args: VerifyChainArgs) -> Result<bool> {
     let Some(ref_idx) = reference else {
         // No usable reference: either every bucket is empty (no chain anywhere)
         // or every present chain is integrity-broken.
+        if let Some((seq, want)) = &args.expect_head {
+            let bucket = chains
+                .first()
+                .map(|c| c.name.to_string())
+                .unwrap_or_default();
+            violations.push((
+                bucket,
+                Violation {
+                    kind: "head-mismatch",
+                    package: String::new(),
+                    detail: format!(
+                        "no chain in storage, expected link seq {seq} hashing to {want}: \
+                         the chain was deleted or never written"
+                    ),
+                },
+            ));
+        }
         if violations.is_empty() {
             println!("no chain");
             return Ok(true);
@@ -776,10 +795,12 @@ pub async fn run_verify_chain(args: VerifyChainArgs) -> Result<bool> {
                     package: String::new(),
                     detail: match got {
                         Some(got) => format!(
-                            "link seq {seq} hashes to {got}, not the expected {want}: the                              chain was rewritten after that head was recorded"
+                            "link seq {seq} hashes to {got}, not the expected {want}: the \
+                             chain was rewritten after that head was recorded"
                         ),
                         None => format!(
-                            "no link at the expected seq {seq} (head is seq {ref_head}): the                              chain was truncated or replaced after that head was recorded"
+                            "no link at the expected seq {seq} (head is seq {ref_head}): the \
+                             chain was truncated or replaced after that head was recorded"
                         ),
                     },
                 },
@@ -1047,12 +1068,17 @@ async fn probe_presence(
     expected_sha: &str,
 ) -> Result<Presence> {
     let base = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
-    match storage.get_bytes(&format!("{base}{SIDECAR_SUFFIX}")).await {
+    let sc_key = format!("{base}{SIDECAR_SUFFIX}");
+    // Issue sidecar GET and artifact HEAD in parallel to halve RTTs on the
+    // happy path.
+    let (sc_res, exists_res) =
+        futures::future::join(storage.get_bytes(&sc_key), storage.head_exists(&base)).await;
+    match sc_res {
         Ok(bytes) => match serde_json::from_slice::<Sidecar>(&bytes) {
             // A matching sidecar is the sha of record, not proof the bytes are
             // there: an artifact removed from beside it is a disappearance too.
             Ok(sc) if sc.sha256 == expected_sha => {
-                if storage.head_exists(&base).await? {
+                if exists_res? {
                     Ok(Presence::Match)
                 } else {
                     absence(storage, &base).await
@@ -1786,6 +1812,17 @@ mod tests {
         assert!(
             kinds.contains(&"gap"),
             "a missing seq must be caught: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn seq_from_key_requires_canonical_fixed_width_digits() {
+        assert_eq!(seq_from_key(&chain_key(0)), Some(0));
+        assert_eq!(seq_from_key(&chain_key(42)), Some(42));
+        assert_eq!(seq_from_key("_transparency/chain/1.json"), None);
+        assert_eq!(
+            seq_from_key("_transparency/chain/+000000000000001.json"),
+            None
         );
     }
 }

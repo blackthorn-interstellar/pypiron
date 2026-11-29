@@ -15,7 +15,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use base64::Engine;
-use html_escape::{encode_double_quoted_attribute, encode_text};
+use html_escape::{
+    encode_double_quoted_attribute, encode_double_quoted_attribute_to_string, encode_text,
+    encode_text_to_string,
+};
 
 use crate::advisories::Report;
 use crate::coremeta::CoreMetadata;
@@ -476,7 +479,15 @@ pub fn projects_html(ctx: &PageContext, packages: &[String], query: &str) -> Str
         let needle = q.to_lowercase();
         packages
             .iter()
-            .filter(|p| p.to_lowercase().contains(&needle))
+            .filter(|p| {
+                // Normalized PEP 503 names are already ASCII lowercase; avoid
+                // allocating a lowercase String per package on the common path.
+                if p.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    p.contains(&needle)
+                } else {
+                    p.to_lowercase().contains(&needle)
+                }
+            })
             .collect()
     };
     let count = matches.len();
@@ -491,17 +502,20 @@ aria-label=\"Search packages\" autocomplete=\"off\" autofocus></form>",
     );
 
     let list = if !matches.is_empty() {
-        let items: String = matches
-            .iter()
-            .map(|p| {
-                format!(
-                    "<li><a href=\"/project/{href}/\">{name}</a></li>",
-                    href = encode_double_quoted_attribute(p),
-                    name = encode_text(p),
-                )
-            })
-            .collect();
-        format!("{search}<ul class=\"pkglist\">{items}</ul>")
+        // Write straight into one pre-allocated buffer (matching pep503_global_html)
+        // so large mirrors avoid allocating a format! String per package.
+        let mut out = String::with_capacity(search.len() + 26 + count * 64);
+        out.push_str(&search);
+        out.push_str("<ul class=\"pkglist\">");
+        for p in &matches {
+            out.push_str("<li><a href=\"/project/");
+            encode_double_quoted_attribute_to_string(p, &mut out);
+            out.push_str("/\">");
+            encode_text_to_string(p, &mut out);
+            out.push_str("</a></li>");
+        }
+        out.push_str("</ul>");
+        out
     } else if q.is_empty() {
         "<p class=\"empty\">No packages hosted yet.</p>".to_string()
     } else {

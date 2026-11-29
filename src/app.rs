@@ -34,10 +34,9 @@ use names::PrivateNames;
 use storage::Storage;
 
 use crate::cli::{
-    apply_maintenance_config, apply_nested_maintenance_config, arg_from_cli_or_env,
-    merge_serve_file, run_buckets_migrate, run_create_token, run_healthcheck, run_origin_release,
-    BucketsCommand, Cli, Commands, ConfigCommand, LogFormat, OriginCommand, RebuildIndexArgs,
-    ServeArgs,
+    apply_maintenance_config, arg_from_cli_or_env, merge_serve_file, run_buckets_migrate,
+    run_create_token, run_healthcheck, run_origin_release, BucketsCommand, Cli, Commands,
+    ConfigCommand, LogFormat, OriginCommand, RebuildIndexArgs, ServeArgs,
 };
 
 use crate::admin::{
@@ -133,10 +132,7 @@ async fn run_rebuild_index(
 /// stamp yet. Maintenance commands take no mirror flags of their own, so
 /// `pypiron.toml`'s `[mirror]` is the source; the stamp (what `serve` last
 /// enforced through any channel) is the real authority, resolved from storage.
-fn resolve_maintenance_denylist(
-    config_path: Option<&std::path::Path>,
-) -> Result<denylist::Denylist> {
-    let file = config::load(config_path)?;
+fn resolve_maintenance_denylist(file: &config::ConfigFile) -> Result<denylist::Denylist> {
     let mirror = sync::MirrorArgs::default().resolve(Some(&file.mirror))?;
     Ok(denylist::Denylist::from_specs(&mirror.exclude_packages))
 }
@@ -243,8 +239,7 @@ async fn serve_connections(
 /// they scrub listings the way it does: `PYPIRON_MALWARE_BLOCK` /
 /// `PYPIRON_ADVISORY_FEED` (the server's own env, inherited by a `docker exec`),
 /// else `pypiron.toml`'s `[serve]`, else the default (on).
-fn resolve_maintenance_malware_block(config_path: Option<&std::path::Path>) -> Result<bool> {
-    let file = config::load(config_path)?;
+fn resolve_maintenance_malware_block(file: &config::ConfigFile) -> Result<bool> {
     let block = match std::env::var("PYPIRON_MALWARE_BLOCK") {
         Ok(raw) => Some(match raw.trim() {
             "true" => true,
@@ -255,7 +250,7 @@ fn resolve_maintenance_malware_block(config_path: Option<&std::path::Path>) -> R
     };
     let feed = std::env::var("PYPIRON_ADVISORY_FEED")
         .ok()
-        .or(file.serve.advisory_feed);
+        .or_else(|| file.serve.advisory_feed.clone());
     Ok(advisories::effective_malware_block(feed.as_deref(), block))
 }
 
@@ -263,17 +258,12 @@ fn resolve_maintenance_malware_block(config_path: Option<&std::path::Path>) -> R
 /// write the same time the server does before judging its writer crashed:
 /// `PYPIRON_INTENT_GRACE_SECS`, else `pypiron.toml`'s `[serve]`, else the
 /// default.
-fn resolve_maintenance_intent_grace(
-    config_path: Option<&std::path::Path>,
-) -> Result<time::Duration> {
+fn resolve_maintenance_intent_grace(file: &config::ConfigFile) -> Result<time::Duration> {
     let secs = match std::env::var("PYPIRON_INTENT_GRACE_SECS") {
         Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
             anyhow!("PYPIRON_INTENT_GRACE_SECS must be whole seconds, got {raw:?}: {e}")
         })?,
-        Err(_) => config::load(config_path)?
-            .serve
-            .intent_grace_secs
-            .unwrap_or(900),
+        Err(_) => file.serve.intent_grace_secs.unwrap_or(900),
     };
     validate_intent_grace_secs(secs)?;
     Ok(time::Duration::seconds(secs as i64))
@@ -353,9 +343,22 @@ const CLF_TIME: &[time::format_description::FormatItem<'_>] = time::macros::form
     "[day]/[month repr:short]/[year]:[hour]:[minute]:[second] +0000"
 );
 
-/// Shared TTL cache of the ranked download leaderboard: `(computed_at, board)`,
-/// or `None` until first populated.
-type DownloadBoard = Arc<std::sync::Mutex<Option<(std::time::Instant, Vec<(String, u64)>)>>>;
+/// Shared single-flight TTL cache of the ranked download leaderboard.
+///
+/// Tracks the last computed board, whether one background refresh is already
+/// running, and a `Notify` so cold callers can wait on that one refresh
+/// without spawning duplicate tasks.
+#[derive(Default)]
+pub struct DownloadBoardState {
+    pub board: Option<(std::time::Instant, Vec<(String, u64)>)>,
+    pub refreshing: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct DownloadBoard {
+    pub state: Arc<std::sync::Mutex<DownloadBoardState>>,
+    pub notify: Arc<tokio::sync::Notify>,
+}
 /// Metric-keyed TTL cache of the `/stats/:metric` day-summaries: `metric ->
 /// (computed_at, summaries)`. The global-stats twin of [`DownloadBoard`] — same
 /// bounded staleness — but keyed by the request's `:metric`, so the map bounds
@@ -388,12 +391,18 @@ type PackageStatsCache = Arc<
         >,
     >,
 >;
-/// Single-slot cache of the fully-rendered empty-query `/projects/` browser page:
-/// `(rendered_at, generation, bytes)`, or `None` until first populated. The page
-/// is a host-independent render of the whole name set — identical bytes for every
-/// request — so one refcounted `Bytes` serves them all; the worker drops it when
-/// the name set changes and the TTL bounds cross-node staleness.
-type ProjectsPageCache = Arc<std::sync::Mutex<Option<(std::time::Instant, u64, bytes::Bytes)>>>;
+/// Single-slot cache of the fully-rendered empty-query `/projects/` browser
+/// page, with a monotonic invalidation epoch and max selection generation so an
+/// in-flight render predating an invalidation or bucket switch cannot overwrite
+/// newer state.
+#[derive(Default)]
+pub struct ProjectsPageCacheState {
+    entry: Option<(std::time::Instant, u64, bytes::Bytes)>,
+    epoch: u64,
+    max_generation: u64,
+}
+
+type ProjectsPageCache = Arc<std::sync::Mutex<ProjectsPageCacheState>>;
 
 /// Default in-RAM artifact-write budget, in units of the 64 MiB single-PUT
 /// ceiling (see [`AppState::artifact_write_semaphore`]): four × 64 MiB is a
@@ -606,6 +615,9 @@ pub struct AppState {
     /// Set by `PUT /advisories/feed` so the worker runs the storage reload on its
     /// next tick regardless of the reconcile period, then clears it.
     pub advisory_reload_asap: Arc<std::sync::atomic::AtomicBool>,
+    /// Slow-path memo for `GET /advisories/feed` when storage holds a snapshot
+    /// this node has not loaded into `advisories` yet; keyed by storage ETag.
+    pub unloaded_feed: Arc<tokio::sync::Mutex<Option<crate::admin::UnloadedFeed>>>,
 }
 
 impl AppState {
@@ -700,36 +712,47 @@ impl AppState {
     }
 
     /// Serve the cached empty-query `/projects/` page when it is warm and was
-    /// built under the current selection generation; `None` on a cold slot, past
-    /// the TTL, or after a bucket switch (generation mismatch), when the caller
-    /// renders and [`store_projects_page`](Self::store_projects_page)s it.
-    pub(crate) fn projects_page_cached(&self, generation: u64) -> Option<bytes::Bytes> {
-        let guard = self
+    /// built under the current selection generation; returns `(cached, epoch)`
+    /// so a caller that renders passes `epoch` back to [`store_projects_page`].
+    pub(crate) fn projects_page_cached(&self, generation: u64) -> (Option<bytes::Bytes>, u64) {
+        let mut guard = self
             .projects_page_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (at, gen, body) = guard.as_ref()?;
-        (*gen == generation && at.elapsed() < self.index_cache.ttl()).then(|| body.clone())
+        if generation > guard.max_generation {
+            guard.max_generation = generation;
+            guard.entry = None;
+        }
+        let body = guard.entry.as_ref().and_then(|(at, gen, body)| {
+            (*gen == generation && at.elapsed() < self.index_cache.ttl()).then(|| body.clone())
+        });
+        (body, guard.epoch)
     }
 
-    /// Cache the freshly rendered empty-query `/projects/` page under the current
-    /// selection generation.
-    pub(crate) fn store_projects_page(&self, generation: u64, body: bytes::Bytes) {
-        *self
+    /// Cache the freshly rendered empty-query `/projects/` page if neither an
+    /// invalidation nor a newer bucket generation superseded the render.
+    pub(crate) fn store_projects_page(&self, generation: u64, epoch: u64, body: bytes::Bytes) {
+        let mut guard = self
             .projects_page_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some((std::time::Instant::now(), generation, body));
+            .unwrap_or_else(|e| e.into_inner());
+        if epoch != guard.epoch || generation < guard.max_generation {
+            return;
+        }
+        guard.max_generation = generation;
+        guard.entry = Some((std::time::Instant::now(), generation, body));
     }
 
     /// Drop the cached `/projects/` page after the global name set changes, so a
     /// same-node reader sees the new listing at once (the TTL bounds other nodes).
-    /// A hard drop, mirroring the index cache's invalidation.
+    /// Bumps the epoch so an in-flight render cannot refill RAM with stale names.
     pub(crate) fn invalidate_projects_page(&self) {
-        *self
+        let mut guard = self
             .projects_page_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner());
+        guard.entry = None;
+        guard.epoch = guard.epoch.wrapping_add(1);
     }
 
     /// Drop the per-package stats cache after a counter flush, so a same-node
@@ -822,10 +845,10 @@ impl AppState {
             worker_nudge: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(metrics::Metrics::new()),
             counters: Arc::new(counters::Counters::disabled()),
-            download_board: Arc::new(std::sync::Mutex::new(None)),
+            download_board: DownloadBoard::default(),
             summary_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             package_stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            projects_page_cache: Arc::new(std::sync::Mutex::new(None)),
+            projects_page_cache: Arc::new(std::sync::Mutex::new(ProjectsPageCacheState::default())),
             proxy: None,
             proxy_stream_threshold: None,
             denylist: None,
@@ -838,6 +861,7 @@ impl AppState {
                 advisories::AdvisoryState::default(),
             ))),
             advisory_reload_asap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unloaded_feed: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -1156,18 +1180,18 @@ pub async fn cli_main() -> Result<()> {
             sync::run_sync(*args, config_path, sync_matches).await
         }
         Some(Commands::VerifyIndex(mut args)) => {
-            apply_maintenance_config(
+            let file = apply_maintenance_config(
                 &mut args.storage,
                 config_path.as_deref(),
                 &matches,
-                "verify-index",
+                &["verify-index"],
             )?;
             // grep/diff exit-code idiom: 0 converged, 1 diverged, 2 could-not-run.
             // Keep diverged off the error channel so CI can branch the three.
             // (clippy exempts `process::exit` only inside `fn main`; this
             // dispatcher moved to the library, so the exemption is explicit.)
-            let denylist = resolve_maintenance_denylist(config_path.as_deref())?;
-            let malware_block = resolve_maintenance_malware_block(config_path.as_deref())?;
+            let denylist = resolve_maintenance_denylist(&file)?;
+            let malware_block = resolve_maintenance_malware_block(&file)?;
             #[allow(clippy::exit)]
             match verify::run_verify(*args, &denylist, malware_block).await {
                 Ok(true) => Ok(()),
@@ -1179,15 +1203,15 @@ pub async fn cli_main() -> Result<()> {
             }
         }
         Some(Commands::RebuildIndex(mut args)) => {
-            apply_maintenance_config(
+            let file = apply_maintenance_config(
                 &mut args.storage,
                 config_path.as_deref(),
                 &matches,
-                "rebuild-index",
+                &["rebuild-index"],
             )?;
-            let denylist = resolve_maintenance_denylist(config_path.as_deref())?;
-            let malware_block = resolve_maintenance_malware_block(config_path.as_deref())?;
-            let intent_grace = resolve_maintenance_intent_grace(config_path.as_deref())?;
+            let denylist = resolve_maintenance_denylist(&file)?;
+            let malware_block = resolve_maintenance_malware_block(&file)?;
+            let intent_grace = resolve_maintenance_intent_grace(&file)?;
             run_rebuild_index(*args, denylist, malware_block, intent_grace).await
         }
         Some(Commands::VerifyChain(mut args)) => {
@@ -1195,7 +1219,7 @@ pub async fn cli_main() -> Result<()> {
                 &mut args.storage,
                 config_path.as_deref(),
                 &matches,
-                "verify-chain",
+                &["verify-chain"],
             )?;
             // Same grep/diff exit-code idiom as verify-index: 0 valid, 1 a
             // violation (rows already on stdout), 2 could-not-run.
@@ -1227,24 +1251,22 @@ pub async fn cli_main() -> Result<()> {
         },
         Some(Commands::Origin(args)) => match args.command {
             OriginCommand::Release(mut release) => {
-                apply_nested_maintenance_config(
+                apply_maintenance_config(
                     &mut release.storage,
                     config_path.as_deref(),
                     &matches,
-                    "origin",
-                    "release",
+                    &["origin", "release"],
                 )?;
                 run_origin_release(release).await
             }
         },
         Some(Commands::Buckets(args)) => match args.command {
             BucketsCommand::Migrate(mut migrate) => {
-                apply_nested_maintenance_config(
+                apply_maintenance_config(
                     &mut migrate.storage,
                     config_path.as_deref(),
                     &matches,
-                    "buckets",
-                    "migrate",
+                    &["buckets", "migrate"],
                 )?;
                 run_buckets_migrate(migrate).await
             }
@@ -1531,7 +1553,7 @@ async fn run_serve(
     let metrics = Arc::new(metrics::Metrics::new());
     let raw_storages: Vec<Arc<dyn Storage>> = cli
         .storage
-        .build_all_exclusive()
+        .build_all_for_serve()
         .await?
         .into_iter()
         .map(|s| {
@@ -1910,10 +1932,10 @@ async fn run_serve(
         worker_nudge: Arc::new(tokio::sync::Notify::new()),
         metrics,
         counters,
-        download_board: Arc::new(std::sync::Mutex::new(None)),
+        download_board: DownloadBoard::default(),
         summary_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         package_stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        projects_page_cache: Arc::new(std::sync::Mutex::new(None)),
+        projects_page_cache: Arc::new(std::sync::Mutex::new(ProjectsPageCacheState::default())),
         proxy,
         proxy_stream_threshold,
         denylist,
@@ -1924,6 +1946,7 @@ async fn run_serve(
         malware_probe: Duration::from_secs(cli.malware_probe_secs),
         advisories: Arc::new(std::sync::RwLock::new(Arc::new(advisory_state))),
         advisory_reload_asap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        unloaded_feed: Arc::new(tokio::sync::Mutex::new(None)),
     });
     // A snapshot loaded at startup is a successful refresh — arm the gauge.
     if advisory_loaded {
@@ -2826,7 +2849,7 @@ pub async fn initialize_indexes(state: &AppState) -> Result<()> {
 
         if !html_exists {
             storage
-                .put_bytes(
+                .put_if_absent(
                     &html_key,
                     html.into_bytes(),
                     Some("text/html; charset=utf-8"),
@@ -2836,7 +2859,7 @@ pub async fn initialize_indexes(state: &AppState) -> Result<()> {
 
         if !json_exists {
             storage
-                .put_bytes(
+                .put_if_absent(
                     &json_key,
                     json.into_bytes(),
                     Some("application/vnd.pypi.simple.v1+json"),

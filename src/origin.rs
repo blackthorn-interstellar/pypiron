@@ -264,16 +264,21 @@ pub async fn claim_origin<'a>(
         // The hint went stale. Re-read below; never assume what won the race.
     }
 
-    for _ in 0..CLAIM_ATTEMPTS {
-        // Fast path: create the claim object if it does not exist yet.
-        if let Some(etag) = storage
-            .put_if_absent(&key, encode_claim(target)?, None)
-            .await?
-        {
-            return Ok(Claim {
-                owner: target.as_str().to_string(),
-                etag: Some(etag),
-            });
+    for attempt in 0..CLAIM_ATTEMPTS {
+        // Fast path: create the claim object only when we have no evidence it
+        // already exists (first attempt without an unclaimed hint; `.origin`
+        // is never deleted, so retrying `put_if_absent` after a CAS loss would
+        // be a guaranteed-losing write RTT).
+        if attempt == 0 && request.unclaimed.is_none() {
+            if let Some(etag) = storage
+                .put_if_absent(&key, encode_claim(target)?, None)
+                .await?
+            {
+                return Ok(Claim {
+                    owner: target.as_str().to_string(),
+                    etag: Some(etag),
+                });
+            }
         }
         // The object exists. Read it with its etag to decide the transition.
         let observed = read_origin_observation(storage, pkg)
@@ -381,14 +386,21 @@ async fn has_pending_replication_notes(storage: &dyn Storage, pkg: &str) -> Resu
     let mut after: Option<String> = None;
     loop {
         let page = storage
-            .list_page("_repl/", after.as_deref(), REPL_NOTE_SCAN_PAGE)
+            .list_page(
+                crate::replicate::REPL_PREFIX,
+                after.as_deref(),
+                REPL_NOTE_SCAN_PAGE,
+            )
             .await?;
-        let Some(last) = page.last() else {
-            return Ok(false);
-        };
         if page.iter().any(|entry| repl_note_is_for(&entry.key, pkg)) {
             return Ok(true);
         }
+        if page.len() < REPL_NOTE_SCAN_PAGE {
+            return Ok(false);
+        }
+        let Some(last) = page.last() else {
+            return Ok(false);
+        };
         after = Some(last.key.clone());
     }
 }
@@ -464,26 +476,17 @@ pub async fn release_observed_for_repurpose(
     let appeared = match appeared {
         Ok(appeared) => appeared,
         Err(error) => {
-            claim_origin(
-                storage,
-                pkg,
-                ClaimRequest::new(current.state.as_str(), Some(&unclaimed)),
-            )
-            .await
-            .context("restoring the origin claim after a failed release check")?;
+            restore_released_for_repurpose(storage, pkg, current.state, &unclaimed)
+                .await
+                .context("restoring the origin claim after a failed release check")?;
             return Err(error.context("checking the package after releasing its origin"));
         }
     };
     if appeared {
-        let restored = claim_origin(
-            storage,
-            pkg,
-            ClaimRequest::new(current.state.as_str(), Some(&unclaimed)),
-        )
-        .await?;
+        restore_released_for_repurpose(storage, pkg, current.state, &unclaimed).await?;
         bail!(
             "package '{pkg}' changed while its origin was released; restored owner '{}'",
-            restored.owner
+            current.state.as_str()
         );
     }
     Ok(Some(unclaimed))

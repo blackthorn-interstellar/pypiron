@@ -496,7 +496,10 @@ async fn adopt_sidecar_cas(
             }
         }
     }
-    bail!("sidecar changed repeatedly while reconciling {pkg}/{filename}")
+    Err(Contended(format!(
+        "sidecar changed repeatedly while reconciling {pkg}/{filename}"
+    ))
+    .into())
 }
 
 fn json() -> Option<&'static str> {
@@ -995,8 +998,25 @@ async fn install_or_verify_sidecar(
     key: &str,
     sidecar: &Sidecar,
 ) -> Result<bool> {
-    if sidecar.origin.as_deref() != Some(PRIVATE) {
-        bail!("replication source sidecar at {key} is not private truth");
+    install_or_verify_typed_sidecar(dst, key, sidecar, Origin::Private).await
+}
+
+/// Shared CAS sidecar installer for private and mirror replication/publish.
+/// Uses O(1)-RAM `stream_sha256` only on sha mismatches, repairs 0-byte
+/// power-cut residue cleanly via CAS, and returns [`Contended`] on retry
+/// exhaustion so transient races wait rather than page.
+async fn install_or_verify_typed_sidecar(
+    dst: &dyn Storage,
+    key: &str,
+    sidecar: &Sidecar,
+    expected_origin: Origin,
+) -> Result<bool> {
+    let want_origin = match expected_origin {
+        Origin::Private => PRIVATE,
+        Origin::Mirror => MIRROR,
+    };
+    if sidecar.origin.as_deref() != Some(want_origin) {
+        bail!("replication source sidecar at {key} is not {want_origin} truth");
     }
     let bytes = serde_json::to_vec(sidecar)?;
     let artifact = key
@@ -1016,6 +1036,14 @@ async fn install_or_verify_sidecar(
         if current_bytes == bytes {
             return Ok(false);
         }
+        // A 0-byte sidecar is power-cut residue (never real JSON); replace it
+        // conditionally under CAS so retries converge instead of failing EOF.
+        if current_bytes.is_empty() {
+            if dst.put_if_match(key, &etag, bytes.clone()).await?.is_some() {
+                return Ok(true);
+            }
+            continue;
+        }
         let current: Sidecar = serde_json::from_slice(&current_bytes)
             .with_context(|| format!("parse destination sidecar {key}"))?;
         if let Some(raw) = current.origin.as_deref() {
@@ -1023,21 +1051,31 @@ async fn install_or_verify_sidecar(
                 bail!("sidecar at {key} holds an unexpected origin '{raw}'");
             }
         }
-        let body = dst.get_opt(artifact).await?;
-        let body_matches = body
-            .as_deref()
-            .is_some_and(|body| sha256_hex(body) == sidecar.sha256);
+        // Private truth outranks a replicated mirror snapshot; leave it in place.
+        if expected_origin == Origin::Mirror && current.origin.as_deref() == Some(PRIVATE) {
+            return Ok(false);
+        }
         let replace = if current.sha256 != sidecar.sha256 {
-            body.is_none() || body_matches || current.origin.as_deref() == Some(MIRROR)
+            if expected_origin == Origin::Private && current.origin.as_deref() == Some(MIRROR) {
+                true
+            } else {
+                // Only inspect the artifact body on a sha mismatch, streaming
+                // its SHA-256 in O(1) RAM instead of buffering multi-GB wheels.
+                match crate::storage::stream_sha256(dst, artifact).await {
+                    Ok((sha, _)) => sha == sidecar.sha256,
+                    Err(e) if is_not_found(&e) => true,
+                    Err(e) => return Err(e),
+                }
+            }
         } else {
             let current_origin = current.origin.as_deref().and_then(Origin::parse);
-            sidecar_merge(sidecar, Some(Origin::Private), &current, current_origin)
+            sidecar_merge(sidecar, Some(expected_origin), &current, current_origin)
                 == MergeChoice::A
         };
         if !replace {
             if current.sha256 != sidecar.sha256 {
                 bail!(
-                    "destination sidecar at {key} names sha {} backed by different private bytes; expected {}",
+                    "destination {want_origin} sidecar at {key} names sha {} backed by different bytes; expected {}",
                     current.sha256,
                     sidecar.sha256
                 );
@@ -1049,7 +1087,7 @@ async fn install_or_verify_sidecar(
         }
     }
     Err(Contended(format!(
-        "conditional sidecar replacement retries exhausted for {key}"
+        "conditional {want_origin} sidecar replacement retries exhausted for {key}"
     ))
     .into())
 }
@@ -1371,74 +1409,93 @@ async fn artifact_leg(
     // a raced competing body means.
     sidecar_published: bool,
 ) -> Result<ArtifactLeg> {
-    let mut changed = false;
-    // A destination body already under this immutable key with the wrong sha is
-    // stale crash debris (e.g. a zero-byte object a 200-acked-but-failed write
-    // left behind, D2); repair it in place, then the conditional create dedups.
-    //
-    // "Debris" holds only while the destination sidecar names OUR sha — a gate
-    // some earlier leg installed ahead of its bytes (the copy transport's
-    // pre-check, the mirror path, or a pre-artifact-first leg). A local publish
-    // on this bucket invalidates that gate inside the window: it wins the
-    // immutable create and then overwrites the sidecar, leaving a live body its
-    // own truth correctly describes. So re-read the gate. A described body is a
-    // byte conflict, not debris, and falls through to the conditional create's
-    // freeze arm below — the loser is quarantined, never overwritten (§6.3).
-    // Between the two states nothing on this bucket can tell an in-flight
-    // publisher's body from debris, so preserve the bytes before replacing
-    // them, and replace conditionally on the etag we read: an immutable key is
-    // never a HEAD-then-PUT.
-    if let Some((current, etag)) = dst
-        .get_with_etag(akey)
-        .await
-        .with_context(|| format!("verify destination artifact {akey}"))?
-    {
-        if sha256_hex(&current) != sc.sha256
-            && sidecar_still_names(dst, &sidecar_key(akey), &sc.sha256).await?
-        {
-            quarantine_bytes(dst, pkg, filename, &current).await?;
-            let len = artifact.size();
-            // The one leg that must hold the body: `put_if_match` has no
-            // streaming form (no backend takes a precondition on a multipart
-            // upload) and the etag condition is what stops this write from
-            // clobbering a publisher that took the key in the window above.
-            // Off the copy path — the destination already holds a body — so the
-            // buffer is the rare repair's, not every copy's.
-            let bytes = artifact.read_all().await?;
-            if bounded_artifact_write(akey, len, dst.put_if_match(akey, &etag, bytes))
-                .await?
-                .is_some()
-            {
-                verify_stored_size(dst, akey, len).await?;
-                changed = true;
-            }
-        }
-    }
-    // Losing this conditional create must never be reported as a copy: verify
-    // the winner. Same bytes converged; different bytes freeze immediately, so
-    // no sidecar this copy publishes can describe the competing body — the
-    // private path has not written one yet, and the gated paths already have.
-    // The create is verified (D1) and bounded (D3) by the shared primitive.
     let len = artifact.size();
-    if create_artifact_verified(
-        dst,
-        akey,
-        artifact.body(),
-        len,
-        Some("application/octet-stream"),
-    )
-    .await?
+    // Avoid streaming a multi-GB multipart upload to staging only to lose
+    // `copy_if_not_exists` on an already-present key: check existence with a
+    // cheap HEAD first for > MULTIPART_THRESHOLD; smaller files try the
+    // conditional create directly (zero wasted 404 GET on the absent fast path).
+    let already_present = if len > crate::storage::MULTIPART_THRESHOLD {
+        dst.head_exists(akey)
+            .await
+            .with_context(|| format!("check destination artifact {akey}"))?
+    } else {
+        false
+    };
+    if !already_present
+        && create_artifact_verified(
+            dst,
+            akey,
+            artifact.body(),
+            len,
+            Some("application/octet-stream"),
+        )
+        .await?
     {
         state.metrics.record_replicated(len);
         return Ok(ArtifactLeg::Landed { changed: true });
     }
-    let raced = dst
-        .get_bytes(akey)
-        .await
-        .with_context(|| format!("verify raced destination artifact {akey}"))?;
-    let raced_sha = sha256_hex(&raced);
+    // The key already exists on `dst`: stream its SHA-256 in O(1) RAM. If it
+    // already matches our sha, converge immediately with zero extra GETs or
+    // wasted multipart uploads.
+    let mut raced_sha = match crate::storage::stream_sha256(dst, akey).await {
+        Ok((sha, _)) => sha,
+        Err(e) if is_not_found(&e) => {
+            // Vanished between HEAD and stream: create it now.
+            if create_artifact_verified(
+                dst,
+                akey,
+                artifact.body(),
+                len,
+                Some("application/octet-stream"),
+            )
+            .await?
+            {
+                state.metrics.record_replicated(len);
+                return Ok(ArtifactLeg::Landed { changed: true });
+            }
+            crate::storage::stream_sha256(dst, akey)
+                .await
+                .with_context(|| format!("verify raced destination artifact {akey}"))?
+                .0
+        }
+        Err(e) => return Err(e.context(format!("verify destination artifact {akey}"))),
+    };
     if raced_sha == sc.sha256 {
-        return Ok(ArtifactLeg::Landed { changed });
+        return Ok(ArtifactLeg::Landed { changed: false });
+    }
+    // Wrong-sha body under our own sidecar is stale crash debris (D2): preserve
+    // the debris under `_quarantine/` and replace conditionally on its etag.
+    if sidecar_still_names(dst, &sidecar_key(akey), &sc.sha256).await? {
+        if let Some((current, etag)) = dst
+            .get_with_etag(akey)
+            .await
+            .with_context(|| format!("read debris artifact {akey} for quarantine"))?
+        {
+            let cur_sha = sha256_hex(&current);
+            if cur_sha == sc.sha256 {
+                return Ok(ArtifactLeg::Landed { changed: false });
+            }
+            if sidecar_still_names(dst, &sidecar_key(akey), &sc.sha256).await? {
+                quarantine_bytes(dst, pkg, filename, &current).await?;
+                let bytes = artifact.read_all().await?;
+                if bounded_artifact_write(akey, len, dst.put_if_match(akey, &etag, bytes))
+                    .await?
+                    .is_some()
+                {
+                    verify_stored_size(dst, akey, len).await?;
+                    return Ok(ArtifactLeg::Landed { changed: true });
+                }
+                // Lost the conditional repair race: re-hash in O(1) RAM before
+                // deciding whether the winner converged or conflicted.
+                raced_sha = crate::storage::stream_sha256(dst, akey)
+                    .await
+                    .with_context(|| format!("verify raced destination artifact {akey}"))?
+                    .0;
+                if raced_sha == sc.sha256 {
+                    return Ok(ArtifactLeg::Landed { changed: false });
+                }
+            }
+        }
     }
     // A raced body the destination's own sidecar describes means that bucket
     // holds live private truth for this filename with different bytes. Ordering
@@ -1735,7 +1792,10 @@ async fn replace_companion(
             }
         }
     }
-    bail!("conditional companion replacement retries exhausted for {key}")
+    Err(Contended(format!(
+        "conditional companion replacement retries exhausted for {key}"
+    ))
+    .into())
 }
 
 /// Drive `pkg`'s origin claim on `dst` to `private`:
@@ -1774,7 +1834,10 @@ async fn ensure_private_origin(dst: &dyn Storage, pkg: &str) -> Result<()> {
             }
         }
     }
-    bail!("could not make '{pkg}' private on the destination after {ORIGIN_ATTEMPTS} attempts")
+    Err(Contended(format!(
+        "could not make '{pkg}' private on the destination after {ORIGIN_ATTEMPTS} attempts"
+    ))
+    .into())
 }
 
 /// Drive `pkg`'s origin claim on `dst` to at least `mirror`:
@@ -1810,85 +1873,22 @@ async fn ensure_mirror_origin(dst: &dyn Storage, pkg: &str) -> Result<Origin> {
             }
         }
     }
-    bail!("could not make '{pkg}' mirror on the destination after {ORIGIN_ATTEMPTS} attempts")
+    Err(Contended(format!(
+        "could not make '{pkg}' mirror on the destination after {ORIGIN_ATTEMPTS} attempts"
+    ))
+    .into())
 }
 
 /// Install a mirror record's sidecar under CAS. Any mirror sidecar is accepted
 /// (unlike [`install_or_verify_sidecar`], which is private-only).
 /// Private truth on the destination is NEVER overwritten — private outranks
-/// mirror everywhere. Same-sha crash debris is repaired in place; a different-sha
-/// mirror body is a split-brain resolved by the freeze path, not here. Returns
-/// whether the destination sidecar changed.
-///
-/// Shared with the `sync --to` write path (`publish::publish_record`), which
-/// faces the identical question once it has won an artifact's conditional
-/// create: a sidecar already in the slot names bytes this bucket does not have.
+/// mirror everywhere.
 pub(crate) async fn install_or_verify_mirror_sidecar(
     dst: &dyn Storage,
     key: &str,
     sidecar: &Sidecar,
 ) -> Result<bool> {
-    if sidecar.origin.as_deref() != Some(MIRROR) {
-        bail!("mirror replication source sidecar at {key} is not mirror truth");
-    }
-    let bytes = serde_json::to_vec(sidecar)?;
-    let artifact = key
-        .strip_suffix(SIDECAR_SUFFIX)
-        .ok_or_else(|| anyhow!("sidecar key has no {SIDECAR_SUFFIX} suffix: {key}"))?;
-    for _ in 0..ORIGIN_ATTEMPTS {
-        let Some((current_bytes, etag)) = dst.get_with_etag(key).await? else {
-            if dst
-                .put_if_absent(key, bytes.clone(), json())
-                .await?
-                .is_some()
-            {
-                return Ok(true);
-            }
-            continue;
-        };
-        if current_bytes == bytes {
-            return Ok(false);
-        }
-        let current: Sidecar = serde_json::from_slice(&current_bytes)
-            .with_context(|| format!("parse destination sidecar {key}"))?;
-        if let Some(raw) = current.origin.as_deref() {
-            if Origin::parse(raw).is_none() {
-                bail!("sidecar at {key} holds an unexpected origin '{raw}'");
-            }
-        }
-        // Private truth outranks a replicated mirror snapshot; leave it in place.
-        if current.origin.as_deref() == Some(PRIVATE) {
-            return Ok(false);
-        }
-        let replace = if current.sha256 != sidecar.sha256 {
-            // A different-sha mirror sidecar is replaceable only as stale crash
-            // debris: the destination body must be absent or already our bytes.
-            let body = dst.get_opt(artifact).await?;
-            body.is_none()
-                || body
-                    .as_deref()
-                    .is_some_and(|body| sha256_hex(body) == sidecar.sha256)
-        } else {
-            // Same bytes: the sidecar merge decides (§6.5). Private truth
-            // already returned above, so this is mirror against mirror.
-            let current_origin = current.origin.as_deref().and_then(Origin::parse);
-            sidecar_merge(sidecar, Some(Origin::Mirror), &current, current_origin) == MergeChoice::A
-        };
-        if !replace {
-            if current.sha256 != sidecar.sha256 {
-                bail!(
-                    "destination mirror sidecar at {key} names sha {} backed by different bytes; expected {}",
-                    current.sha256,
-                    sidecar.sha256
-                );
-            }
-            return Ok(false);
-        }
-        if dst.put_if_match(key, &etag, bytes.clone()).await?.is_some() {
-            return Ok(true);
-        }
-    }
-    bail!("conditional mirror sidecar replacement retries exhausted for {key}")
+    install_or_verify_typed_sidecar(dst, key, sidecar, Origin::Mirror).await
 }
 
 /// Preserve an artifact body at `_quarantine/<pkg>/<file>@<actual-sha12>` before
@@ -3442,63 +3442,64 @@ async fn sweep_bucket_markers(
                         return (dest_index, Backlog { pending, failing: 0 });
                     }
                     let dst = &handles[dest_index];
-                    let results = futures::stream::iter(markers)
-                        .map(|marker| {
+                    // Coalesce duplicate markers for the same `(pkg, filename)`
+                    // within this page so we run `replicate_record` once
+                    // instead of racing ourselves across `buffer_unordered(16)`.
+                    let mut grouped: std::collections::BTreeMap<(String, String), Vec<ReplMarker>> =
+                        std::collections::BTreeMap::new();
+                    for marker in markers {
+                        grouped
+                            .entry((marker.pkg.clone(), marker.filename.clone()))
+                            .or_default()
+                            .push(marker);
+                    }
+                    let results = futures::stream::iter(grouped.into_values())
+                        .map(|group| {
                             let src = src.clone();
                             async move {
+                                let count = group.len() as u64;
+                                let lead = &group[0];
                                 let result = tokio::select! {
                                     result = replicate_record(
                                         state,
                                         src.as_ref(),
                                         dst.storage.as_ref(),
-                                        &marker.pkg,
-                                        &marker.filename,
+                                        &lead.pkg,
+                                        &lead.filename,
                                         ArtifactSource::Bucket,
                                     ) => result,
                                     // Not a failure: the pair left the eligible
                                     // set, and the note waits for it to return.
                                     _ = wait_until_pair_ineligible(state, src_index, dest_index) => {
-                                        return NoteOutcome::Pending;
+                                        return (NoteOutcome::Pending, count);
                                     }
                                 };
                                 let retain = |what: &str, error: anyhow::Error| {
-                                    retain_note(&dst.name, &marker, what, &error)
+                                    (retain_note(&dst.name, lead, what, &error), count)
                                 };
                                 match result {
-                                    // The merge declined: the destination holds
-                                    // a bare artifact only its own audit can
-                                    // resolve into a record. It is still owed
-                                    // this one, so the note must survive — and
-                                    // the rebuild that backfills the sidecar is
-                                    // exactly what unblocks the next retry.
                                     Ok(Convergence::Deferred) => {
                                         if let Err(e) =
-                                            markers::mark_dirty(dst.storage.as_ref(), &marker.pkg)
+                                            markers::mark_dirty(dst.storage.as_ref(), &lead.pkg)
                                                 .await
                                         {
                                             return retain("replication deferred and the destination rebuild signal failed", e);
                                         }
-                                        NoteOutcome::Pending
+                                        (NoteOutcome::Pending, count)
                                     }
                                     Ok(Convergence::Converged) => {
-                                        // The note's existence proves a fan-out went wrong
-                                        // mid-flight, and the destination's "rebuild your
-                                        // view" dirty marker may have been the write that
-                                        // failed. The record may since have converged (this
-                                        // retry decides Noop), so re-signal unconditionally:
-                                        // one idempotent rebuild is cheap, a warm bucket
-                                        // holding live truth with no view is not. The note
-                                        // is only consumed once the signal is durable.
                                         if let Err(e) =
-                                            markers::mark_dirty(dst.storage.as_ref(), &marker.pkg)
+                                            markers::mark_dirty(dst.storage.as_ref(), &lead.pkg)
                                                 .await
                                         {
                                             return retain("replication succeeded but destination rebuild signal failed", e);
                                         }
-                                        if let Err(e) = src.delete_keys(std::slice::from_ref(&marker.key)).await {
+                                        let keys: Vec<String> =
+                                            group.iter().map(|m| m.key.clone()).collect();
+                                        if let Err(e) = src.delete_keys(&keys).await {
                                             return retain("replication succeeded but marker could not be consumed", e);
                                         }
-                                        NoteOutcome::Consumed
+                                        (NoteOutcome::Consumed, count)
                                     }
                                     Err(e) => retain("replication marker retry failed", e),
                                 }
@@ -3508,9 +3509,13 @@ async fn sweep_bucket_markers(
                         .collect::<Vec<_>>()
                         .await;
                     let mut backlog = Backlog::default();
-                    for outcome in results {
-                        backlog.pending += u64::from(outcome != NoteOutcome::Consumed);
-                        backlog.failing += u64::from(outcome == NoteOutcome::Failing);
+                    for (outcome, count) in results {
+                        if outcome != NoteOutcome::Consumed {
+                            backlog.pending += count;
+                        }
+                        if outcome == NoteOutcome::Failing {
+                            backlog.failing += count;
+                        }
                     }
                     (dest_index, backlog)
                 }
@@ -3803,11 +3808,12 @@ async fn converge_package(
     require_replication_unfenced(state)?;
     // The flat scan that discovered the package may predate a writer;
     // use fresh member listings for the per-package convergence pass.
-    let mut a_names = package_member_names(a, pkg).await?;
-    let mut b_names = package_member_names(b, pkg).await?;
+    let (mut a_names, mut b_names) =
+        futures::future::try_join(package_member_names(a, pkg), package_member_names(b, pkg))
+            .await?;
 
-    let a_origin = read_pkg_origin(a, pkg).await?;
-    let b_origin = read_pkg_origin(b, pkg).await?;
+    let (a_origin, b_origin) =
+        futures::future::try_join(read_pkg_origin(a, pkg), read_pkg_origin(b, pkg)).await?;
     let SplitOriginReconciled {
         a_origin,
         b_origin,
@@ -3840,8 +3846,11 @@ async fn converge_package(
         filenames.sort();
         let mut retry_after_late_mirror = false;
         for filename in filenames {
-            let ra = record_from_names(a, pkg, &filename, &a_names, a_origin).await?;
-            let rb = record_from_names(b, pkg, &filename, &b_names, b_origin).await?;
+            let (ra, rb) = futures::future::try_join(
+                record_from_names(a, pkg, &filename, &a_names, a_origin),
+                record_from_names(b, pkg, &filename, &b_names, b_origin),
+            )
+            .await?;
             // A proxy/mirror writer can cross the final claim read and
             // finish after package demotion. Package-private +
             // artifact-mirror is therefore an invalid late record,

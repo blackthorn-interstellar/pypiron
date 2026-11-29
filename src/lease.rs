@@ -86,17 +86,36 @@ impl LeaseManager {
     /// fleet ran no leader work until its latency dropped. A late win counts
     /// only while at least half the TTL it was written with remains.
     pub async fn is_leader_within(&self, limit: Duration) -> Option<bool> {
+        let half_ttl = Duration::from_secs(self.ttl_secs as u64) / 2;
         let carried = self.pending.lock().ok().and_then(|mut p| p.take());
-        let (started, mut check) = carried.unwrap_or_else(|| {
-            let lease = self.clone();
-            (
-                Instant::now(),
-                tokio::spawn(async move { lease.is_leader().await }),
-            )
-        });
+        let (started, mut check) = match carried {
+            Some((started, check)) if started.elapsed() < half_ttl => (started, check),
+            Some((_, stale)) if stale.is_finished() => {
+                // Already completed past `ttl / 2`: untrusted late answer.
+                return Some(false);
+            }
+            Some((_, hung)) => {
+                // Still running past `ttl / 2`: it can never return
+                // `Some(true)`, so abort it and spawn a fresh check rather than
+                // wedging leadership for up to the SDK timeout.
+                hung.abort();
+                let lease = self.clone();
+                (
+                    Instant::now(),
+                    tokio::spawn(async move { lease.is_leader().await }),
+                )
+            }
+            None => {
+                let lease = self.clone();
+                (
+                    Instant::now(),
+                    tokio::spawn(async move { lease.is_leader().await }),
+                )
+            }
+        };
         match tokio::time::timeout(limit, &mut check).await {
             Ok(held) => {
-                let fresh = started.elapsed() < Duration::from_secs(self.ttl_secs as u64) / 2;
+                let fresh = started.elapsed() < half_ttl;
                 Some(held.unwrap_or(false) && fresh)
             }
             Err(_) => {

@@ -326,6 +326,13 @@ def test_expect_head_catches_a_consistently_rewritten_chain(pypiron_bin, tmp_pat
     assert cp.returncode == 1, f"the recorded head must catch it:\n{cp.stdout}{cp.stderr}"
     assert "head-mismatch" in cp.stdout, cp.stdout
 
+    # Deleting the entire chain must also fail --expect-head (never exit 0).
+    for link in _chain_links(data_dir):
+        link.unlink()
+    cp = _anchored()
+    assert cp.returncode == 1, f"a deleted chain must fail --expect-head:\n{cp.stdout}{cp.stderr}"
+    assert "head-mismatch" in cp.stdout, cp.stdout
+
 
 def test_vanished_artifact_is_caught_but_a_real_delete_is_not(pypiron_bin, tmp_path):
     """An artifact + sidecar deleted straight off disk (no tombstone) is a

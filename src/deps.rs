@@ -113,7 +113,7 @@ fn marker_tokens(marker: &str) -> Vec<&str> {
                 .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .unwrap_or(rest.len()),
             _ => rest
-                .find(|c: char| c.is_alphanumeric() || "_\"' ()".contains(c))
+                .find(|c: char| c.is_alphanumeric() || c.is_whitespace() || "_\"'()".contains(c))
                 .filter(|&i| i > 0)
                 .unwrap_or(c.len_utf8()),
         };
@@ -298,6 +298,7 @@ impl Targets {
             let mut parser = Parser {
                 tokens: &tokens,
                 at: 0,
+                depth: 0,
                 env: &env,
             };
             // A marker that doesn't parse is followed.
@@ -338,10 +339,26 @@ impl Env<'_> {
         match var {
             "python_version" | "python_full_version" => {
                 let floor = self.python_floor?;
+                let wildcard = value.ends_with(".*");
                 let v = Version::from_str(value.trim_end_matches(".*")).ok()?;
                 // Some Python at or above the floor could satisfy it.
+                // For wildcard equality like `python_version == "3.*"`, compare
+                // only the prefix components `v` specifies so `3.9` does not
+                // falsely drop `3.*` (which parses `v` as `3.0`).
                 let possible = match op {
                     "<" => floor < &v,
+                    "==" if wildcard => {
+                        let cmp = floor
+                            .release()
+                            .iter()
+                            .zip(v.release().iter())
+                            .find_map(|(a, b)| match a.cmp(b) {
+                                std::cmp::Ordering::Equal => None,
+                                ord => Some(ord),
+                            })
+                            .unwrap_or(std::cmp::Ordering::Equal);
+                        cmp != std::cmp::Ordering::Greater
+                    }
                     "<=" | "==" | "===" => floor <= &v,
                     _ => true,
                 };
@@ -364,11 +381,17 @@ impl Env<'_> {
     }
 }
 
+/// Cap parenthesized nesting depth in PEP 508 environment markers so hostile
+/// metadata with tens of thousands of `(` cannot overflow Tokio's 2 MiB stack.
+const MAX_MARKER_DEPTH: usize = 64;
+
 /// `or` of `and`s of comparisons and parenthesized groups (PEP 508). Each
-/// level returns `None` on a syntax error, else the three-valued result.
+/// level returns `None` on a syntax error (or depth overflow), else the
+/// three-valued result.
 struct Parser<'a> {
     tokens: &'a [&'a str],
     at: usize,
+    depth: usize,
     env: &'a Env<'a>,
 }
 
@@ -411,7 +434,13 @@ impl<'a> Parser<'a> {
 
     fn atom(&mut self) -> Option<Option<bool>> {
         if self.eat("(") {
-            let value = self.or()?;
+            if self.depth >= MAX_MARKER_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+            let value = self.or();
+            self.depth -= 1;
+            let value = value?;
             return self.eat(")").then_some(value);
         }
         let left = self.next()?;
@@ -950,6 +979,9 @@ mod tests {
             ("python_version < \"3.10\"", true, true),
             ("python_full_version <= '3.8.10'", false, true),
             ("python_version == '3.8.*'", false, true),
+            ("python_version == '3.*'", true, true),
+            ("python_version == '2.*'", false, true),
+            ("sys_platform ==\n'win32'", false, true),
             ("'3.9' > python_version", false, true),
             ("python_version >= '3.12'", true, true),
             (
@@ -979,5 +1011,12 @@ mod tests {
         // A filter keeping no known platform is pure Python: anywhere.
         let pure = Targets::new(Some(|t: &str| t == "any"), None);
         assert!(pure.admits("sys_platform == 'win32'"));
+        // Deeply nested parentheses cap cleanly instead of overflowing the stack.
+        let deep = format!(
+            "{}sys_platform == 'win32'{}",
+            "(".repeat(10_000),
+            ")".repeat(10_000)
+        );
+        assert!(linux.admits(&deep));
     }
 }

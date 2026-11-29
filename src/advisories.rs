@@ -764,18 +764,29 @@ async fn obtain_from_source(storage: &dyn Storage, feed: &str) -> Option<Advisor
             return None;
         }
     };
-    if let Err(e) = storage
+    let persisted = match storage
         .put_bytes(FEED_KEY, (*zip).clone(), Some("application/zip"))
         .await
     {
-        warn!(error = %e, "advisory feed: persisting snapshot failed; loading in-memory");
-    }
+        Ok(()) => true,
+        Err(e) => {
+            warn!(error = %e, "advisory feed: persisting snapshot failed; loading in-memory");
+            false
+        }
+    };
     let loaded = load_quarantined_at_startup(storage).await;
     Some(AdvisoryState {
         db: Some(Arc::new(db)),
         zip_sha256: Some(sha),
         zip: Some(zip),
-        storage_etag: feed_storage_etag(storage).await.unwrap_or(None),
+        // Only record storage_etag if our persist actually landed; otherwise
+        // leave None so a later reload/reseed converges storage instead of
+        // mistaking an older stored ETag for these in-memory bytes.
+        storage_etag: if persisted {
+            feed_storage_etag(storage).await.unwrap_or(None)
+        } else {
+            None
+        },
         overlay: Arc::default(),
         fix_overlay: Arc::default(),
         fix_superseded: Arc::default(),
@@ -816,6 +827,10 @@ pub struct RefreshMemo {
     /// Whether we have already warned that blocking is armed but unfed, so the
     /// "armed but unfed" line is logged once per unfed period, not per tick.
     unfed_warned: bool,
+    /// Per-replica `(storage_etag, zip_sha256)` already verified so steady-state
+    /// `reseed_feed` avoids downloading and hashing 33+ MiB from every peer on
+    /// every poll tick when its ETag has not moved.
+    verified_replicas: HashMap<String, (String, String)>,
 }
 
 /// Latch source reachability and log only on a state change: a first failure
@@ -890,22 +905,23 @@ pub async fn refresh(
         }
     }
 
-    // The leader re-seeds a snapshot it holds onto a selected bucket that lacks
-    // it — the failover-to-a-starved-bucket heal (`_advisories/` isn't fanned out
-    // as truth, so nothing else would). Runs for any leader (a storage-delivered
-    // feed has no source poll above but must still re-seed).
-    if is_leader && poll_source {
-        if let Err(e) = reseed_if_absent(&ctx).await {
-            debug!(error = %e, "advisory feed: re-seed check failed; will retry next tick");
-        }
-    }
-
     // The zip half only: with the feature off there is no snapshot to reload.
+    // Run `reload` BEFORE `reseed_if_absent` so a freshly pushed/updated
+    // snapshot is adopted into memory first (never seeding peers with the old
+    // snapshot).
     let reloaded = if enabled {
         reload(&ctx).await
     } else {
         Ok(false)
     };
+
+    // The leader re-seeds a snapshot it holds onto any bucket that lacks it or
+    // holds a different copy.
+    if is_leader && poll_source {
+        if let Err(e) = reseed_if_absent(&ctx, &mut memo.verified_replicas).await {
+            debug!(error = %e, "advisory feed: re-seed check failed; will retry next tick");
+        }
+    }
     match reloaded {
         Ok(loaded) => {
             if loaded {
@@ -1008,10 +1024,11 @@ async fn poll_and_persist(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut RefreshMe
         memo.http_etag = http_etag.map(|etag| (etag, sha));
         return Ok(());
     }
-    // Validate before persisting — the storage copy is what every node loads. The
-    // every-node reload then reads it back and retains the bytes as `zip`.
+    // Validate before persisting — the storage copy is what every node loads.
+    // Adopt the already-parsed db directly after persisting so `reload` sees
+    // the matching storage_etag instead of re-GETting and re-parsing 33+ MiB.
     let bytes = Arc::new(bytes);
-    parse_off_thread(bytes.clone()).await?;
+    let (db, parsed_sha) = parse_off_thread(bytes.clone()).await?;
     // Write-through to every healthy bucket: the selected bucket is authoritative
     // (its etag drives this node's reload); peers get the snapshot best-effort so
     // a failover to any of them stays armed. Single-bucket mode writes once.
@@ -1024,8 +1041,49 @@ async fn poll_and_persist(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut RefreshMe
     )
     .await
     .context("persisting advisory snapshot")?;
+    let storage_etag = feed_storage_etag(ctx.storage).await.ok().flatten();
+    if let Some(etag) = storage_etag {
+        let db = Arc::new(db);
+        if adopt_snapshot(ctx.slot, db.clone(), parsed_sha, bytes, etag) {
+            info!(
+                block_names = db.block_names(),
+                audit_records = db.audit_records(),
+                "advisory snapshot loaded"
+            );
+        }
+    }
     memo.http_etag = http_etag.map(|etag| (etag, sha));
     Ok(())
+}
+
+/// Swap a freshly parsed snapshot into `slot`, preserving the live quarantined
+/// set under the write lock. Returns whether the snapshot sha actually changed.
+fn adopt_snapshot(
+    slot: &RwLock<Arc<AdvisoryState>>,
+    db: Arc<AdvisoryDb>,
+    sha: String,
+    zip: Arc<Vec<u8>>,
+    etag: String,
+) -> bool {
+    let mut guard = slot.write().unwrap_or_else(|p| p.into_inner());
+    if guard.zip_sha256.as_ref() == Some(&sha) {
+        *guard = Arc::new(AdvisoryState {
+            storage_etag: Some(etag),
+            ..(**guard).clone()
+        });
+        return false;
+    }
+    *guard = Arc::new(AdvisoryState {
+        db: Some(db),
+        zip_sha256: Some(sha),
+        zip: Some(zip),
+        storage_etag: Some(etag),
+        overlay: Arc::default(),
+        fix_overlay: Arc::default(),
+        fix_superseded: Arc::default(),
+        ..(**guard).clone()
+    });
+    true
 }
 
 /// Leader-only: reseed the control singletons onto any configured bucket missing
@@ -1040,10 +1098,13 @@ async fn poll_and_persist(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut RefreshMe
 /// Both the selected bucket and every eligible peer are checked. A full-fleet
 /// cold start onto starved buckets with the feed unreachable is still
 /// operator-ferry territory.
-async fn reseed_if_absent(ctx: &RefreshCtx<'_>) -> Result<()> {
+async fn reseed_if_absent(
+    ctx: &RefreshCtx<'_>,
+    verified_replicas: &mut HashMap<String, (String, String)>,
+) -> Result<()> {
     let snap = AdvisoryState::read(ctx.slot);
     if let Some(zip) = snap.zip.clone() {
-        reseed_feed(ctx.storage, ctx.replicas, &snap, &zip).await?;
+        reseed_feed_with_memo(ctx.storage, ctx.replicas, &snap, &zip, verified_replicas).await?;
     }
     // The quarantined set heals on EPOCH, not presence: a bucket can hold a real
     // but stale copy (a write-through that failed, a bucket added mid-life), and a
@@ -1123,11 +1184,23 @@ async fn seed_quarantined_onto(storage: &dyn Storage, epoch: u64, bytes: &[u8]) 
 /// the comparison waits for the reload. The selected-bucket error propagates (the
 /// caller logs at debug and retries next tick); peers are best-effort so one
 /// unreachable peer never blocks healing the others.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn reseed_feed(
     storage: &dyn Storage,
     replicas: &[crate::layout::ReplicaTarget<'_>],
     snap: &AdvisoryState,
     zip: &[u8],
+) -> Result<()> {
+    let mut verified = HashMap::new();
+    reseed_feed_with_memo(storage, replicas, snap, zip, &mut verified).await
+}
+
+async fn reseed_feed_with_memo(
+    storage: &dyn Storage,
+    replicas: &[crate::layout::ReplicaTarget<'_>],
+    snap: &AdvisoryState,
+    zip: &[u8],
+    verified_replicas: &mut HashMap<String, (String, String)>,
 ) -> Result<()> {
     let content_type = Some("application/zip");
     let selected = feed_storage_etag(storage).await?;
@@ -1143,21 +1216,47 @@ async fn reseed_feed(
     }
     let in_step = selected.is_some() && selected == snap.storage_etag;
     for replica in replicas {
-        let held = match feed_storage_etag(replica.storage).await {
-            Ok(Some(_)) if in_step => replica.storage.get_bytes(FEED_KEY).await.map(Some),
-            Ok(Some(_)) => continue,
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
-        let reason = match held {
-            Ok(None) => "was missing it",
-            Ok(Some(bytes)) if Some(sha256_hex(&bytes)) != snap.zip_sha256 => {
-                "held a different snapshot than the selected bucket"
-            }
-            Ok(Some(_)) => continue,
+        let replica_etag = match feed_storage_etag(replica.storage).await {
+            Ok(etag) => etag,
             Err(error) => {
                 warn!(bucket = %replica.name, key = FEED_KEY, error = ?error, "advisory feed: could not check a peer's snapshot; will retry");
                 continue;
+            }
+        };
+        let reason = match replica_etag {
+            None => "was missing it",
+            Some(_) if !in_step => continue,
+            Some(etag) => {
+                if let Some(expected_sha) = snap.zip_sha256.as_ref() {
+                    if verified_replicas
+                        .get(replica.name)
+                        .is_some_and(|(seen_etag, seen_sha)| {
+                            seen_etag == &etag && seen_sha == expected_sha
+                        })
+                    {
+                        continue;
+                    }
+                }
+                let bytes = match replica.storage.get_bytes(FEED_KEY).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        warn!(bucket = %replica.name, key = FEED_KEY, error = ?error, "advisory feed: could not read a peer's snapshot; will retry");
+                        continue;
+                    }
+                };
+                // Hash off the async worker thread (zip can be 33+ MiB).
+                let peer_sha = match tokio::task::spawn_blocking(move || sha256_hex(&bytes)).await {
+                    Ok(sha) => sha,
+                    Err(error) => {
+                        warn!(bucket = %replica.name, key = FEED_KEY, error = ?error, "advisory feed: peer hash task failed; will retry");
+                        continue;
+                    }
+                };
+                if snap.zip_sha256.as_deref() == Some(peer_sha.as_str()) {
+                    verified_replicas.insert(replica.name.to_string(), (etag, peer_sha));
+                    continue;
+                }
+                "held a different snapshot than the selected bucket"
             }
         };
         match replica
@@ -1166,6 +1265,13 @@ async fn reseed_feed(
             .await
         {
             Ok(_) => {
+                if let (Ok(Some(new_etag)), Some(expected_sha)) = (
+                    feed_storage_etag(replica.storage).await,
+                    snap.zip_sha256.as_ref(),
+                ) {
+                    verified_replicas
+                        .insert(replica.name.to_string(), (new_etag, expected_sha.clone()));
+                }
                 info!(bucket = %replica.name, key = FEED_KEY, reason, "advisory feed: re-seeded the snapshot onto a peer bucket")
             }
             Err(error) => {
@@ -1191,33 +1297,7 @@ async fn reload(ctx: &RefreshCtx<'_>) -> Result<bool> {
     }
     let zip = Arc::new(ctx.storage.get_bytes(FEED_KEY).await?);
     let (db, sha) = parse_off_thread(zip.clone()).await?;
-    let db = Arc::new(db);
-    // Read the quarantined set under the same lock we store under (no await
-    // between), so a concurrent `publish_quarantined`/`reload_quarantined` swap
-    // is carried forward instead of clobbered — the two swaps each preserve the
-    // other's field.
-    let mut guard = ctx.slot.write().unwrap_or_else(|p| p.into_inner());
-    if guard.zip_sha256.as_ref() == Some(&sha) {
-        *guard = Arc::new(AdvisoryState {
-            storage_etag: Some(etag),
-            ..(**guard).clone()
-        });
-        return Ok(false);
-    }
-    *guard = Arc::new(AdvisoryState {
-        db: Some(db),
-        zip_sha256: Some(sha),
-        zip: Some(zip),
-        storage_etag: Some(etag),
-        // A fresh baseline clears the probe overlay: it now covers everything up
-        // to its watermark, and the next probe backfills anything still newer.
-        overlay: Arc::default(),
-        fix_overlay: Arc::default(),
-        fix_superseded: Arc::default(),
-        // Carry the quarantined set + its etag forward (read under this lock).
-        ..(**guard).clone()
-    });
-    Ok(true)
+    Ok(adopt_snapshot(ctx.slot, Arc::new(db), sha, zip, etag))
 }
 
 /// `QUARANTINED_KEY`'s current storage etag (a 1-key LIST, no body), or `None`
@@ -2007,9 +2087,10 @@ impl ProbeSource {
         let resp = resp
             .error_for_status()
             .with_context(|| format!("fetching {url}"))?;
+        let status = resp.status();
         let etag = response_etag(&resp);
         let bytes = crate::ssrf::read_capped(resp, MAX_FEED_BYTES, &url).await?;
-        let is_full = (bytes.len() as u64) < end;
+        let is_full = status != reqwest::StatusCode::PARTIAL_CONTENT || (bytes.len() as u64) < end;
         Ok(Some(CsvFetch {
             text: String::from_utf8_lossy(&bytes).into_owned(),
             etag,
@@ -2117,6 +2198,7 @@ async fn probe_once(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) -> R
         memo.aligned_sha = snap.zip_sha256.clone();
         memo.watermark = db.watermark();
         memo.csv_etag = None;
+        memo.mal_retries.clear();
     }
     let Some(watermark) = memo.watermark else {
         return Ok(false); // the snapshot carried no timestamps — no floor to walk

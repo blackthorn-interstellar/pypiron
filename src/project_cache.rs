@@ -264,21 +264,23 @@ impl ProjectCache {
 
     /// Cache the first completed render whose token is still current. A render
     /// invalidated while it ran may finish its request, but cannot refill RAM.
-    pub fn put(&self, body: Bytes, claim: RenderClaim<'_>) {
-        let Some((key, token)) = &claim.claim else {
+    pub fn put(&self, body: Bytes, mut claim: RenderClaim<'_>) {
+        // Take the claim up front so RenderClaim::drop does not re-acquire the
+        // mutex after we finish (whether we insert or discover it was revoked).
+        let Some((key, token)) = claim.claim.take() else {
             return;
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if !entries
             .refilling
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, token))
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &token))
         {
             return;
         }
-        entries.refilling.remove(key);
+        entries.refilling.remove(&key);
         entries.insert(
-            key.clone(),
+            key,
             Entry {
                 body,
                 fetched: Instant::now(),

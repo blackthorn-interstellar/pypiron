@@ -33,7 +33,7 @@
 //! stored, so it is memoized the same way: keyed by the companion's detector.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::sidecar::Sidecar;
 use crate::storage::Storage;
@@ -70,7 +70,7 @@ pub struct SidecarCache {
 
 #[derive(Default)]
 struct Inner {
-    packages: HashMap<(usize, String), PackageSidecars>,
+    packages: HashMap<(usize, String), Arc<PackageSidecars>>,
     files: usize,
 }
 
@@ -85,15 +85,24 @@ fn key(storage: &dyn Storage, pkg: &str) -> (usize, String) {
 }
 
 impl SidecarCache {
-    /// Remove and return `pkg`'s memo on `storage` (empty when there is none).
-    pub fn take(&self, storage: &dyn Storage, pkg: &str) -> PackageSidecars {
+    /// Non-destructive lookup of `pkg`'s memo on `storage` (empty when absent).
+    /// Returning a shared `Arc` lets concurrent readers share the memo without
+    /// stampeding sidecar GETs, and ensures a transient storage error mid-list
+    /// never evicts the existing cached entries.
+    pub fn get(&self, storage: &dyn Storage, pkg: &str) -> Arc<PackageSidecars> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .packages
+            .get(&key(storage, pkg))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Drop `pkg`'s memo on `storage`, if present.
+    pub fn invalidate(&self, storage: &dyn Storage, pkg: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.packages.remove(&key(storage, pkg)) {
-            Some(memo) => {
-                inner.files -= memo.len();
-                memo
-            }
-            None => PackageSidecars::default(),
+        if let Some(old) = inner.packages.remove(&key(storage, pkg)) {
+            inner.files -= old.len();
         }
     }
 
@@ -112,7 +121,7 @@ impl SidecarCache {
             inner.files = 0;
         }
         inner.files += memo.len();
-        inner.packages.insert(key, memo);
+        inner.packages.insert(key, Arc::new(memo));
     }
 }
 
@@ -135,14 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn take_removes_and_put_replaces() {
+    fn get_is_non_destructive_and_put_replaces() {
         let cache = SidecarCache::default();
         let s = InMemStorage::default();
         cache.put(&s, "a", memo(3));
         cache.put(&s, "a", memo(2));
-        assert_eq!(cache.take(&s, "a").len(), 2);
-        assert!(cache.take(&s, "a").is_empty());
-        assert_eq!(cache.inner.lock().unwrap().files, 0);
+        assert_eq!(cache.get(&s, "a").len(), 2);
+        assert_eq!(cache.get(&s, "a").len(), 2);
+        assert_eq!(cache.inner.lock().unwrap().files, 2);
     }
 
     #[test]
@@ -151,8 +160,8 @@ mod tests {
         let cache = SidecarCache::default();
         let (b0, b1) = (InMemStorage::default(), InMemStorage::default());
         cache.put(&b0, "a", memo(1));
-        assert!(cache.take(&b1, "a").is_empty());
-        assert_eq!(cache.take(&b0, "a").len(), 1);
+        assert!(cache.get(&b1, "a").is_empty());
+        assert_eq!(cache.get(&b0, "a").len(), 1);
     }
 
     #[test]
@@ -161,9 +170,9 @@ mod tests {
         let s = InMemStorage::default();
         cache.put(&s, "a", memo(MAX_FILES - 1));
         cache.put(&s, "b", memo(2));
-        assert!(cache.take(&s, "a").is_empty());
-        assert_eq!(cache.take(&s, "b").len(), 2);
+        assert!(cache.get(&s, "a").is_empty());
+        assert_eq!(cache.get(&s, "b").len(), 2);
         cache.put(&s, "huge", memo(MAX_FILES + 1));
-        assert!(cache.take(&s, "huge").is_empty());
+        assert!(cache.get(&s, "huge").is_empty());
     }
 }

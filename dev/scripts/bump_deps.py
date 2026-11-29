@@ -153,13 +153,18 @@ def set_exceptions(pyproject_text: str, exceptions: dict[str, str]) -> str:
     return out
 
 
-def vkey(version: str) -> tuple[int, ...]:
-    """Numeric release key; trailing zeros dropped so 4.0 == 4.0.0."""
+def vkey(version: str) -> tuple[tuple[int, ...], int]:
+    """Numeric release key; trailing zeros dropped so 4.0 == 4.0.0.
+
+    Pre-releases sort strictly below their matching final release so a fix in
+    `1.2.3` is not skipped for a lockfile pin at `1.2.3-rc.1` / `1.2.3a1`.
+    """
     m = PLAIN_VERSION.match(version)
     parts = [int(x) for x in m.group().split(".")] if m else []
     while parts and parts[-1] == 0:
         parts.pop()
-    return tuple(parts)
+    is_final = 1 if PLAIN_VERSION.fullmatch(version) else 0
+    return (tuple(parts), is_final)
 
 
 def pypi_name(name: str) -> str:
@@ -257,6 +262,8 @@ def take_fixes(cutoff: datetime) -> tuple[list[str], list[str]]:
     """
     before = tree_pins()
     targets = fix_targets(osv_findings(set().union(*before.values())))
+    if not targets:
+        return [], []
     pyproject = ROOT / "pyproject.toml"
     for path, pins in before.items():
         for eco, name, version in sorted(pins & targets.keys()):
@@ -271,23 +278,57 @@ def take_fixes(cutoff: datetime) -> tuple[list[str], list[str]]:
                 env = dict(os.environ, CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE="allow")
                 subprocess.run(cmd, cwd=ROOT, env=env, check=False)
                 continue
-            files = http_json(f"https://pypi.org/pypi/{name}/{fix}/json")["urls"]
-            uploaded = max(f["upload_time_iso_8601"] for f in files)
-            if datetime.fromisoformat(uploaded) < cutoff:
+            try:
+                files = http_json(f"https://pypi.org/pypi/{name}/{fix}/json")["urls"]
+                upload_times = [
+                    datetime.fromisoformat(f["upload_time_iso_8601"])
+                    for f in files
+                    if f.get("upload_time_iso_8601")
+                ]
+                if not upload_times:
+                    log(f"{path}: PyPI returned no upload times for {name} {fix}; skipping")
+                    continue
+                latest = max(upload_times)
+            except Exception as err:
+                log(f"{path}: PyPI lookup for {name} {fix} failed ({err}); skipping")
+                continue
+            if latest < cutoff:
                 continue  # not the cooldown holding it back; an exception would change nothing
-            text = pyproject.read_text()
-            current = (
-                tomllib.loads(text).get("tool", {}).get("uv", {}).get("exclude-newer-package", {})
+            # uv enforces exclude-newer-package as strictly `< cutoff` (an exact
+            # upload timestamp excludes that artifact), so advance by 1 second.
+            exception_cutoff = (
+                (latest + timedelta(seconds=1))
+                .astimezone(timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
             )
-            pyproject.write_text(set_exceptions(text, {**current, pypi_name(name): uploaded}))
-            subprocess.run(["uv", "lock", "--upgrade-package", name], cwd=ROOT, check=False)
+            orig_text = pyproject.read_text()
+            current = (
+                tomllib.loads(orig_text)
+                .get("tool", {})
+                .get("uv", {})
+                .get("exclude-newer-package", {})
+            )
+            pyproject.write_text(
+                set_exceptions(orig_text, {**current, pypi_name(name): exception_cutoff})
+            )
+            res = subprocess.run(["uv", "lock", "--upgrade-package", name], cwd=ROOT, check=False)
+            if res.returncode != 0:
+                pyproject.write_text(orig_text)
+                continue
+            locked_versions = versions((ROOT / path).read_text()).get(pypi_name(name), set())
+            if not any(vkey(v) >= vkey(fix) for v in locked_versions):
+                pyproject.write_text(orig_text)
     after = tree_pins()
     taken, missed = [], []
     for path, pins in before.items():
         for eco, name, version in sorted(pins & targets.keys()):
             fix = targets[(eco, name, version)]
-            gone = (eco, name, version) not in after[path]
-            (taken if gone else missed).append(f"`{name}` {version} → {fix} ({path})")
+            after_versions = {v for (e, n, v) in after[path] if e == eco and n == name}
+            reached = (eco, name, version) not in after[path] and any(
+                vkey(v) >= vkey(fix) for v in after_versions
+            )
+            (taken if reached else missed).append(f"`{name}` {version} → {fix} ({path})")
     return taken, missed
 
 

@@ -107,7 +107,7 @@ env:
   # lane sat needs-human for three nights (PR #82, 2026-11-23..25). cargo-deny
   # is NOT here: it also judges licenses, bans and sources.
   ADVISORY_CHECKS: '(cargo-audit|sca \(osv-scanner\)|sca \(pip-audit\))'
-  GUARDED_PATHS: '^(\.github/|\.cargo/|dev/scripts/|dev/ops/|GNUmakefile$|[Mm]akefile$|build\.rs$|Dockerfile$|deny\.toml$|\.gitleaks\.toml$|\.semgrepignore$|(.*/)?osv-scanner\.toml$)'
+  GUARDED_PATHS: '^(\.github/|(.*/)?\.cargo/|dev/scripts/|dev/ops/|GNUmakefile$|[Mm]akefile$|(.*/)?build\.rs$|Dockerfile$|deny\.toml$|\.gitleaks\.toml$|\.gitleaksignore$|\.semgrepignore$|\.snyk$|\.trivyignore(\.ya?ml)?$|trivy\.ya?ml$|(.*/)?osv-scanner\.toml$)'
 
 jobs:
   # Is the repair agent wired up at all? `secrets` is not available in a
@@ -256,7 +256,7 @@ jobs:
         run: |
           set -o pipefail
           {
-            uv sync
+            uv sync --locked
             make check
             # `make check` covers the Rust build, clippy and unit tests (the
             # bumped crates) plus the Python linters. The bumped wheels are the
@@ -267,7 +267,7 @@ jobs:
             # break that disk does not.
             cargo build --locked
             cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-            uv run -- pytest tests -m "not perf and not compat and not s3 and not azure" -n 8 --durations=25
+            uv run --locked -- pytest tests -m "not perf and not compat and not s3 and not azure" -n 8 --durations=25
           } 2>&1 | tee "$RUNNER_TEMP/deps/check.log"
       - name: The checks left the tree formatted
         if: steps.bump.outputs.changed == 'true'
@@ -380,23 +380,24 @@ jobs:
           # refspec, so the tracking ref is not reliably the live tip.
           git fetch origin master
           git checkout -B "$BRANCH" FETCH_HEAD
-          # Copy AFTER the switch: the lockfiles are whole-file replacements
-          # from the artifact, and copying first would make the branch switch
-          # refuse outright if master's own copies had moved in the meantime.
+          # Guard lockfiles and manifests against mid-run edits on master so a
+          # whole-file copy from the artifact cannot revert a concurrent fix.
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- uv.lock Cargo.lock fuzz/Cargo.lock Cargo.toml fuzz/Cargo.toml pyproject.toml; then
+            echo "::error::master moved a lockfile or manifest while this run was in flight — refusing to overwrite; tomorrow retries from master"
+            exit 1
+          fi
           cp "$RUNNER_TEMP/deps/uv.lock" "$RUNNER_TEMP/deps/Cargo.lock" .
           cp "$RUNNER_TEMP/deps/fuzz/Cargo.lock" fuzz/Cargo.lock
           # pyproject.toml travels only when the bump changed it — a cooldown
           # exception written for a security fix, or an expired one dropped.
-          # Unlike a lockfile it is hand-edited, so a whole-file copy must not
-          # land over an edit master gained while this run was in flight.
           if ! git show "$GITHUB_SHA:pyproject.toml" | cmp -s - "$RUNNER_TEMP/deps/pyproject.toml"; then
-            if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- pyproject.toml; then
-              echo "::error::the bump rewrote pyproject.toml's cooldown exceptions, and master's pyproject.toml moved during the run — refusing to copy over it; tomorrow retries from master"
-              exit 1
-            fi
             cp "$RUNNER_TEMP/deps/pyproject.toml" pyproject.toml
           fi
           git add uv.lock Cargo.lock fuzz/Cargo.lock pyproject.toml
+          if git diff --cached --quiet; then
+            echo "nothing to commit after aligning with master" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           git commit -m "deps: nightly bump $(date -u +%F)"
           git push -f origin "$BRANCH"
           gh label create nightly-deps --repo "$GITHUB_REPOSITORY" --color 1D76DB --description "automated nightly dependency bump" || true
@@ -1298,39 +1299,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # Advisories the lockfiles carry no longer stop the lane, so they need
-      # somewhere else to be loud: one issue, kept current, closed when the
-      # lockfiles are clean. An alarm that cannot be raised must not cost the
-      # night its merge, hence continue-on-error.
-      - name: Advisories the lockfiles carry get an issue
-        if: needs['deps-baseline'].result == 'success' || needs['deps-watch'].outputs.failed != 'true'
-        continue-on-error: true
-        env:
-          OPEN: ${{ needs['deps-baseline'].outputs.open }}
-        run: |
-          set -euo pipefail
-          gh label create known-advisories --repo "$GITHUB_REPOSITORY" --color B60205 --description "the lockfiles carry a known security advisory" || true
-          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --label known-advisories --state open --json number --jq '.[0].number // empty')
-          if [ -z "${OPEN:-}" ]; then
-            if [ -n "$issue" ]; then
-              gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "The nightly deps lane found no advisory on the lockfiles."
-            fi
-            exit 0
-          fi
-          {
-            printf 'The lockfiles carry these security advisories as of %s:\n\n' "$(date -u +%F)"
-            printf '%s\n' "$OPEN" | tr ',' '\n' | sed 's/^ */- /'
-            printf '\nThe nightly deps lane takes any release an advisory names as a fix, cooldown or not, so what is\n'
-            printf 'listed here has no fix it could reach: no fixed release exists, or reaching it needs a manifest\n'
-            printf 'change (a semver-major upgrade, a raised Python floor, a replaced dependency). These no longer\n'
-            printf 'block the nightly bump, so this issue is the only thing asking for that change.\n'
-          } > "$RUNNER_TEMP/advisories.md"
-          if [ -n "$issue" ]; then
-            gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/advisories.md"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "Dependencies carry known security advisories" \
-              --label known-advisories --body-file "$RUNNER_TEMP/advisories.md"
-          fi
       # ADVISORY_CHECKS (top of file) may be red at merge time on exactly one
       # condition: deps-baseline answered, for the SHA being merged, that the
       # branch carries no advisory master does not. A failed or skipped
@@ -1473,24 +1441,19 @@ jobs:
           echo "::error::$BRANCH still red after the remediation agent's one attempt — a human takes over"
           exit 1
       - name: Merge when green
+        env:
+          SHA: ${{ needs['deps-remedy-publish'].outputs.head_sha || needs['deps-watch'].outputs.head_sha }}
         run: |
           # End to end: green checks merge, no human in the path. The one
           # refusal: the machinery may not merge edits to itself — anything
           # under GUARDED_PATHS (top of file) waits for a human.
-          pr=$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json number --jq .number)
-          # The files endpoint, not `gh pr diff --name-only`: that reports a
-          # renamed file under its destination only, so `git mv
-          # .github/workflows/x.yml decoy` would hide the .github/ deletion
-          # from this grep. It is what --no-renames buys the publish-side
-          # guards, which `gh pr diff` has no flag for — the REST payload
-          # carries the source path as previous_filename, so match both ends.
-          # --paginate because a page is 30 files.
-          # Two statements, not one pipeline. As `gh api ... | grep ... || true`
-          # the `|| true` — there to let a no-match grep exit 1 — also swallows a
-          # 5xx, a secondary rate limit, or a pagination hiccup, leaving $guarded
-          # empty. Empty reads as "the PR touches no automation", so the PR
-          # auto-merges unreviewed exactly when the guard could not check. On its
-          # own line the API call is a bare assignment, so `-e` kills the step.
+          pr_json=$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json number,headRefOid)
+          pr=$(printf '%s' "$pr_json" | jq -r .number)
+          head_oid=$(printf '%s' "$pr_json" | jq -r .headRefOid)
+          if [ -z "$SHA" ] || [ "$head_oid" != "$SHA" ]; then
+            echo "::error::$BRANCH head ($head_oid) does not match judged SHA ($SHA) — refusing to merge unjudged commits"
+            exit 1
+          fi
           files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files" \
             --jq '.[] | .filename, (.previous_filename // empty)')
           guarded=$(printf '%s\n' "$files" | grep -E "$GUARDED_PATHS" || true)
@@ -1499,23 +1462,54 @@ jobs:
             exit 1
           fi
           for _ in $(seq 1 10); do
-            if gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --squash --delete-branch 2>"$RUNNER_TEMP/merge-err"; then
-              echo "merged $BRANCH" >> "$GITHUB_STEP_SUMMARY"
+            if gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$SHA" 2>"$RUNNER_TEMP/merge-err"; then
+              echo "merged $BRANCH ($SHA)" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 30
           done
           # gh pr merge can refuse client-side on a stale BLOCKED mergeStateStatus
           # even when the merge API's fresh evaluation passes. The API is the
-          # authority — ask it directly. $pr is the number the guard above read.
-          if gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" -f merge_method=squash 2>"$RUNNER_TEMP/merge-err"; then
+          # authority — ask it directly, pinned to the judged SHA.
+          if gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" -f merge_method=squash -f sha="$SHA" 2>"$RUNNER_TEMP/merge-err"; then
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
-            echo "merged $BRANCH (via merge API; gh CLI saw stale state)" >> "$GITHUB_STEP_SUMMARY"
+            echo "merged $BRANCH ($SHA via merge API; gh CLI saw stale state)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "::error::$BRANCH green but not mergeable; last error:"
           cat "$RUNNER_TEMP/merge-err" || true
           exit 1
+      # Update/close the standing known-advisories issue ONLY after the PR
+      # actually merged, so master's issue reflects what landed on master.
+      - name: Advisories the lockfiles carry get an issue
+        if: needs['deps-baseline'].result == 'success' || needs['deps-watch'].outputs.failed != 'true'
+        continue-on-error: true
+        env:
+          OPEN: ${{ needs['deps-baseline'].outputs.open }}
+        run: |
+          set -euo pipefail
+          gh label create known-advisories --repo "$GITHUB_REPOSITORY" --color B60205 --description "the lockfiles carry a known security advisory" || true
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --label known-advisories --state open --json number --jq '.[0].number // empty')
+          if [ -z "${OPEN:-}" ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "The nightly deps lane found no advisory on the lockfiles."
+            fi
+            exit 0
+          fi
+          {
+            printf 'The lockfiles carry these security advisories as of %s:\n\n' "$(date -u +%F)"
+            printf '%s\n' "$OPEN" | tr ',' '\n' | sed 's/^ */- /'
+            printf '\nThe nightly deps lane takes any release an advisory names as a fix, cooldown or not, so what is\n'
+            printf 'listed here has no fix it could reach: no fixed release exists, or reaching it needs a manifest\n'
+            printf 'change (a semver-major upgrade, a raised Python floor, a replaced dependency). These no longer\n'
+            printf 'block the nightly bump, so this issue is the only thing asking for that change.\n'
+          } > "$RUNNER_TEMP/advisories.md"
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/advisories.md"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Dependencies carry known security advisories" \
+              --label known-advisories --body-file "$RUNNER_TEMP/advisories.md"
+          fi
 
   # The catch-all label. deps-merge labels the PR on the outcomes it decides
   # itself (a red Security scan, still red after the one remediation attempt),

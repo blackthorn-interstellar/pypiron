@@ -172,6 +172,9 @@ def test_lowest_fix_matches_pypi_names_normalized_and_ignores_trailing_zeros():
     vuln = advisory("GHSA-1", "Soup_Sieve", "4.0.0", ecosystem="PyPI")
     assert lowest_fix(vuln, "PyPI", "soup-sieve", "3.0.4") == "4.0.0"
     assert lowest_fix(vuln, "PyPI", "soup-sieve", "4.0") is None
+    # A final release fixes a pinned pre-release of the same version.
+    rc_vuln = advisory("RUSTSEC-1", "foo", "1.2.3", ecosystem="crates.io")
+    assert lowest_fix(rc_vuln, "crates.io", "foo", "1.2.3-rc.1") == "1.2.3"
 
 
 def test_fix_targets_takes_the_release_that_clears_every_fixable_advisory():

@@ -2,9 +2,9 @@
 # (Snyk, Black Duck, Sonar, GitGuardian, Checkmarx, …) buys, assembled from tools
 # that cost nothing to run here:
 #
-#   SCA      cargo-deny, pip-audit, OSV-Scanner, Trivy
+#   SCA      cargo-deny, pip-audit, OSV-Scanner, Trivy (vuln)
 #   SAST     CodeQL (rust + python + actions), Semgrep community
-#   Secrets  gitleaks, TruffleHog (verified only), Trivy secret mode
+#   Secrets  gitleaks, TruffleHog (verified only), Trivy (secret+misconfig)
 #   Supply   zizmor (Actions), actionlint
 #   Optional Snyk Open Source + Snyk Code (only when SNYK_TOKEN is a repo secret)
 #
@@ -184,8 +184,12 @@ jobs:
             ./
       # osv-scanner-action fails the step on vulns; surfacing them is enough
 
-  trivy:
-    name: sca+secrets+misconfig (trivy)
+  # Trivy is split into two jobs so dependency advisories (`sca (trivy)`) stay
+  # separable from secrets and Dockerfile/IaC misconfigurations
+  # (`secrets+misconfig (trivy)`): nightly-deps can waive a master-inherited
+  # lockfile CVE via `deps-baseline` without ever waiving a secret or misconfig.
+  trivy-sca:
+    name: sca (trivy)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -199,30 +203,29 @@ jobs:
       # upload SARIF, so the table variant gates with the findings printed in the
       # job log. The SARIF variant takes over automatically once the repo is
       # public. Either way `exit-code: 1` is what fails the job.
-      - name: Trivy filesystem scan (table)
+      - name: Trivy SCA scan (table)
         if: ${{ github.event.repository.private }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           severity: HIGH,CRITICAL
-          # vuln + secret + misconfig covers SCA, secrets, and the Dockerfile
-          scanners: vuln,secret,misconfig
+          scanners: vuln
           format: table
           exit-code: '1'
           skip-dirs: target,.git,.local,fuzz/corpus,fuzz/seeds,fuzz/artifacts
       # One scan, not two: trivy writes the SARIF and then applies exit-code, so
       # a single invocation both fails the job and leaves a report to upload.
-      - name: Trivy filesystem scan (SARIF)
+      - name: Trivy SCA scan (SARIF)
         if: ${{ !github.event.repository.private }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           severity: HIGH,CRITICAL
-          scanners: vuln,secret,misconfig
+          scanners: vuln
           format: sarif
-          output: trivy.sarif
+          output: trivy-sca.sarif
           exit-code: '1'
           skip-dirs: target,.git,.local,fuzz/corpus,fuzz/seeds,fuzz/artifacts
       # always(): the scan above fails the job on findings, and those are
@@ -233,12 +236,53 @@ jobs:
       # `security-events: write` is not granted and the upload 403s — turning a
       # clean scan into a red job for a contributor who did nothing wrong. The
       # scan itself still runs and still gates via `exit-code: 1`.
-      - name: Upload Trivy SARIF
-        if: ${{ always() && !github.event.repository.private && hashFiles('trivy.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      - name: Upload Trivy SCA SARIF
+        if: ${{ always() && !github.event.repository.private && hashFiles('trivy-sca.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
         with:
-          sarif_file: trivy.sarif
-          category: trivy
+          sarif_file: trivy-sca.sarif
+          category: trivy-sca
+
+  trivy-config:
+    name: secrets+misconfig (trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trivy secrets and misconfig scan (table)
+        if: ${{ github.event.repository.private }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          scanners: secret,misconfig
+          format: table
+          exit-code: '1'
+          skip-dirs: target,.git,.local,fuzz/corpus,fuzz/seeds,fuzz/artifacts
+      - name: Trivy secrets and misconfig scan (SARIF)
+        if: ${{ !github.event.repository.private }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          scanners: secret,misconfig
+          format: sarif
+          output: trivy-config.sarif
+          exit-code: '1'
+          skip-dirs: target,.git,.local,fuzz/corpus,fuzz/seeds,fuzz/artifacts
+      - name: Upload Trivy secrets and misconfig SARIF
+        if: ${{ always() && !github.event.repository.private && hashFiles('trivy-config.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-config
 
   # ─── SAST ──────────────────────────────────────────────────────────────
   codeql:

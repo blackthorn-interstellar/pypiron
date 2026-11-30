@@ -14,6 +14,7 @@ from bump_deps import (  # noqa: E402
     advisory_keys,
     expired_exceptions,
     fix_targets,
+    ignored_advisories,
     lowest_fix,
     markdown_moves,
     moves,
@@ -191,6 +192,41 @@ def test_advisory_keys_do_not_count_a_moved_version_as_a_new_finding():
     found = {old: [advisory("A", "url")], new: [advisory("A", "url"), advisory("B", "url")]}
     assert advisory_keys(found, {new}) - advisory_keys(found, {old}) == {("crates.io", "url", "B")}
     assert advisory_keys(found, {("crates.io", "serde", "1.0.0")}) == set()
+
+
+def test_ignored_advisories_requires_unexpired_ignore_until():
+    toml_text = """
+[[IgnoredVulns]]
+id = "RUSTSEC-ACTIVE-DATE"
+ignoreUntil = 2026-08-28
+reason = "still future"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-EXPIRED-TODAY"
+ignoreUntil = 2026-08-27
+reason = "expired on the date itself"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-ACTIVE-DT"
+ignoreUntil = 2026-08-27T01:00:00Z
+reason = "future timestamp"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-UNDATED"
+reason = "no expiry must not suppress"
+"""
+    assert ignored_advisories(toml_text, NOW) == {"RUSTSEC-ACTIVE-DATE", "RUSTSEC-ACTIVE-DT"}
+    assert ignored_advisories("", NOW) == set()
+
+
+def test_advisory_keys_omits_ignored_by_id_or_alias():
+    pin = ("crates.io", "chrono", "0.4.45")
+    aliased = {**advisory("GHSA-1", "chrono"), "aliases": ["RUSTSEC-2026-0543"]}
+    other = advisory("RUSTSEC-OTHER", "chrono")
+    found = {pin: [aliased, other]}
+    assert advisory_keys(found, {pin}, {"RUSTSEC-2026-0543"}) == {
+        ("crates.io", "chrono", "RUSTSEC-OTHER")
+    }
 
 
 def test_set_exceptions_adds_replaces_and_removes_the_one_line():

@@ -1,0 +1,15 @@
+# Time-boxed ignores for `osv-scanner` (read automatically beside Cargo.lock).
+# Policy: only ignore unfixable, non-vulnerability advisories (e.g. transitive
+# `unmaintained` notices) and always set an `ignoreUntil` date (90 days) so each
+# waiver forces re-evaluation. Never ignore a real CVE or `unsound` advisory.
+# Guarded by GUARDED_PATHS in .github/workflows/nightly-deps.yml (human-only).
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-02-27
+reason = "Informational unmaintained advisory for chrono; pulled in transitively by object_store 0.14.x (public API). Re-evaluate in 90 days for object_store 0.15."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+ignoreUntil = 2027-02-27
+reason = "Informational unmaintained advisory for humantime; pulled in transitively by object_store 0.14.x. Re-evaluate in 90 days for object_store 0.15."

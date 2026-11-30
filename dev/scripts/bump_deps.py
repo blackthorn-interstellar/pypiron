@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tomllib
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -198,14 +198,52 @@ def fix_targets(found: dict[Pin, list[dict]]) -> dict[Pin, str]:
     return out
 
 
-def advisory_keys(found: dict[Pin, list[dict]], pins: set[Pin]) -> set[tuple[str, str, str]]:
+def ignored_advisories(toml_text: str, now: datetime) -> set[str]:
+    """Advisory IDs waived by unexpired `[[IgnoredVulns]]` entries in osv-scanner.toml.
+
+    Only entries with an explicit `ignoreUntil` date in the future count: a
+    waiver must expire and force re-evaluation rather than hiding a finding
+    indefinitely.
+    """
+    if not toml_text.strip():
+        return set()
+    now_utc = now.astimezone(timezone.utc)
+    today = now_utc.date()
+    out: set[str] = set()
+    for entry in tomllib.loads(toml_text).get("IgnoredVulns", []):
+        vuln_id = entry.get("id")
+        until = entry.get("ignoreUntil")
+        if not isinstance(vuln_id, str) or until is None:
+            continue
+        if isinstance(until, datetime):
+            until_utc = (
+                until.replace(tzinfo=timezone.utc)
+                if until.tzinfo is None
+                else until.astimezone(timezone.utc)
+            )
+            active = until_utc > now_utc
+        elif isinstance(until, date):
+            active = until > today
+        else:
+            continue
+        if active:
+            out.add(vuln_id)
+    return out
+
+
+def advisory_keys(
+    found: dict[Pin, list[dict]], pins: set[Pin], ignored: set[str] = frozenset()
+) -> set[tuple[str, str, str]]:
     """(ecosystem, name, advisory id) for these pins — version left out on purpose.
 
     A bump that moves a package from one affected version to another has not
-    added a finding.
+    added a finding. Advisories waived by `ignored` (by ID or alias) are omitted.
     """
     return {
-        (eco, name, v["id"]) for (eco, name, ver) in pins for v in found.get((eco, name, ver), [])
+        (eco, name, v["id"])
+        for (eco, name, ver) in pins
+        for v in found.get((eco, name, ver), [])
+        if not ({v["id"], *v.get("aliases", [])} & ignored)
     }
 
 
@@ -353,10 +391,29 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         pins = lock_pins(lambda path: sh(["git", "show", f"{ref}:{path}"], capture=True).stdout)
         return set().union(*pins.values())
 
+    # Read ignores from `base` (master) only — never from `head` — so a branch
+    # cannot waive its own new findings.
+    has_ignores = (
+        subprocess.run(
+            ["git", "cat-file", "-e", f"{args.base}:osv-scanner.toml"],
+            cwd=ROOT,
+            check=False,
+        ).returncode
+        == 0
+    )
+    ignored = (
+        ignored_advisories(
+            sh(["git", "show", f"{args.base}:osv-scanner.toml"], capture=True).stdout,
+            datetime.now(timezone.utc),
+        )
+        if has_ignores
+        else set()
+    )
+
     base, head = at(args.base), at(args.head)
     found = osv_findings(base | head)
-    carried = advisory_keys(found, head)
-    new = carried - advisory_keys(found, base)
+    carried = advisory_keys(found, head, ignored)
+    new = carried - advisory_keys(found, base, ignored)
 
     # Names come out of the branch's lockfiles, which nothing has vetted, and
     # these lines end up in an issue and a PR comment.

@@ -180,10 +180,6 @@ fn edits<'a>(old: Option<&'a Forward>, new: Option<&'a Forward>) -> Vec<Edit<'a>
         .collect()
 }
 
-/// Serializes refreshes on this node: the tick and the audit both
-/// read-modify-write the same files.
-static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Bring the used-by views up to date with `observed`: each package and the
 /// artifact standing for its newest release ([`newest`]; `None` = nothing to
 /// read). Leader-only, like every other derived write.
@@ -197,7 +193,7 @@ pub(crate) async fn refresh(
     observed: Vec<(String, Option<String>)>,
     scope: Scope,
 ) -> Result<()> {
-    let _serial = REFRESH.lock().await;
+    let _serial = state.used_by_refresh.lock().await;
     let mut shards: BTreeMap<char, Shard> = BTreeMap::new();
     let mut seen: BTreeMap<char, HashSet<String>> = BTreeMap::new();
     if scope != Scope::Some {

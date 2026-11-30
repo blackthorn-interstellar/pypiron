@@ -41,7 +41,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = infer_package_from_filename(s);
     let _ = infer_version_from_filename(s);
-    let _ = fold_version(s);
     // The normalize→validate gate: must never panic and must never approve an
     // un-normalized name (a checked name is used as a storage path segment).
     if let Some(checked) = checked_pkg_name(s) {
@@ -57,6 +56,12 @@ fuzz_target!(|data: &[u8]| {
     // (a == a) and antisymmetric (cmp(a,b) is the reverse of cmp(b,a)). A NUL
     // splits when present, else both halves are the whole string.
     let (a, b) = s.split_once('\u{0}').unwrap_or((s, s));
+    assert!(same_version(a, a), "same_version not reflexive for {a:?}");
+    assert_eq!(
+        same_version(a, b),
+        same_version(b, a),
+        "same_version not symmetric for {a:?} vs {b:?}"
+    );
     assert_eq!(
         version_cmp_desc(a, a),
         std::cmp::Ordering::Equal,

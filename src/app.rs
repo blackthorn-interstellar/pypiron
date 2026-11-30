@@ -548,6 +548,10 @@ pub struct AppState {
     /// `_state/inventory.json`. The leader maintains it on every rebuild and
     /// re-baselines it each sweep; followers read the persisted view.
     pub inventory: Arc<tokio::sync::Mutex<worker::InventoryMap>>,
+    /// Serializes `used_by::refresh` passes within one server instance (tick's
+    /// incremental updates vs the audit's corpus sweep). Per-`AppState` rather
+    /// than process-global so simulated/restarted nodes never share a lock.
+    pub(crate) used_by_refresh: Arc<tokio::sync::Mutex<()>>,
     /// Wakes the worker immediately after a write drops a dirty marker.
     pub worker_nudge: Arc<tokio::sync::Notify>,
     /// Hand-rolled Prometheus counters served at /metrics.
@@ -842,6 +846,7 @@ impl AppState {
             ),
             global_names: Arc::new(tokio::sync::Mutex::new(None)),
             inventory: Arc::new(tokio::sync::Mutex::new(worker::InventoryMap::default())),
+            used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
             worker_nudge: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(metrics::Metrics::new()),
             counters: Arc::new(counters::Counters::disabled()),
@@ -1929,6 +1934,7 @@ async fn run_serve(
         artifact_write_semaphore: artifact_write_semaphore(cli.max_concurrent_artifact_writes),
         global_names: Arc::new(tokio::sync::Mutex::new(None)),
         inventory: Arc::new(tokio::sync::Mutex::new(worker::InventoryMap::default())),
+        used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
         worker_nudge: Arc::new(tokio::sync::Notify::new()),
         metrics,
         counters,

@@ -4742,6 +4742,7 @@ mod tests {
             ),
             global_names: Arc::new(tokio::sync::Mutex::new(None)),
             inventory: Arc::new(tokio::sync::Mutex::new(InventoryMap::default())),
+            used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
             worker_nudge: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             counters: Arc::new(crate::counters::Counters::disabled()),

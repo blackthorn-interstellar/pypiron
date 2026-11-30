@@ -64,20 +64,38 @@ def test_audit_rebuilds_lost_used_by_files(disk_server_fast_reconcile, tmp_path)
     _seed(server, tmp_path)
     state = server["data_dir"] / "_state"
     used_by = state / "used-by" / "lib.json"
-    deadline = time.monotonic() + 15
-    while not used_by.exists():
-        assert time.monotonic() < deadline, "lib.json never written"
+    expected = {"any", "app", "old"}
+
+    def _seed_settled() -> bool:
+        if not used_by.exists() or set(json.loads(used_by.read_text())) != expected:
+            return False
+        req_a = state / "requires-a.json"
+        req_o = state / "requires-o.json"
+        req_l = state / "requires-l.json"
+        if not (req_a.exists() and req_o.exists() and req_l.exists()):
+            return False
+        return (
+            {"any", "app"} <= set(json.loads(req_a.read_text()))
+            and "old" in json.loads(req_o.read_text())
+            and json.loads(req_l.read_text()).get("lib", {}).get("source", "").startswith("lib-2.0")
+        )
+
+    # Wait until every seed upload's refresh has finished writing both
+    # used-by/lib.json and its forward shards (requires-*.json). Unlinking on
+    # used_by.exists() alone races the window between the two writes: an
+    # in-flight tick writes requires-a.json after the unlink, so subsequent
+    # incremental audits consider app/any current and never rebuild lib.json.
+    deadline = time.monotonic() + 30
+    while not _seed_settled():
+        assert time.monotonic() < deadline, "seed used-by state never settled"
         time.sleep(0.2)
 
     # A server upgraded from before this feature has neither file; the audit
     # must build both from the stored metadata alone.
     for path in [*state.glob("requires-*.json"), *(state / "used-by").glob("*.json")]:
         path.unlink()
-    # A tick can rewrite lib.json with only the packages it just rebuilt
-    # (the last seed upload is `any`) before the audit fills in the rest.
     # The worker will not start another audit until 10× the last one's
     # duration have passed, which under parallel load exceeds 30s.
-    expected = {"any", "app", "old"}
     deadline = time.monotonic() + 90
     while (got := set(json.loads(used_by.read_text())) if used_by.exists() else set()) != expected:
         assert time.monotonic() < deadline, f"the audit never rebuilt lib.json: {got}"

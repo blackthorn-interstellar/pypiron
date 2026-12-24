@@ -612,7 +612,7 @@ jobs:
       # step's credentials_file_path output; the fixture passes it to pypiron as
       # the GCS service-account path (which also enables presigned-URL signing)
       # and gcloud picks it up as ADC for cleanup.
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         id: gcp-auth
         if: steps.gate.outputs.enabled == 'true'
         with:

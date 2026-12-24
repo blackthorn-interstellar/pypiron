@@ -250,7 +250,7 @@ jobs:
       - name: GCS — authenticate with the real-GCS service account
         id: gcp-auth
         if: env.GCS_PROBE == 'true'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           credentials_json: ${{ secrets.PYPIRON_TEST_GCS_SERVICE_ACCOUNT }}
           export_environment_variables: false

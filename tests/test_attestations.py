@@ -86,6 +86,29 @@ def test_mirror_upload_stores_serves_and_advertises_provenance(disk_server, tmp_
     assert code == 404
 
 
+def test_deeply_nested_provenance_does_not_crash_the_server(disk_server, tmp_path):
+    # RUSTSEC-2026-0650: serde_json re-parsed the string under this magic key
+    # with a fresh depth limit, so rendering the page overflowed the stack and
+    # aborted the process.
+    nested = "1"
+    for _ in range(400):
+        text = "[" * 120 + nested + "]" * 120
+        text = text.replace("\\", "\\u005c").replace('"', "\\u0022")
+        nested = f'{{"$serde_json::private::RawValue":"{text}"}}'
+    pkg = "nestedprov"
+    _mirror_upload(
+        disk_server,
+        make_wheel(pkg, "1.0", tmp_path),
+        pkg,
+        provenance=f'{{"version":1,"attestation_bundles":[],"x":{nested}}}',
+    )
+
+    code, _, _ = http_get(f"{disk_server['base_url']}/project/{pkg}/")
+    assert code == 200
+    code, _, _ = http_get(f"{disk_server['base_url']}/health")
+    assert code == 200
+
+
 def _provenance_binding(subject_sha256: str) -> str:
     """A real-shaped PEP 740 object whose DSSE in-toto subject names
     `subject_sha256` — the exact structure PyPI's integrity API serves."""

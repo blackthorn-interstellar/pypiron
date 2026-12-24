@@ -5,8 +5,8 @@ file is the loop's memory. Only a human raises the ceiling.
 
 ## Ceiling
 
-- Non-test lines: **45330** measured 2026-09-19 at `74b7d62`.
-- Ceiling: **47597** (measured + 5%).
+- Non-test lines: **55492** measured 2026-12-24 at `c0ffc5d`.
+- Ceiling: **58266** (measured + 5%, raised by the human 2026-12-24).
 - Measure with, from the repo root:
 
 ```
@@ -15,8 +15,8 @@ for f in $(find src -name '*.rs'); do awk '{ if (pending && /^(pub )?mod /) exit
 
 (Every `src/**/*.rs` line before the file's `#[cfg(test)] mod …` block.)
 
-- Test lines: **48928** measured 2026-09-22 at `f86345a`.
-- Ceiling: **51374** (measured + 5%).
+- Test lines: **60351** measured 2026-12-24, on top of `c0ffc5d`.
+- Ceiling: **63369** (measured + 5%, raised by the human 2026-12-24).
 - Measure with, from the repo root (all `src/**/*.rs` lines minus the non-test
   count above, plus the Python blackbox suite):
 
@@ -66,6 +66,7 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
 - 2026-09-26 Bug (red CI): nightly three-bucket vopr seed 1036100824 failed `AUDIT_PREMATURE_CONSUMPTION` — a rebuild rendered another bucket's sidecar (upload-time 00:04:31 vs 00:06:01) and consumed the marker, leaving the view wrong until the audit. The node-wide parsed-sidecar memo was keyed by package only, and an etag detects change only within one store; two buckets listed the same etag over different bytes. The memo is now keyed by (storage handle, package). Seed red first; ~150k seeds across every nightly profile clean.
 - 2026-09-27 Bug (partitioned vopr seeds 5036212411, 5036216135): a demotion settle on one bucket read the mirror body, a concurrent supersede replaced it with private truth, and the settle's blind delete then took the private bytes (`UNTYPED_DISAPPEARANCE`, self-healed by a later sweep). The settle now also yields when a `.superseding` intent stands, shrinking the window from one write to three; 212k partitioned seeds 2 -> 0 failures. Unit test red first; shrunk seed pinned in CI.
 - 2026-11-14 Bug (red CI): Nightly deps (its `sca (osv-scanner)` gate on the bump PR) and Dependabot Updates were red, with 3 open Dependabot alerts, all `soupsieve` in `uv.lock` (GHSA-6655-6qjp-jx7x, GHSA-7g44-g9rc-x53w, GHSA-mmhr-3c5m-f64f). The fix (4.0, 2026-11-03) sat inside the 14-day cooldown and needs Python >=3.11.5, so the lock kept 3.0.4 plus a 2.10 fork for 3.11.0-3.11.4. Dated `exclude-newer-package` exception plus a `docs`-group `requires-python >=3.11.5` floor; lock now holds one soupsieve 4.0 and local `osv-scanner` went 4 findings -> none. Lines unchanged.
+- 2026-12-24 Bug (red CI, security): a stored provenance object using serde_json's private `RawValue` key overflowed the stack and aborted the server when its project page rendered (RUSTSEC-2026-0650, reachable because axum enables `raw_value`). serde_json 1.0.157 in both Cargo locks; docutils 0.23.1 and a stale action version comment cleared the rest of the red Security workflow. Blackbox test red first. Test lines +23.
 
 ## Rejected
 
@@ -94,7 +95,7 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
 - 2026-09-26 Warm fresh binaries in the test fixtures (`make test` locally: 61 startup timeouts, incl. `test_upgrade`): the cause is this Mac's `syspolicyd` (busy at ~37% CPU, 11 days up) taking ~96 s on the first exec of each newly written unsigned binary; the second exec is instant and Linux CI is green. A machine fix (Developer Tools exemption for the terminal), not a repo change.
 ## Empty iterations
 
-0 consecutive (reset 2026-11-14: commits from outside the loop since the last verdict, and red Nightly deps / Dependabot Updates, fixed above). History: 3 consecutive (2026-09-27; third pass: a 5-minute partitioned three-bucket vopr run from seed 7100000000, ~40k seeds, 0 failed). Converged at 3e1cd38 on 2026-09-27. Earlier: Codex review of `24de58c` found only a rollback-compat question (logged); a 10-minute rotating `make vopr-soak` at `5676b3d` ran ~222k seeds, 0 failed. Previous convergence: 2cbbe63 on 2026-09-25, reset when `24de58c` landed. Red nightly Fuzz/Simulation on 2026-09-27 ran against pre-fix `origin/master`; pushed `7e079be` on 2026-09-27. Re-checked 2026-09-28: every workflow's latest run is green at `d03c5e8`, including the scheduled Fuzz, Simulation and Weekly; no new commits outside the loop. Still converged.
+0 consecutive (reset 2026-12-24: red Security workflow, fixed above). History: 3 consecutive (2026-09-27; third pass: a 5-minute partitioned three-bucket vopr run from seed 7100000000, ~40k seeds, 0 failed). Converged at 3e1cd38 on 2026-09-27. Earlier: Codex review of `24de58c` found only a rollback-compat question (logged); a 10-minute rotating `make vopr-soak` at `5676b3d` ran ~222k seeds, 0 failed. Previous convergence: 2cbbe63 on 2026-09-25, reset when `24de58c` landed. Red nightly Fuzz/Simulation on 2026-09-27 ran against pre-fix `origin/master`; pushed `7e079be` on 2026-09-27. Re-checked 2026-09-28: every workflow's latest run is green at `d03c5e8`, including the scheduled Fuzz, Simulation and Weekly; no new commits outside the loop. Still converged.
 
 ## Open questions
 
@@ -319,3 +320,5 @@ echo "$(cat $(find src -name '*.rs') | wc -l) - <non-test count> + $(find tests 
 ## Leads (not yet adjudicated)
 
 - Flaky: `tests/test_crash_consistency.py::test_dual_leadership_overlap_triggers_cas_conflict` failed once in a full run on 2026-09-22 (loaded machine) and passed 3/3 alone right after.
+- Red scheduled Fuzz, `fuzz_render`, every night checked 2026-12-12 to 2026-12-23: the harness expects `#sha256=` in every link, but the renderer now leaves it out when the digest is empty, so the empty input fails. Looks like a harness bug; the fix is to expect no fragment for an empty digest. Not yet reproduced locally.
+- Red Nightly deps since 2026-12-03: `ecdsa` 0.17.0 was yanked and 0.17.1 (published 2026-12-09) sat inside the 14-day cooldown, so `cargo update` failed. A local dry run on 2026-12-24 resolves, so it should recover by itself. The gap behind it: `cargo update` runs before `bump_deps.py cooldown`, so one unresolvable crate also blocks every security fix (it held back `serde_json` from 2026-12-07).

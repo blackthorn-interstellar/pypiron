@@ -253,7 +253,7 @@ def test_mirror_requires_admin_credential(disk_server, tmp_path):
         username=server["uploader_user"],
         password=server["uploader_password"],
         fields=mirror_fields,
-        expect_status=401,
+        expect_status=403,
     )
     # No artifact, no claim leaked through.
     assert not (server["data_dir"] / "packages" / PACKAGE).exists()

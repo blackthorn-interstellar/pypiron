@@ -96,6 +96,8 @@ pub struct PageContext {
     pub delivery: &'static str,
     /// Whether a read credential is configured (reads are gated).
     pub reads_authenticated: bool,
+    /// Whether writes are fenced due to a runtime bucket topology mismatch.
+    pub writes_fenced: bool,
     /// Seconds since process start, for the homepage uptime readout.
     pub uptime_secs: u64,
 }
@@ -427,6 +429,11 @@ aria-label=\"Search packages\" autocomplete=\"off\" autofocus>\
 /// these are deployment facts, not traffic stats. The `data-tip` strings are
 /// static (no request data), so they go straight into the attribute.
 fn server_status(ctx: &PageContext) -> String {
+    let fenced = if ctx.writes_fenced {
+        "<p class=\"hint\"><strong>Writes are fenced</strong> due to a bucket topology mismatch; reads continue normally.</p>"
+    } else {
+        ""
+    };
     format!(
         "<section class=\"cfg\"><h2 class=\"section-label\">Configuration</h2>\
 <div class=\"status\">\
@@ -434,7 +441,7 @@ fn server_status(ctx: &PageContext) -> String {
 <span class=\"tip\" data-tip=\"How package files reach clients: stream the bytes through this node, redirect to object storage, or auto (per client).\">delivery <b>{delivery}</b></span>\
 <span class=\"tip\" data-tip=\"Whether downloading packages requires a credential. public: open to anyone. authenticated: a read credential is required.\">reads <b>{reads}</b></span>\
 <span class=\"tip\" data-tip=\"Time since this server process started.\">uptime <b>{uptime}</b></span>\
-</div></section>",
+</div>{fenced}</section>",
         proxy = if ctx.proxy_enabled { "on" } else { "off" },
         delivery = encode_text(ctx.delivery),
         reads = if ctx.reads_authenticated {
@@ -1455,6 +1462,7 @@ mod tests {
             proxy_enabled: true,
             delivery: "stream",
             reads_authenticated: false,
+            writes_fenced: false,
             uptime_secs: 3661, // 1h 1m 1s
         }
     }

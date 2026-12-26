@@ -226,8 +226,9 @@ fn parse_tags(tags: &str) -> Result<Vec<(&str, &str)>, String> {
 }
 
 fn tag(headers: &HeaderMap, key: &str) -> Option<String> {
-    let tags = client_tags(headers)?;
-    let found = parse_tags(&tags).ok()?.into_iter().find(|(k, _)| *k == key);
+    let (user, _) = basic_credentials(headers)?;
+    let (_, tags) = user.split_once('+')?;
+    let found = parse_tags(tags).ok()?.into_iter().find(|(k, _)| *k == key);
     found.map(|(_, v)| v.to_string())
 }
 
@@ -334,6 +335,9 @@ impl FailWindow {
 pub struct LoginThrottle {
     cooldown_ms: u64,
     table: Arc<Mutex<ThrottleTable>>,
+    /// Mirrors `table.map.len()` so valid requests on an empty table skip the
+    /// mutex and clock read completely.
+    tracked: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-process key for credential fingerprints, so a guesser can't pick
     /// two credentials that share a slot.
     fp_key: RandomState,
@@ -378,6 +382,7 @@ impl LoginThrottle {
         Self {
             cooldown_ms: cooldown.as_millis().min(u64::MAX as u128) as u64,
             table: Arc::default(),
+            tracked: Arc::default(),
             fp_key: RandomState::new(),
         }
     }
@@ -401,6 +406,16 @@ impl LoginThrottle {
     /// `Retry-After` seconds (rounded up, never 0). `guess` is the fingerprint
     /// of a credential that authenticates as nobody; None for a valid one.
     pub(crate) fn admit(&self, ip: IpAddr, guess: Option<u64>) -> Result<LoginAttempt, u64> {
+        // Fast path: a valid credential when no addresses are tracked cannot
+        // be locked out or decay any entry, so skip the mutex and clock read.
+        if guess.is_none() && self.tracked.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(LoginAttempt {
+                throttle: self.clone(),
+                key: (ip, 32),
+                guess: None,
+                failed: false,
+            });
+        }
         let key = self.admit_at(ip, guess, clock::now_epoch_millis())?;
         Ok(LoginAttempt {
             throttle: self.clone(),
@@ -436,6 +451,8 @@ impl LoginThrottle {
                 map.retain(|_, w| {
                     w.live(now_ms) || (!full && now_ms.saturating_sub(w.last_ms) < cooldown)
                 });
+                self.tracked
+                    .store(map.len(), std::sync::atomic::Ordering::Relaxed);
             }
             let key = match map.len() * 4 / LOGIN_THROTTLE_CAP {
                 0 | 1 => keys[0],
@@ -451,6 +468,8 @@ impl LoginThrottle {
                     failed: false,
                 };
                 map.insert(key, w);
+                self.tracked
+                    .store(map.len(), std::sync::atomic::Ordering::Relaxed);
             }
             return Ok(key);
         };
@@ -488,6 +507,8 @@ impl LoginThrottle {
             // to empty instead of holding every address that ever fumbled.
             None if decayed && !w.live(now_ms) => {
                 map.remove(&key);
+                self.tracked
+                    .store(map.len(), std::sync::atomic::Ordering::Relaxed);
             }
             None => {}
         }

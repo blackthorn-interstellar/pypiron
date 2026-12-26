@@ -107,7 +107,7 @@ const GZIP_MIN_BYTES: usize = 1024;
 /// small box is a visible fraction of the whole runtime. Ordinary package
 /// indexes are kilobytes and stay inline — a hop to another thread would cost
 /// more than the work.
-const GZIP_OFFLOAD_MIN_BYTES: usize = 1024 * 1024;
+pub(crate) const GZIP_OFFLOAD_MIN_BYTES: usize = 1024 * 1024;
 /// Keep the variant only if it actually pays: ≤90% of the original.
 const GZIP_KEEP_RATIO_PCT: usize = 90;
 
@@ -150,6 +150,18 @@ pub fn build_variants(bytes: Vec<u8>) -> (Variant, Option<Variant>) {
     (identity, gzip)
 }
 
+/// Like [`build_variants`], offloading hashing and gzip compression to the
+/// blocking pool when the body is at or above [`GZIP_OFFLOAD_MIN_BYTES`].
+pub(crate) async fn build_variants_offloaded(bytes: Vec<u8>) -> Result<(Variant, Option<Variant>)> {
+    if bytes.len() >= GZIP_OFFLOAD_MIN_BYTES {
+        tokio::task::spawn_blocking(move || build_variants(bytes))
+            .await
+            .context("compressing an index body")
+    } else {
+        Ok(build_variants(bytes))
+    }
+}
+
 /// Build a `Present` entry from freshly fetched `bytes`, reusing the stale
 /// entry's representations when the content is unchanged. Hashing the fetched
 /// bytes is unavoidable — it *is* the ETag — but a match means the identity
@@ -184,6 +196,12 @@ struct Entry {
     fetched: Instant,
 }
 
+/// In-flight fill marker shared by the leader and any cold-miss waiters.
+#[derive(Default)]
+struct Inflight {
+    notify: tokio::sync::Notify,
+}
+
 #[derive(Default)]
 struct Entries {
     map: HashMap<String, Entry>,
@@ -203,13 +221,13 @@ struct Entries {
     /// Fill tokens for keys with a storage load in flight, bounded by live
     /// request concurrency. A TTL-lapsed entry is refilled by the one task that
     /// minted its token while every other reader is served the stale entry;
-    /// cold readers share a token and each load. Only a fill whose token is
-    /// still current may insert, and [`IndexCache::invalidate`] removes the
-    /// token with the entry — so a fill that read storage before the drop can
-    /// never put the dropped bytes back. [`RefillGuard`] releases the token when
-    /// its last fill ends without inserting. Mirrors
-    /// [`crate::project_cache::ProjectCache`].
-    refilling: HashMap<String, Arc<()>>,
+    /// cold readers wait on the leader's [`Inflight::notify`] instead of
+    /// issuing duplicate storage loads. Only a fill whose token is still
+    /// current may insert, and [`IndexCache::invalidate`] removes the token
+    /// with the entry — so a fill that read storage before the drop can never
+    /// put the dropped bytes back. [`RefillGuard`] removes the token and wakes
+    /// waiters when the leader finishes without inserting.
+    refilling: HashMap<String, Arc<Inflight>>,
 }
 
 impl Entries {
@@ -220,7 +238,9 @@ impl Entries {
         if generation > self.generation {
             self.map.clear();
             self.body_bytes = 0;
-            self.refilling.clear();
+            for (_, inflight) in self.refilling.drain() {
+                inflight.notify.notify_waiters();
+            }
             self.generation = generation;
         }
     }
@@ -327,48 +347,72 @@ impl IndexCache {
             /// Answer from RAM — a fresh hit, or a stale entry served while
             /// another task already refills it.
             Serve(Option<(Variant, Option<Variant>)>),
+            /// Cold miss while a leader is already loading this key.
+            Wait(Arc<Inflight>),
             /// Load from storage. `stale` is the entry to reuse-compare against
             /// (present only for a refill); `token` is this fill's permission
             /// to insert, which an invalidation revokes.
             Load {
                 stale: Option<Cached>,
-                token: Arc<()>,
+                token: Arc<Inflight>,
             },
         }
 
-        let next = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.reconcile_generation(generation);
-            if generation < entries.generation {
-                // Obsolete bucket generation: bypass the cache without touching
-                // the newer generation's entries or refilling tokens.
-                None
-            } else {
-                Some(
-                    match entries
-                        .map
-                        .get(key)
-                        .map(|e| (e.cached.clone(), e.fetched.elapsed() < self.ttl))
-                    {
-                        // Fresh: serve it.
-                        Some((cached, true)) => Next::Serve(cached.into_pair()),
-                        // Expired, someone else already refilling: serve the stale copy.
-                        Some((cached, false)) if entries.refilling.contains_key(key) => {
-                            Next::Serve(cached.into_pair())
-                        }
-                        // Expired with no refill in flight, or a cold miss: load under
-                        // the key's fill token (cold readers share one — nothing stale
-                        // to serve them meanwhile).
-                        state => Next::Load {
-                            stale: state.map(|(cached, _)| cached),
-                            token: entries
-                                .refilling
-                                .entry(key.to_string())
-                                .or_default()
-                                .clone(),
+        let next = loop {
+            let decision = {
+                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.reconcile_generation(generation);
+                if generation < entries.generation {
+                    // Obsolete bucket generation: bypass the cache without touching
+                    // the newer generation's entries or refilling tokens.
+                    None
+                } else {
+                    Some(
+                        match entries
+                            .map
+                            .get(key)
+                            .map(|e| (e.cached.clone(), e.fetched.elapsed() < self.ttl))
+                        {
+                            // Fresh: serve it.
+                            Some((cached, true)) => Next::Serve(cached.into_pair()),
+                            // Expired, someone else already refilling: serve the stale copy.
+                            Some((cached, false)) if entries.refilling.contains_key(key) => {
+                                Next::Serve(cached.into_pair())
+                            }
+                            // Cold miss with a leader already loading: coalesce behind it.
+                            None if entries.refilling.contains_key(key) => {
+                                Next::Wait(entries.refilling[key].clone())
+                            }
+                            // Expired with no refill in flight, or first cold miss: lead the load.
+                            state => {
+                                let token = Arc::new(Inflight::default());
+                                entries.refilling.insert(key.to_string(), token.clone());
+                                Next::Load {
+                                    stale: state.map(|(cached, _)| cached),
+                                    token,
+                                }
+                            }
                         },
-                    },
-                )
+                    )
+                }
+            };
+            match decision {
+                Some(Next::Wait(inflight)) => {
+                    let notified = inflight.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_inflight = {
+                        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                        entries
+                            .refilling
+                            .get(key)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &inflight))
+                    };
+                    if still_inflight {
+                        notified.await;
+                    }
+                }
+                other => break other,
             }
         };
 
@@ -391,6 +435,7 @@ impl IndexCache {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(pair);
             }
+            Some(Next::Wait(_)) => unreachable!("wait handled in loop above"),
             // Release the fill token however this returns — success, storage
             // error, or unwind — so a failed load never strands the key as
             // forever refilling (which would pin every later read to the stale
@@ -441,9 +486,7 @@ impl IndexCache {
             })
         {
             entries.refilling.remove(key);
-            // Disarm before releasing the lock so RefillGuard::drop avoids a
-            // redundant mutex re-acquisition on the hot insert path.
-            guard.token = None;
+            let done = guard.token.take();
             entries.insert(
                 key.to_string(),
                 Entry {
@@ -452,11 +495,18 @@ impl IndexCache {
                 },
             );
             entries.enforce_cap(self.max_bytes, self.ttl);
+            drop(entries);
+            if let Some(inflight) = done {
+                inflight.notify.notify_waiters();
+            }
         } else {
             // Token was already revoked or superseded by a newer generation.
-            guard.token = None;
+            let done = guard.token.take();
+            drop(entries);
+            if let Some(inflight) = done {
+                inflight.notify.notify_waiters();
+            }
         }
-        drop(entries);
         Ok(cached.into_pair())
     }
 
@@ -466,20 +516,23 @@ impl IndexCache {
     /// keeps serving the old bytes. A fill already in flight loses its token
     /// here, so the bytes it read before this drop cannot be cached after it.
     pub fn invalidate(&self, key: &str) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.remove(key);
-        entries.refilling.remove(key);
+        let removed = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.remove(key);
+            entries.refilling.remove(key)
+        };
+        if let Some(inflight) = removed {
+            inflight.notify.notify_waiters();
+        }
     }
 }
 
 /// Releases a fill token on drop — on success, on a storage error, or on an
-/// unwind — so a key is never left looking like it is being refilled. The last
-/// fill holding a still-current token removes it from the map; a token the
-/// insert or an invalidation already removed is just dropped.
+/// unwind — and wakes any cold-miss waiters so no key is ever stranded.
 struct RefillGuard<'a> {
     entries: &'a Mutex<Entries>,
     key: &'a str,
-    token: Option<Arc<()>>,
+    token: Option<Arc<Inflight>>,
 }
 
 impl Drop for RefillGuard<'_> {
@@ -491,13 +544,12 @@ impl Drop for RefillGuard<'_> {
         if entries
             .refilling
             .get(self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, &token) && Arc::strong_count(current) == 2)
+            .is_some_and(|current| Arc::ptr_eq(current, &token))
         {
             entries.refilling.remove(self.key);
         }
-        // Release under the lock so simultaneous aborts cannot both count the
-        // other's token and leave one with no fill behind it.
-        drop(token);
+        drop(entries);
+        token.notify.notify_waiters();
     }
 }
 
@@ -520,12 +572,6 @@ const PRESIGN_CACHE_MAX_ENTRIES: usize = 65_536;
 /// and far below what would threaten the process, so it only ever fires on
 /// entries built to be big.
 const PRESIGN_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-/// Bytes one presign entry charges against the ceiling: its key, its URL, and
-/// the same fixed per-entry overhead the index cache charges for the map slot.
-fn presign_weight(key: &str, url: &str) -> usize {
-    ENTRY_OVERHEAD_BYTES + key.len() + url.len()
-}
 
 /// How long the single-bucket read path may reuse one artifact's delete/freeze
 /// marker verdict (see `serve::single_bucket_file_visible`).
@@ -551,28 +597,46 @@ const FENCE_CACHE_MAX_ENTRIES: usize = 65_536;
 /// only ever fires on keys built to be big.
 const FENCE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// Bytes one fence verdict charges against the ceiling: its key plus the same
-/// fixed per-entry overhead the other caches charge for the map slot. The
-/// value is a `bool`, so the key is the only variable part.
-fn fence_weight(key: &str) -> usize {
-    ENTRY_OVERHEAD_BYTES + key.len()
+/// Byte weight charged by one entry of a [`BoundedGenMap`].
+trait GenMapValue {
+    fn value_weight(&self) -> usize;
 }
 
-/// Remembered "is this artifact key fenced?" answers, keyed by artifact key.
-#[derive(Default)]
-struct FenceEntries {
-    /// `true` = no delete/freeze marker was present when checked.
-    map: HashMap<String, (bool, Instant)>,
-    /// What the retained keys weigh, maintained per mutation the way
-    /// [`Entries::body_bytes`] is, so enforcing the ceiling never walks the map.
+impl GenMapValue for bool {
+    fn value_weight(&self) -> usize {
+        0
+    }
+}
+
+impl GenMapValue for Arc<str> {
+    fn value_weight(&self) -> usize {
+        self.len()
+    }
+}
+
+fn entry_weight<V: GenMapValue>(key: &str, value: &V) -> usize {
+    ENTRY_OVERHEAD_BYTES + key.len() + value.value_weight()
+}
+
+/// Generation-scoped, byte-and-count-bounded TTL map backing both fence
+/// verdicts and cached presigned URLs.
+struct BoundedGenMap<V> {
+    map: HashMap<String, (V, Instant)>,
     weight: usize,
-    /// Selection generation these verdicts were read under (design §3); see
-    /// [`Entries::generation`]. A switch clears them so one bucket's markers
-    /// never speak for another's.
     generation: u64,
 }
 
-impl FenceEntries {
+impl<V> Default for BoundedGenMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            weight: 0,
+            generation: 0,
+        }
+    }
+}
+
+impl<V: GenMapValue> BoundedGenMap<V> {
     fn reconcile_generation(&mut self, generation: u64) {
         if generation > self.generation {
             self.map.clear();
@@ -581,90 +645,29 @@ impl FenceEntries {
         }
     }
 
-    fn insert(&mut self, key: &str, visible: bool) {
-        if self.map.contains_key(key) {
-            self.weight -= fence_weight(key);
-        }
-        self.weight += fence_weight(key);
-        self.map.insert(key.to_string(), (visible, Instant::now()));
-    }
-
-    fn remove(&mut self, key: &str) {
-        if self.map.remove(key).is_some() {
-            self.weight -= fence_weight(key);
-        }
-    }
-
-    /// Both ceilings, enforced the way [`PresignEntries::enforce_caps`] does:
-    /// drop expired entries, and clear outright if the live set alone still
-    /// exceeds either bound. Refilling costs three HEADs, not a rebuild.
-    fn enforce_caps(&mut self, max_entries: usize, max_bytes: usize, ttl: Duration) {
-        if self.map.len() <= max_entries && self.weight <= max_bytes {
-            return;
-        }
-        let mut freed = 0usize;
-        self.map.retain(|key, (_, checked)| {
-            let keep = checked.elapsed() < ttl;
-            if !keep {
-                freed += fence_weight(key);
-            }
-            keep
-        });
-        self.weight -= freed;
-        if self.map.len() > max_entries || self.weight > max_bytes {
-            self.map.clear();
-            self.weight = 0;
-        }
-    }
-}
-
-#[derive(Default)]
-struct PresignEntries {
-    map: HashMap<String, (Arc<str>, Instant)>,
-    /// What the retained keys and URLs weigh, maintained per mutation the way
-    /// [`Entries::body_bytes`] is, so enforcing the ceiling never walks the map.
-    weight: usize,
-    /// Selection generation these URLs were signed against (design §3); see
-    /// [`Entries::generation`]. A switch clears them so a URL into the old
-    /// bucket is never handed out for the new one.
-    generation: u64,
-}
-
-impl PresignEntries {
-    fn reconcile_generation(&mut self, generation: u64) {
-        if generation > self.generation {
-            self.map.clear();
-            self.weight = 0;
-            self.generation = generation;
-        }
-    }
-
-    fn insert(&mut self, key: &str, url: Arc<str>) {
+    fn insert(&mut self, key: &str, value: V) {
         if let Some((old, _)) = self.map.get(key) {
-            self.weight -= presign_weight(key, old);
+            self.weight -= entry_weight(key, old);
         }
-        self.weight += presign_weight(key, &url);
-        self.map.insert(key.to_string(), (url, Instant::now()));
+        self.weight += entry_weight(key, &value);
+        self.map.insert(key.to_string(), (value, Instant::now()));
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some((url, _)) = self.map.remove(key) {
-            self.weight -= presign_weight(key, &url);
+        if let Some((value, _)) = self.map.remove(key) {
+            self.weight -= entry_weight(key, &value);
         }
     }
 
-    /// Enforce both ceilings the way the index cache enforces its one: drop
-    /// expired entries first, and if the live set alone still exceeds either
-    /// bound, clear outright. Re-signing is local HMAC math, not a storage trip.
     fn enforce_caps(&mut self, max_entries: usize, max_bytes: usize, ttl: Duration) {
         if self.map.len() <= max_entries && self.weight <= max_bytes {
             return;
         }
         let mut freed = 0usize;
-        self.map.retain(|key, (url, signed)| {
-            let keep = signed.elapsed() < ttl;
+        self.map.retain(|key, (value, at)| {
+            let keep = at.elapsed() < ttl;
             if !keep {
-                freed += presign_weight(key, url);
+                freed += entry_weight(key, value);
             }
             keep
         });
@@ -682,9 +685,9 @@ impl PresignEntries {
 /// a delete of that key on this node, and a bucket-selection switch.
 pub struct ArtifactServeCache {
     ttl: Duration,
-    entries: Mutex<PresignEntries>,
+    entries: Mutex<BoundedGenMap<Arc<str>>>,
     fence_ttl: Duration,
-    fences: Mutex<FenceEntries>,
+    fences: Mutex<BoundedGenMap<bool>>,
 }
 
 impl ArtifactServeCache {
@@ -695,9 +698,9 @@ impl ArtifactServeCache {
     pub fn with_ttls(ttl: Duration, fence_ttl: Duration) -> Self {
         Self {
             ttl,
-            entries: Mutex::new(PresignEntries::default()),
+            entries: Mutex::new(BoundedGenMap::default()),
             fence_ttl,
-            fences: Mutex::new(FenceEntries::default()),
+            fences: Mutex::new(BoundedGenMap::default()),
         }
     }
 
@@ -998,11 +1001,11 @@ mod tests {
 
     #[test]
     fn fence_weight_tracks_inserts_replacements_and_removals() {
-        let mut entries = FenceEntries::default();
+        let mut entries: BoundedGenMap<bool> = BoundedGenMap::default();
         assert_eq!(entries.weight, 0);
 
         entries.insert("packages/p/a.whl", true);
-        let one = fence_weight("packages/p/a.whl");
+        let one = entry_weight("packages/p/a.whl", &true);
         assert_eq!(entries.weight, one);
 
         // Re-checking the same key replaces rather than accumulates.
@@ -1010,10 +1013,13 @@ mod tests {
         assert_eq!(entries.weight, one);
 
         entries.insert("packages/p/b.whl", true);
-        assert_eq!(entries.weight, one + fence_weight("packages/p/b.whl"));
+        assert_eq!(
+            entries.weight,
+            one + entry_weight("packages/p/b.whl", &true)
+        );
 
         entries.remove("packages/p/a.whl");
-        assert_eq!(entries.weight, fence_weight("packages/p/b.whl"));
+        assert_eq!(entries.weight, entry_weight("packages/p/b.whl", &true));
         entries.remove("packages/p/b.whl");
         assert_eq!(entries.weight, 0);
         // Removing a key that was never there must not underflow the counter.
@@ -1024,7 +1030,7 @@ mod tests {
     #[test]
     fn fence_cache_stays_bounded_under_a_flood_of_distinct_keys() {
         // Live entries past the ceiling: the cache clears rather than grows.
-        let mut entries = FenceEntries::default();
+        let mut entries: BoundedGenMap<bool> = BoundedGenMap::default();
         for i in 0..64 {
             entries.insert(&format!("packages/p{i}/a.whl"), true);
         }
@@ -1035,21 +1041,20 @@ mod tests {
 
     #[test]
     fn presign_weight_tracks_inserts_replacements_and_removals() {
-        let mut entries = PresignEntries::default();
+        let mut entries: BoundedGenMap<Arc<str>> = BoundedGenMap::default();
         assert_eq!(entries.weight, 0);
 
-        entries.insert("packages/p/a.whl", "https://signed.example/1".into());
-        let one = presign_weight("packages/p/a.whl", "https://signed.example/1");
+        let url1: Arc<str> = "https://signed.example/1".into();
+        entries.insert("packages/p/a.whl", url1.clone());
+        let one = entry_weight("packages/p/a.whl", &url1);
         assert_eq!(entries.weight, one);
 
         // Re-signing the same key replaces rather than accumulates.
-        entries.insert(
-            "packages/p/a.whl",
-            "https://signed.example/much-longer".into(),
-        );
+        let url2: Arc<str> = "https://signed.example/much-longer".into();
+        entries.insert("packages/p/a.whl", url2.clone());
         assert_eq!(
             entries.weight,
-            presign_weight("packages/p/a.whl", "https://signed.example/much-longer"),
+            entry_weight("packages/p/a.whl", &url2),
             "a replaced entry must not leave its old weight behind"
         );
 
@@ -1059,7 +1064,7 @@ mod tests {
 
     #[test]
     fn presign_byte_ceiling_evicts_where_the_entry_cap_would_not() {
-        let mut entries = PresignEntries::default();
+        let mut entries: BoundedGenMap<Arc<str>> = BoundedGenMap::default();
         // Ten entries, each carrying a kilobyte of caller-chosen URL.
         let url: Arc<str> = "u".repeat(1024).into();
         for i in 0..10 {
@@ -1090,10 +1095,11 @@ mod tests {
 
     #[tokio::test]
     async fn presign_expired_entries_are_dropped_before_the_cache_is_cleared() {
-        let mut entries = PresignEntries::default();
+        let mut entries: BoundedGenMap<Arc<str>> = BoundedGenMap::default();
         entries.insert("packages/p/stale.whl", "u".repeat(4096).as_str().into());
         tokio::time::sleep(Duration::from_millis(20)).await;
-        entries.insert("packages/p/live.whl", "https://signed.example/1".into());
+        let live: Arc<str> = "https://signed.example/1".into();
+        entries.insert("packages/p/live.whl", live.clone());
 
         // Over the byte budget, but pruning the expired entry is enough.
         entries.enforce_caps(1_000, 2 * 1024, Duration::from_millis(10));
@@ -1104,7 +1110,7 @@ mod tests {
         );
         assert_eq!(
             entries.weight,
-            presign_weight("packages/p/live.whl", "https://signed.example/1"),
+            entry_weight("packages/p/live.whl", &live),
             "the freed weight is subtracted, not estimated"
         );
     }
@@ -1526,5 +1532,130 @@ mod tests {
         assert_eq!(serve.fence_verdict("k", 0), None);
         assert_eq!(serve.fresh("k", 1).as_deref(), Some("https://gen1"));
         assert_eq!(serve.fence_verdict("k", 1), Some(true));
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_misses_issue_one_storage_get() {
+        struct GatedStorage {
+            inner: InMemStorage,
+            entered: tokio::sync::Notify,
+            entered_once: std::sync::atomic::AtomicBool,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Storage for GatedStorage {
+            async fn head_exists(&self, key: &str) -> Result<bool> {
+                self.inner.head_exists(key).await
+            }
+            async fn serve_artifact(
+                &self,
+                key: &str,
+                range: Option<&str>,
+            ) -> Result<axum::response::Response<axum::body::Body>> {
+                self.inner.serve_artifact(key, range).await
+            }
+            async fn presign_get(&self, key: &str, expires: Duration) -> Result<Option<String>> {
+                self.inner.presign_get(key, expires).await
+            }
+            async fn put_bytes(
+                &self,
+                key: &str,
+                bytes: Vec<u8>,
+                content_type: Option<&str>,
+            ) -> Result<()> {
+                self.inner.put_bytes(key, bytes, content_type).await
+            }
+            async fn put_if_absent(
+                &self,
+                key: &str,
+                bytes: Vec<u8>,
+                content_type: Option<&str>,
+            ) -> Result<Option<String>> {
+                self.inner.put_if_absent(key, bytes, content_type).await
+            }
+            async fn put_file_if_absent(
+                &self,
+                key: &str,
+                path: &std::path::Path,
+                content_type: Option<&str>,
+            ) -> Result<bool> {
+                self.inner.put_file_if_absent(key, path, content_type).await
+            }
+            async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
+                let first = !self
+                    .entered_once
+                    .swap(true, std::sync::atomic::Ordering::SeqCst);
+                if first {
+                    let released = self.release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
+                    self.entered.notify_one();
+                    released.await;
+                }
+                self.inner.get_bytes(key).await
+            }
+            async fn list_dir_entries(
+                &self,
+                dir_prefix: &str,
+            ) -> Result<Vec<crate::storage::FileEntry>> {
+                self.inner.list_dir_entries(dir_prefix).await
+            }
+            async fn delete_keys(&self, keys: &[String]) -> Result<()> {
+                self.inner.delete_keys(keys).await
+            }
+            async fn list_all(&self, prefix: &str) -> Result<Vec<crate::storage::ObjectMeta>> {
+                self.inner.list_all(prefix).await
+            }
+            async fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
+                self.inner.get_with_etag(key).await
+            }
+            async fn head_etag(&self, key: &str) -> Result<Option<String>> {
+                self.inner.head_etag(key).await
+            }
+            async fn put_if_match(
+                &self,
+                key: &str,
+                etag: &str,
+                bytes: Vec<u8>,
+            ) -> Result<Option<String>> {
+                self.inner.put_if_match(key, etag, bytes).await
+            }
+        }
+
+        let inner = InMemStorage::default();
+        inner.insert("simple/cold/index.json", b"hello".to_vec());
+        let storage = Arc::new(GatedStorage {
+            inner,
+            entered: tokio::sync::Notify::new(),
+            entered_once: std::sync::atomic::AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let cache = Arc::new(IndexCache::new(Duration::from_secs(60)));
+
+        let entered = storage.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let s = storage.clone();
+            let c = cache.clone();
+            tasks.push(tokio::spawn(async move {
+                c.get(s.as_ref(), "simple/cold/index.json", 0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .body
+            }));
+        }
+        entered.await;
+        tokio::task::yield_now().await;
+        storage.release.notify_waiters();
+        for task in tasks {
+            assert_eq!(task.await.unwrap().as_ref(), b"hello");
+        }
+        assert_eq!(storage.inner.get_count(), 1);
     }
 }

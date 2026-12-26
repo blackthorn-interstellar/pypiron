@@ -320,8 +320,10 @@ ENDPOINTS: list = [
         # it already matches) — the retry for a status write whose publish failed.
         # +2 reads, +1 write: the tick's used-by refresh reads the requires shard and
         # the new release's .metadata, then records it.
-        cold_ops={"read": 16, "write": 12, "list": 2, "delete": 1},
-        warm_ops={"read": 16, "write": 12, "list": 2, "delete": 1},
+        # -1 read: single-HEAD artifact verification reuses stored_head for the
+        # checksum check instead of issuing a second HEAD.
+        cold_ops={"read": 15, "write": 12, "list": 2, "delete": 1},
+        warm_ops={"read": 15, "write": 12, "list": 2, "delete": 1},
         bytes_range=(0, 100),
     ),
     _e(
@@ -413,11 +415,12 @@ ENDPOINTS: list = [
         # +1 read: the worker's re-derive when it drains this write's marker
         # confirms the set (a GET, no write) — the retry had the publish failed.
         # +1 read: the tick's used-by refresh reads the requires shard.
-        # +2 reads: the status is an epoch event with one bucket too (the origin
-        # claim that tags it, and the CAS read of the current event). +1 list:
-        # the response notes a name that holds no files.
-        cold_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
-        warm_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
+        # +1 read: the status is an epoch event with one bucket too (the CAS read
+        # of the current event); direct operator calls stamp Origin::Private
+        # without reading `.origin`. +1 list: the response notes a name that
+        # holds no files.
+        cold_ops={"read": 8, "write": 6, "list": 3, "delete": 1},
+        warm_ops={"read": 8, "write": 6, "list": 3, "delete": 1},
         bytes_range=(0, 100),
     ),
     _e(
@@ -435,10 +438,10 @@ ENDPOINTS: list = [
         # change again, so the same read/write pair and, for the same reason, no
         # etag-adopting LIST. +1 read for the worker's confirming re-derive.
         # +1 read: the tick's used-by refresh reads the requires shard.
-        # The same +2 reads and +1 list as project-status-set, and the clear is
+        # The same +1 read and +1 list as project-status-set, and the clear is
         # a write of an `active` event, no longer a delete of the marker.
-        cold_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
-        warm_ops={"read": 9, "write": 6, "list": 3, "delete": 1},
+        cold_ops={"read": 8, "write": 6, "list": 3, "delete": 1},
+        warm_ops={"read": 8, "write": 6, "list": 3, "delete": 1},
         bytes_range=(0, 100),
     ),
     _e(

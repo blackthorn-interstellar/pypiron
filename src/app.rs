@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request, State},
@@ -91,8 +91,28 @@ async fn run_rebuild_index(
     malware_block: bool,
     intent_grace: time::Duration,
 ) -> Result<()> {
-    let storage = args.storage.build_for_write().await?;
-    let denylist = worker::enforced_denylist(storage.as_ref(), &fallback).await?;
+    let storages = args.storage.build_all_for_write().await?;
+    let names = args.storage.bucket_names();
+    let multi = storages.len() > 1;
+    for (i, storage) in storages.into_iter().enumerate() {
+        let bucket_name = names.get(i).map(String::as_str).unwrap_or("?");
+        if multi {
+            info!(bucket = %bucket_name, "rebuild-index: rebuilding bucket");
+        }
+        rebuild_one_bucket(storage, &fallback, malware_block, intent_grace)
+            .await
+            .with_context(|| format!("rebuilding bucket {bucket_name}"))?;
+    }
+    Ok(())
+}
+
+async fn rebuild_one_bucket(
+    storage: Arc<dyn Storage>,
+    fallback: &denylist::Denylist,
+    malware_block: bool,
+    intent_grace: time::Duration,
+) -> Result<()> {
+    let denylist = worker::enforced_denylist(storage.as_ref(), fallback).await?;
     let advisories = if malware_block {
         Some(advisories::load_for_maintenance(storage.as_ref()).await?)
     } else {
@@ -404,6 +424,15 @@ pub struct ProjectsPageCacheState {
 
 type ProjectsPageCache = Arc<std::sync::Mutex<ProjectsPageCacheState>>;
 
+/// Coalesced queue for tick-driven `used_by::refresh` updates so a slow corpus
+/// audit cannot pile up unbounded detached tasks.
+#[derive(Default)]
+pub(crate) struct UsedByQueue {
+    pub pending: std::collections::HashMap<String, Option<String>>,
+    pub running: bool,
+    pub generation: u64,
+}
+
 /// Default in-RAM artifact-write budget, in units of the 64 MiB single-PUT
 /// ceiling (see [`AppState::artifact_write_semaphore`]): four × 64 MiB is a
 /// ~256 MiB worst case — headroom for a small node, room to raise on a big one.
@@ -552,6 +581,8 @@ pub struct AppState {
     /// incremental updates vs the audit's corpus sweep). Per-`AppState` rather
     /// than process-global so simulated/restarted nodes never share a lock.
     pub(crate) used_by_refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Coalesces tick-driven `used_by::refresh` updates into one worker task.
+    pub(crate) used_by_pending: Arc<std::sync::Mutex<UsedByQueue>>,
     /// Wakes the worker immediately after a write drops a dirty marker.
     pub worker_nudge: Arc<tokio::sync::Notify>,
     /// Hand-rolled Prometheus counters served at /metrics.
@@ -847,6 +878,7 @@ impl AppState {
             global_names: Arc::new(tokio::sync::Mutex::new(None)),
             inventory: Arc::new(tokio::sync::Mutex::new(worker::InventoryMap::default())),
             used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
+            used_by_pending: Arc::new(std::sync::Mutex::new(UsedByQueue::default())),
             worker_nudge: Arc::new(tokio::sync::Notify::new()),
             metrics: Arc::new(metrics::Metrics::new()),
             counters: Arc::new(counters::Counters::disabled()),
@@ -924,13 +956,51 @@ impl AppState {
         token::verify(key, &pass, now).filter(|c| !c.anon || self.read_credential().is_none())
     }
 
+    /// Formatted attribution tags for logs, merging Basic-auth `+tags` with
+    /// verified install-token claims (`repo`, `commit`, `user`). Basic-auth
+    /// tags take precedence for any key present in both.
+    pub(crate) fn request_tags(&self, headers: &HeaderMap) -> Option<String> {
+        let base = crate::auth::client_tags(headers);
+        let Some(claims) = self.token_claims(headers) else {
+            return base;
+        };
+        let mut parts: Vec<String> = match base {
+            Some(ref raw) => raw.split(',').map(str::to_string).collect(),
+            None => Vec::new(),
+        };
+        let has_key = |parts: &[String], key: &str| {
+            parts
+                .iter()
+                .any(|p| p.split_once('=').is_some_and(|(k, _)| k == key))
+        };
+        for (key, value) in [
+            ("repo", claims.repo.as_deref()),
+            ("commit", claims.commit.as_deref()),
+            ("user", claims.user.as_deref()),
+        ] {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                if !has_key(&parts, key) {
+                    parts.push(format!("{key}={v}"));
+                }
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(","))
+    }
+
+    /// The repo attributed to this request: username `repo=` tag, falling back
+    /// to a verified install token's `repo` claim.
+    pub(crate) fn request_repo(&self, headers: &HeaderMap) -> Option<String> {
+        crate::auth::client_repo(headers).or_else(|| {
+            self.token_claims(headers)
+                .and_then(|c| c.repo)
+                .filter(|v| !v.is_empty())
+        })
+    }
+
     /// Does the request say which repo it is for? Either a `repo=` username
     /// tag, or a valid install token minted with one.
     fn names_repo(&self, headers: &HeaderMap) -> bool {
-        crate::auth::client_repo(headers).is_some()
-            || self
-                .token_claims(headers)
-                .is_some_and(|c| nonempty(c.repo.as_deref()).is_some())
+        self.request_repo(headers).is_some()
     }
 
     /// Does the request carry a `__token__` this server's key signed, expired
@@ -1442,6 +1512,34 @@ fn parse_resolution_secs(s: &str) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("'{s}': duration too large"))
 }
 
+fn validate_positive_intervals(cli: &ServeArgs) -> Result<()> {
+    let checks = [
+        ("worker-interval-secs", cli.worker_interval_secs),
+        ("reconcile-interval-secs", cli.reconcile_interval_secs),
+        ("quarantine-poll-secs", cli.quarantine_poll_secs),
+        ("repl-sweep-interval-secs", cli.repl_sweep_interval_secs),
+        ("lease-ttl-secs", cli.lease_ttl_secs),
+        (
+            "counters-flush-interval-secs",
+            cli.counters_flush_interval_secs,
+        ),
+        (
+            "counters-rollup-interval-secs",
+            cli.counters_rollup_interval_secs,
+        ),
+        (
+            "bucket-leave-failures",
+            u64::from(cli.bucket_leave_failures),
+        ),
+    ];
+    for (flag, value) in checks {
+        if value == 0 {
+            bail!("--{flag} must be at least 1 (got 0)");
+        }
+    }
+    Ok(())
+}
+
 fn validate_intent_grace_secs(seconds: u64) -> Result<()> {
     if (3..=i64::MAX as u64).contains(&seconds) {
         Ok(())
@@ -1501,6 +1599,7 @@ async fn run_serve(
     // prefix or pattern fails closed here rather than protecting nothing.
     let private = cli.private.resolve(&file)?;
     validate_intent_grace_secs(cli.intent_grace_secs)?;
+    validate_positive_intervals(&cli)?;
 
     // Load the operator's extra upstream trust roots (a corporate MITM CA) before
     // any outbound client is built — the advisory obtain, the proxy upstream, and
@@ -1935,6 +2034,7 @@ async fn run_serve(
         global_names: Arc::new(tokio::sync::Mutex::new(None)),
         inventory: Arc::new(tokio::sync::Mutex::new(worker::InventoryMap::default())),
         used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
+        used_by_pending: Arc::new(std::sync::Mutex::new(UsedByQueue::default())),
         worker_nudge: Arc::new(tokio::sync::Notify::new()),
         metrics,
         counters,
@@ -2303,9 +2403,7 @@ async fn log_requests(
     // reserves budget before it runs; admission itself never depends on
     // validity (see `LoginThrottle`).
     let login = if req.headers().contains_key(header::AUTHORIZATION) && !state.credential_free() {
-        client_ip(req.headers(), peer, state.trusted_proxy)
-            .parse()
-            .ok()
+        client_ip_addr(req.headers(), peer, state.trusted_proxy)
             .or(peer)
             .map(|ip| {
                 // A read the server answers without looking at the credential
@@ -2342,7 +2440,7 @@ async fn log_requests(
 
     // Captured before `next.run` consumes the request.
     let target = req.uri().to_string();
-    let tags = crate::auth::client_tags(req.headers());
+    let tags = state.request_tags(req.headers());
     let ua = header_str(req.headers(), header::USER_AGENT);
     let host = client_ip(req.headers(), peer, state.trusted_proxy);
     // CLF-only fields: skip the work for the structured path.
@@ -2500,7 +2598,11 @@ fn forwarded_ip(value: &str) -> Option<String> {
 /// the client's (HAProxy `option forwardfor` does), and `HeaderMap::get` returns
 /// only the first occurrence — which is then entirely client-controlled. nginx's
 /// merged single-line form is the same value either way.
-fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>, trusted_proxy: bool) -> String {
+fn client_ip_addr(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted_proxy: bool,
+) -> Option<std::net::IpAddr> {
     if trusted_proxy {
         if let Some(xff) = headers
             .get_all("x-forwarded-for")
@@ -2508,17 +2610,24 @@ fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>, trusted_proxy:
             .filter_map(|v| v.to_str().ok())
             .next_back()
         {
-            if let Some(ip) = forwarded_ip(xff.rsplit(',').next().unwrap_or("")) {
-                return ip;
+            if let Some(ip) =
+                forwarded_ip(xff.rsplit(',').next().unwrap_or("")).and_then(|s| s.parse().ok())
+            {
+                return Some(ip);
             }
         }
         if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            if let Some(ip) = forwarded_ip(real) {
-                return ip;
+            if let Some(ip) = forwarded_ip(real).and_then(|s| s.parse().ok()) {
+                return Some(ip);
             }
         }
     }
-    peer.map(|ip| ip.to_string())
+    peer
+}
+
+fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>, trusted_proxy: bool) -> String {
+    client_ip_addr(headers, peer, trusted_proxy)
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "-".to_string())
 }
 
@@ -2773,7 +2882,7 @@ async fn track_metrics(
     // made-up tag fill the capped tag set. Public reads attribute any tag.
     let repo = state
         .metrics_repo_labels
-        .then(|| crate::auth::client_repo(req.headers()))
+        .then(|| state.request_repo(req.headers()))
         .flatten()
         .filter(|_| state.is_reader(req.headers()));
     let resp = next.run(req).await;
@@ -2854,23 +2963,29 @@ pub async fn initialize_indexes(state: &AppState) -> Result<()> {
         let json = render::pep691_global_json(&empty_packages);
 
         if !html_exists {
-            storage
+            if let Err(e) = storage
                 .put_if_absent(
                     &html_key,
                     html.into_bytes(),
                     Some("text/html; charset=utf-8"),
                 )
-                .await?;
+                .await
+            {
+                warn!(error=?e, key=%html_key, "could not seed empty global index; continuing in read-only mode");
+            }
         }
 
         if !json_exists {
-            storage
+            if let Err(e) = storage
                 .put_if_absent(
                     &json_key,
                     json.into_bytes(),
                     Some("application/vnd.pypi.simple.v1+json"),
                 )
-                .await?;
+                .await
+            {
+                warn!(error=?e, key=%json_key, "could not seed empty global index; continuing in read-only mode");
+            }
         }
     }
 
@@ -2977,7 +3092,7 @@ pub(crate) fn unauthorized() -> Response<Body> {
 }
 
 pub(crate) fn not_found<E: std::fmt::Debug>(err: E) -> Response<Body> {
-    warn!(error=?err, "read miss");
+    debug!(error=?err, "read miss");
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::NOT_FOUND;
     resp
@@ -2991,7 +3106,7 @@ pub(crate) fn read_error(err: anyhow::Error) -> Response<Body> {
         return not_found(err);
     }
     tracing::error!(error=?err, "storage error on read path");
-    let mut resp = Response::new(Body::empty());
+    let mut resp = Response::new(Body::from("Storage temporarily unavailable"));
     *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     resp
 }

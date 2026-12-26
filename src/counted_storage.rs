@@ -49,6 +49,11 @@ impl Storage for CountedStorage {
         self.inner.stored_size(key).await
     }
 
+    async fn stored_head(&self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        self.count(StorageOp::Read);
+        self.inner.stored_head(key).await
+    }
+
     async fn serve_artifact(&self, key: &str, range: Option<&str>) -> Result<Response<Body>> {
         self.count(StorageOp::Read);
         self.inner.serve_artifact(key, range).await
@@ -175,5 +180,16 @@ impl Storage for CountedStorage {
         md5_hex: &str,
     ) -> Result<Option<crate::sidecar::StoreChecksum>> {
         self.inner.store_content_checksum(key, md5_hex).await
+    }
+
+    async fn store_content_checksum_with_head(
+        &self,
+        key: &str,
+        md5_hex: &str,
+        head: Option<(u64, Option<&str>)>,
+    ) -> Result<Option<crate::sidecar::StoreChecksum>> {
+        self.inner
+            .store_content_checksum_with_head(key, md5_hex, head)
+            .await
     }
 }

@@ -307,10 +307,11 @@ def test_source_credential_stays_on_the_source_origin(disk_server, pypiron_bin, 
 # ------------------------ The upstream project status -------------------------
 
 
-def _quarantine(server, package: str) -> None:
+def _quarantine(server, package: str, *, source: str | None = None) -> None:
+    suffix = f"?source={source}" if source else ""
     code, body, _ = http_request_auth(
         "POST",
-        f"{server['base_url']}/project/{package}/status",
+        f"{server['base_url']}/project/{package}/status{suffix}",
         data=b'{"status":"quarantined"}',
         username=server["admin_user"],
         password=server["admin_password"],
@@ -345,7 +346,9 @@ def _sync_against_status(pypiron_bin, server, package, wheel, status):
     exactly like this). Returns the destination's status afterwards, plus logs."""
     _mirror_one(server, wheel)
     wait_for_file_in_index(server["simple"], package, wheel.name)
-    _quarantine(server, package)
+    # Simulate a prior mirror-relayed quarantine so sync is allowed to clear it
+    # (operator-authored quarantines omit ?source=mirror and are protected).
+    _quarantine(server, package, source="mirror")
     assert _status_of(server, package)["status"] == "quarantined"
     # Sync diffs against the dest listing, which lags the marker. Wait until
     # the quarantine is visible there, or relay_status treats dest as already

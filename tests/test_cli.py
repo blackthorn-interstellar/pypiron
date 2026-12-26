@@ -383,3 +383,85 @@ def test_rebuild_index_reads_the_servers_intent_grace(pypiron_bin: Path, tmp_pat
     cp = run({"PYPIRON_INTENT_GRACE_SECS": "1"})
     assert cp.returncode != 0
     assert "--intent-grace-secs must be between 3" in cp.stderr
+
+
+def test_serve_boots_on_read_only_data_dir_without_global_index(pypiron_bin: Path, tmp_path: Path):
+    """A read-only store missing `simple/index.*` must still boot and serve 200
+    on `/simple/` (empty global index) instead of failing startup."""
+    import stat
+    import time
+
+    from .helpers import http_get, kill_process_tree, wait_http_responding
+
+    store = tmp_path / "ro-store"
+    (store / "packages").mkdir(parents=True)
+    orig_mode = store.stat().st_mode
+    store.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    port = find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            str(pypiron_bin),
+            "serve",
+            "--bind-addr",
+            f"127.0.0.1:{port}",
+            "--data-dir",
+            str(store),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYPIRON_ADVISORY_FEED": ""},
+    )
+    try:
+        wait_http_responding(f"{base_url}/health", timeout=15.0)
+        code, body, _ = http_get(f"{base_url}/simple/")
+        assert code == 200, (code, body[:200])
+        assert b"Simple index" in body
+        # Ensure it's still running cleanly
+        assert proc.poll() is None
+        time.sleep(0.05)
+    finally:
+        kill_process_tree(proc)
+        store.chmod(orig_mode)
+
+
+def test_serve_rejects_zero_intervals_but_allows_disabled_malware_probe(
+    pypiron_bin: Path, tmp_path: Path
+):
+    """Zero for a required ticker interval fails startup cleanly, while
+    `--malware-probe-secs 0` remains valid (disables the probe)."""
+    from .helpers import kill_process_tree, wait_http_responding
+
+    cp = _run(
+        pypiron_bin,
+        "serve",
+        "--bind-addr",
+        f"127.0.0.1:{find_free_port()}",
+        "--data-dir",
+        str(tmp_path / "zero"),
+        "--worker-interval-secs",
+        "0",
+    )
+    assert cp.returncode != 0, cp.stdout + cp.stderr
+    assert "worker-interval-secs" in (cp.stdout + cp.stderr)
+
+    port = find_free_port()
+    proc = subprocess.Popen(
+        [
+            str(pypiron_bin),
+            "serve",
+            "--bind-addr",
+            f"127.0.0.1:{port}",
+            "--data-dir",
+            str(tmp_path / "probe-off"),
+            "--malware-probe-secs",
+            "0",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PYPIRON_ADVISORY_FEED": ""},
+    )
+    try:
+        wait_http_responding(f"http://127.0.0.1:{port}/health", timeout=15.0)
+    finally:
+        kill_process_tree(proc)

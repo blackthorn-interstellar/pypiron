@@ -105,12 +105,12 @@ def test_a_token_cannot_exceed_its_minting_credential(disk_server_token_auth):
 
     # reader credential: reader only.
     assert _mint(server, role="reader", auth=reader)[0] == 200
-    assert _mint(server, role="uploader", auth=reader)[0] == 401
-    assert _mint(server, role="admin", auth=reader)[0] == 401
+    assert _mint(server, role="uploader", auth=reader)[0] == 403
+    assert _mint(server, role="admin", auth=reader)[0] == 403
 
     # uploader credential: uploader (and below), not admin.
     assert _mint(server, role="uploader", auth=uploader)[0] == 200
-    assert _mint(server, role="admin", auth=uploader)[0] == 401
+    assert _mint(server, role="admin", auth=uploader)[0] == 403
 
     # admin credential: anything.
     assert _mint(server, role="admin", auth=admin)[0] == 200
@@ -330,3 +330,54 @@ def test_an_anonymous_token_does_not_pass_a_read_gated_peer(
     assert code == 200, body
     credentialed = json.loads(body)["token"]
     assert http_get(index, headers=_token_header(credentialed))[0] == 200
+
+
+def test_token_request_logs_tags_and_increments_repo_metric(tmp_path_factory, pypiron_bin):
+    """A token carrying repo/commit/user logs those tags on access log lines
+    and increments `pypiron_repo_requests_total{repo=...}`."""
+    gen = _start_disk_server(
+        tmp_path_factory,
+        pypiron_bin,
+        extra_args=[
+            "--token-signing-key",
+            SIGNING_KEY.decode(),
+            "--access-log",
+            "--metrics-repo-labels",
+        ],
+    )
+    server = next(gen)
+    try:
+        body = json.dumps({"repo": "acme/widget", "commit": "deadbeef", "user": "ci-bot"}).encode()
+        code, resp, _ = _http_request(
+            f"{server['base_url']}/tokens",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                **_auth(server["uploader_user"], server["uploader_password"]),
+            },
+            data=body,
+        )
+        assert code == 200, resp
+        token = json.loads(resp)["token"]
+
+        code, _, _ = http_get(f"{server['simple']}index.json", headers=_token_header(token))
+        assert code == 200
+
+        code, metrics, _ = http_get(f"{server['base_url']}/metrics")
+        assert code == 200
+        assert b'pypiron_repo_requests_total{repo="acme/widget",route="simple"} 1' in metrics, (
+            metrics
+        )
+
+        deadline = time.time() + 5.0
+        log_text = ""
+        while time.time() < deadline:
+            log_text = server["log_path"].read_text(errors="replace")
+            if "repo=acme/widget" in log_text:
+                break
+            time.sleep(0.1)
+        assert "repo=acme/widget" in log_text, log_text
+        assert "commit=deadbeef" in log_text, log_text
+        assert "user=ci-bot" in log_text, log_text
+    finally:
+        gen.close()

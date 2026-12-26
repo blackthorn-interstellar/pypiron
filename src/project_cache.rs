@@ -90,6 +90,11 @@ impl Entry {
 }
 
 #[derive(Default)]
+pub struct Inflight {
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Default)]
 struct Entries {
     map: HashMap<String, Entry>,
     body_bytes: usize,
@@ -99,11 +104,11 @@ struct Entries {
     /// Single-bucket stays generation 0 forever — one `u64` compare that never
     /// clears. Mirrors [`crate::cache::IndexCache`].
     generation: u64,
-    /// Active render tokens, bounded by live request concurrency. Cold readers
-    /// share a token; expired entries serve stale while one reader renders.
-    /// Invalidation removes the token too, so late renders cannot restore a
-    /// dropped page. The last aborted reader releases its token on drop.
-    refilling: HashMap<String, Arc<()>>,
+    /// Active render tokens, bounded by live request concurrency. Expired
+    /// entries serve stale while one reader renders; cold readers wait on the
+    /// leader's [`Inflight::notify`] instead of starting duplicate full scans.
+    /// Invalidation removes the token and wakes waiters.
+    refilling: HashMap<String, Arc<Inflight>>,
 }
 
 impl Entries {
@@ -111,7 +116,9 @@ impl Entries {
         if generation > self.generation {
             self.map.clear();
             self.body_bytes = 0;
-            self.refilling.clear();
+            for (_, inflight) in self.refilling.drain() {
+                inflight.notify.notify_waiters();
+            }
             self.generation = generation;
         }
     }
@@ -124,8 +131,9 @@ impl Entries {
     }
 
     /// Drop every entry whose key starts with `prefix`, keeping the byte tally
-    /// exact.
-    fn remove_prefix(&mut self, prefix: &str) {
+    /// exact. Returns revoked in-flight tokens so the caller can wake waiters
+    /// outside the mutex.
+    fn remove_prefix(&mut self, prefix: &str) -> Vec<Arc<Inflight>> {
         let mut freed = 0usize;
         self.map.retain(|k, e| {
             let keep = !k.starts_with(prefix);
@@ -135,7 +143,16 @@ impl Entries {
             keep
         });
         self.body_bytes -= freed;
-        self.refilling.retain(|key, _| !key.starts_with(prefix));
+        let mut revoked = Vec::new();
+        self.refilling.retain(|key, inflight| {
+            if key.starts_with(prefix) {
+                revoked.push(inflight.clone());
+                false
+            } else {
+                true
+            }
+        });
+        revoked
     }
 
     /// Enforce the byte ceiling: drop expired entries first; if the live set
@@ -170,32 +187,34 @@ pub enum Lookup<'a> {
     /// A stale page served while another reader re-renders this key, so a burst
     /// past the TTL costs one render, not one per request.
     Stale(Bytes),
+    /// Cold miss while another reader is already rendering this key.
+    Wait(Arc<Inflight>),
     /// No page to serve: the caller must render and `put`. Carries the render
     /// token and releases it on drop, including when rendering aborts.
     MustRender(RenderClaim<'a>),
 }
 
 /// Permission to cache a render, revoked by invalidation or a bucket switch.
-/// Cold readers share a token; the first successful render fills the cache.
 pub struct RenderClaim<'a> {
     entries: &'a Mutex<Entries>,
     /// None for an already-obsolete bucket generation: render for that pinned
     /// request, but do not disturb or fill the current generation's cache.
-    claim: Option<(String, Arc<()>)>,
+    claim: Option<(String, Arc<Inflight>)>,
 }
 
 impl Drop for RenderClaim<'_> {
     fn drop(&mut self) {
         if let Some((key, token)) = self.claim.take() {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if entries.refilling.get(&key).is_some_and(|current| {
-                Arc::ptr_eq(current, &token) && Arc::strong_count(current) == 2
-            }) {
+            if entries
+                .refilling
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &token))
+            {
                 entries.refilling.remove(&key);
             }
-            // Release under the lock so simultaneous aborts cannot both count
-            // the other's claim and leave a token with no renderer behind it.
-            drop(token);
+            drop(entries);
+            token.notify.notify_waiters();
         }
     }
 }
@@ -246,18 +265,44 @@ impl ProjectCache {
             Some((body, true)) => Lookup::Fresh(body),
             // Lapsed, someone else already re-rendering: serve the stale page.
             Some((body, false)) if entries.refilling.contains_key(key) => Lookup::Stale(body),
-            // Claim both cold and expired renders so invalidation can revoke
-            // every fill. Concurrent cold readers share the same token.
+            // Cold miss with a render already in flight: wait for the leader.
+            None if entries.refilling.contains_key(key) => {
+                Lookup::Wait(entries.refilling[key].clone())
+            }
+            // Claim expired (no refill running) or first cold miss.
             Some((_, false)) | None => {
-                let token = entries
-                    .refilling
-                    .entry(key.to_string())
-                    .or_default()
-                    .clone();
+                let token = Arc::new(Inflight::default());
+                entries.refilling.insert(key.to_string(), token.clone());
                 Lookup::MustRender(RenderClaim {
                     entries: &self.entries,
                     claim: Some((key.to_string(), token)),
                 })
+            }
+        }
+    }
+
+    /// Async lookup that coalesces concurrent cold misses behind the leader's
+    /// render. Returns `Err(claim)` when this caller must render and call `put`.
+    pub async fn get_or_wait(&self, key: &str, generation: u64) -> Result<Bytes, RenderClaim<'_>> {
+        loop {
+            match self.get(key, generation) {
+                Lookup::Fresh(body) | Lookup::Stale(body) => return Ok(body),
+                Lookup::MustRender(claim) => return Err(claim),
+                Lookup::Wait(inflight) => {
+                    let notified = inflight.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_inflight = {
+                        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                        entries
+                            .refilling
+                            .get(key)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &inflight))
+                    };
+                    if still_inflight {
+                        notified.await;
+                    }
+                }
             }
         }
     }
@@ -276,6 +321,8 @@ impl ProjectCache {
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &token))
         {
+            drop(entries);
+            token.notify.notify_waiters();
             return;
         }
         entries.refilling.remove(&key);
@@ -287,6 +334,8 @@ impl ProjectCache {
             },
         );
         entries.enforce_cap(self.max_bytes, self.ttl);
+        drop(entries);
+        token.notify.notify_waiters();
     }
 
     /// Drop every cached page for a package (all versions and hosts) after its
@@ -294,10 +343,14 @@ impl ProjectCache {
     /// waiting out the TTL. Revokes unfinished renders as well as cached pages.
     pub fn invalidate_package(&self, pkg: &str) {
         let prefix = package_prefix(pkg);
-        self.entries
+        let revoked = self
+            .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove_prefix(&prefix);
+        for inflight in revoked {
+            inflight.notify.notify_waiters();
+        }
     }
 }
 
@@ -335,7 +388,7 @@ mod tests {
     fn served(lookup: Lookup) -> Option<Bytes> {
         match lookup {
             Lookup::Fresh(b) | Lookup::Stale(b) => Some(b),
-            Lookup::MustRender(_) => None,
+            Lookup::MustRender(_) | Lookup::Wait(_) => None,
         }
     }
 
@@ -526,25 +579,38 @@ mod tests {
     }
 
     #[test]
-    fn cold_readers_share_a_token_until_one_finishes_or_all_abort() {
+    fn cold_readers_coalesce_behind_one_leader_and_recover_on_drop() {
         let cache = ProjectCache::new(Duration::from_secs(60));
         let k = key("racey", None);
         let first = claim(&cache, &k, 0);
-        let second = claim(&cache, &k, 0);
+        assert!(matches!(cache.get(&k, 0), Lookup::Wait(_)));
         drop(first);
-        assert_eq!(cache.entries.lock().unwrap().refilling.len(), 1);
+        assert!(cache.entries.lock().unwrap().refilling.is_empty());
+
+        let second = claim(&cache, &k, 0);
+        assert!(matches!(cache.get(&k, 0), Lookup::Wait(_)));
         cache.put(body("second"), second);
         assert_eq!(
             served(cache.get(&k, 0)).as_deref(),
             Some(b"second".as_ref())
         );
+    }
 
-        cache.invalidate_package("racey");
-        let first = claim(&cache, &k, 0);
-        let second = claim(&cache, &k, 0);
-        drop(first);
-        drop(second);
-        assert!(cache.entries.lock().unwrap().refilling.is_empty());
+    #[tokio::test]
+    async fn concurrent_cold_misses_wait_for_leader_render() {
+        let cache = Arc::new(ProjectCache::new(Duration::from_secs(60)));
+        let k = key("hotpkg", None);
+        let leader = match cache.get_or_wait(&k, 0).await {
+            Err(claim) => claim,
+            Ok(_) => panic!("cold miss must claim render"),
+        };
+        let waiter_cache = cache.clone();
+        let waiter_key = k.clone();
+        let waiter =
+            tokio::spawn(async move { waiter_cache.get_or_wait(&waiter_key, 0).await.ok() });
+        tokio::task::yield_now().await;
+        cache.put(body("rendered"), leader);
+        assert_eq!(waiter.await.unwrap().as_deref(), Some(b"rendered".as_ref()));
     }
 
     #[test]

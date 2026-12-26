@@ -143,12 +143,15 @@ const MAX_DETACHED_FILLS: usize = 32;
 static DETACHED_FILLS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_DETACHED_FILLS);
 
-/// A package page rendered from the upstream listing, ETag precomputed.
-#[derive(Clone)]
-pub struct RenderedIndex {
-    pub body: bytes::Bytes,
-    pub etag: Arc<str>,
-}
+/// Bound concurrent background `persist_observed_status`/`yanks` spawns from
+/// `Proxy::listing` so a burst across thousands of packages cannot pile up
+/// unbounded storage-writing tasks. Dropped work retries on the next refresh.
+const MAX_PROXY_PERSISTS: usize = 16;
+static PROXY_PERSIST_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_PERSISTS)));
+
+/// A package page rendered from the upstream listing: `(identity, optional gzip)`.
+pub type RenderedIndex = (crate::cache::Variant, Option<crate::cache::Variant>);
 
 /// Render [`Proxy::removed_upstream_index`]'s pages: read-only, from the
 /// local sidecars, through the stored index's own denylist, malware, and
@@ -175,14 +178,17 @@ async fn removed_upstream_views(
         }
     }
     let (html, json, _) = crate::views::render_pkg_views(state, storage, pkg, &files).await?;
-    Ok(Some(Arc::new((rendered(html), rendered(json)))))
+    let html = crate::cache::build_variants_offloaded(html.into_bytes()).await?;
+    let json = crate::cache::build_variants_offloaded(json.into_bytes()).await?;
+    Ok(Some(Arc::new((html, json))))
 }
 
 fn rendered(body: String) -> RenderedIndex {
-    RenderedIndex {
-        etag: crate::cache::quoted_sha256(body.as_bytes()),
-        body: bytes::Bytes::from(body),
-    }
+    crate::cache::build_variants(body.into_bytes())
+}
+
+async fn rendered_offloaded(body: String) -> Result<RenderedIndex> {
+    crate::cache::build_variants_offloaded(body.into_bytes()).await
 }
 
 /// Upstream listing, filtered and pre-rendered. Rendering happens once per
@@ -192,6 +198,7 @@ struct Found {
     html: RenderedIndex,
     json: RenderedIndex,
     status: crate::status::ProjectStatusDoc,
+    observed_yanks: HashMap<String, crate::sidecar::Yanked>,
 }
 
 /// What upstream said about a package: its listing (cached as `Arc<Found>`),
@@ -232,11 +239,18 @@ impl CacheEntry {
         self.listing.clone()
     }
 
-    /// Roughly the heap this entry pins: both rendered pages, plus the parsed
-    /// files, which carry the same strings as the JSON page.
+    /// Roughly the heap this entry pins: both rendered pages (including gzip),
+    /// plus the parsed files, which carry the same strings as the identity JSON
+    /// page.
     fn weight(&self) -> usize {
+        let gz_len = |(_, gz): &RenderedIndex| gz.as_ref().map_or(0, |g| g.body.len());
         match &self.listing {
-            Listing::Found(found) => found.html.body.len() + 2 * found.json.body.len(),
+            Listing::Found(found) => {
+                found.html.0.body.len()
+                    + gz_len(&found.html)
+                    + 2 * found.json.0.body.len()
+                    + gz_len(&found.json)
+            }
             Listing::Missing | Listing::Unreachable => 0,
         }
     }
@@ -901,13 +915,56 @@ pub async fn eligible(state: &AppState, storage: &dyn Storage, pkg: &str) -> Res
     Ok(!is_private(storage, pkg).await?)
 }
 
+/// Like [`eligible`], reusing an origin observation the caller already read on
+/// this request so we avoid a duplicate `.origin` GET.
+pub async fn eligible_with_origin(
+    state: &AppState,
+    storage: &dyn Storage,
+    pkg: &str,
+    known_origin: Option<&origin::OriginObservation>,
+) -> Result<bool> {
+    if state.proxy.is_none() {
+        return Ok(false);
+    }
+    if state.private.matches(pkg) {
+        return Ok(false);
+    }
+    if let Some(proxy) = &state.proxy {
+        if proxy.name_fully_denied(pkg) {
+            return Ok(false);
+        }
+        if proxy.scope_would_wait(pkg) && is_private_with_origin(storage, pkg, known_origin).await?
+        {
+            return Ok(false);
+        }
+        if !proxy.in_scope(pkg).await? {
+            return Ok(false);
+        }
+    }
+    Ok(!is_private_with_origin(storage, pkg, known_origin).await?)
+}
+
 /// Closed to upstream: claimed private, or holding artifacts with no claim at
 /// all. Every writer claims before it writes, so artifacts without a claim mean
 /// the claim was lost (a restore that skipped dotfiles, a tree older than
 /// `.origin`). Nothing proves such a name is public, so it stays local.
 async fn is_private(storage: &dyn Storage, pkg: &str) -> Result<bool> {
-    if let Some(owner) = origin::read_origin(storage, pkg).await? {
-        return Ok(owner == origin::PRIVATE);
+    is_private_with_origin(storage, pkg, None).await
+}
+
+async fn is_private_with_origin(
+    storage: &dyn Storage,
+    pkg: &str,
+    known_origin: Option<&origin::OriginObservation>,
+) -> Result<bool> {
+    match known_origin.map(|o| o.state) {
+        Some(origin::OriginState::Private) => return Ok(true),
+        Some(origin::OriginState::Mirror) => return Ok(false),
+        Some(origin::OriginState::Unclaimed) | None => {
+            if let Some(owner) = origin::read_origin(storage, pkg).await? {
+                return Ok(owner == origin::PRIVATE);
+            }
+        }
     }
     let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
     let entries = storage.list_dir_entries(&prefix).await?;
@@ -1147,22 +1204,36 @@ impl Proxy {
         };
         // The pre-rendered views were scrubbed when the listing was fetched and
         // are reused for its TTL, or up to [`LISTING_MAX_STALE`] while upstream
-        // fails. A MAL advisory that landed since must not stay listed that
-        // long: a resolver would pick the file and hit the byte gate's 403
-        // instead of falling back. Then render afresh, below.
+        // fails. A MAL advisory or local PEP 792 quarantine that landed since
+        // must not stay bypassed that long: a resolver would pick the file and
+        // hit the byte gate's 403 instead of falling back. Then render afresh.
+        let snap = state.advisory_snapshot();
+        let locally_quarantined =
+            snap.is_quarantined(pkg) && !found.status.status.blocks_downloads();
         let newly_blocked = state.malware_block
-            && !state.advisory_snapshot().blocking(pkg, None).is_empty()
+            && !snap.blocking(pkg, None).is_empty()
             && found
                 .files
                 .iter()
                 .any(|file| advisory_blocks(state, pkg, &file.filename));
-        if !state.buckets.is_multi() && !newly_blocked {
+        if !state.buckets.is_multi() && !newly_blocked && !locally_quarantined {
             return Ok(Listing::Found(if json {
                 found.json.clone()
             } else {
                 found.html.clone()
             }));
         }
+        let status = if locally_quarantined {
+            match crate::status::read_status(storage, pkg).await {
+                Ok(doc) if doc.status.blocks_downloads() => doc,
+                Ok(_) | Err(_) => crate::status::ProjectStatusDoc {
+                    status: crate::status::ProjectStatus::Quarantined,
+                    reason: None,
+                },
+            }
+        } else {
+            found.status.clone()
+        };
         // Fetch first, then observe local fences. A freeze/delete that landed
         // during the slow upstream request is therefore suppressed in this
         // response instead of advertising a URL the file route rejects.
@@ -1187,23 +1258,15 @@ impl Proxy {
             .filter(|file| !advisory_blocks(state, pkg, &file.filename))
             .map(SimpleFile::as_file_metadata)
             .collect();
-        let render_files: &[FileMetadata] = if found.status.status.blocks_downloads() {
+        let render_files: &[FileMetadata] = if status.status.blocks_downloads() {
             &[]
         } else {
             &visible
         };
         Ok(Listing::Found(if json {
-            rendered(render::pep691_project_json(
-                pkg,
-                render_files,
-                &found.status,
-            ))
+            rendered_offloaded(render::pep691_project_json(pkg, render_files, &status)).await?
         } else {
-            rendered(render::pep503_project_html(
-                pkg,
-                render_files,
-                &found.status,
-            ))
+            rendered_offloaded(render::pep503_project_html(pkg, render_files, &status)).await?
         }))
     }
 
@@ -1690,15 +1753,41 @@ impl Proxy {
 
         // Sidecar is durable and the exact package claim is still ours. Publish
         // the artifact last; this read-to-PUT edge is the origin fence.
-        let created = storage
-            .put_file_if_absent(key, spool.path.path(), Some("application/octet-stream"))
-            .await?;
+        // Hold the shared write-RAM permit and enforce the payload-scaled write
+        // deadline, matching direct uploads.
+        let write_permit = crate::publish::acquire_artifact_write_permit(
+            &state.artifact_write_semaphore,
+            storage,
+            spool.size,
+        )
+        .await;
+        let created = crate::storage::bounded_artifact_write(
+            key,
+            spool.size,
+            storage.put_file_if_absent(key, spool.path.path(), Some("application/octet-stream")),
+        )
+        .await?;
+        drop(write_permit);
         if !created {
             // Another mirror writer won the immutable filename. Its own
             // sidecar protocol completes the record; never overwrite it with
             // metadata paired to our stale observation.
             intent.commit().await?;
             return Ok(false);
+        }
+        match crate::storage::check_stored_size(storage, key, spool.size).await {
+            crate::storage::SizeCheck::Ok => {}
+            crate::storage::SizeCheck::Wrong(err) => {
+                // Only delete corrupt debris in single-bucket mode. On
+                // multi-bucket sidecar-first fills, a racing private supersede
+                // may already have replaced `key`, and deleting would destroy
+                // private bytes.
+                if !state.buckets.is_multi() {
+                    let _ = storage.delete_keys(&[key.to_string()]).await;
+                }
+                return Err(err);
+            }
+            crate::storage::SizeCheck::Unknown(err) => return Err(err),
         }
         // Multi-bucket demotion can still win after the pre-PUT read. The
         // record is already typed mirror, so never delete through a cross-object
@@ -1962,6 +2051,23 @@ impl Proxy {
         let started = Instant::now();
         let fetched = self.fetch_listing(state, pkg).await;
         if let Ok((Listing::Found(found), observed_yanks)) = &fetched {
+            // Skip spawning background persists when the refreshed listing's
+            // status and yank map are unchanged from the previous cached entry.
+            let (status_changed, yanks_changed) = {
+                let cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+                match cache.map.get(pkg).map(|entry| &entry.listing) {
+                    Some(Listing::Found(prev)) => (
+                        prev.status != found.status,
+                        observed_yanks
+                            .as_ref()
+                            .is_some_and(|y| prev.observed_yanks != *y),
+                    ),
+                    _ => (
+                        found.status != crate::status::ProjectStatusDoc::default(),
+                        observed_yanks.as_ref().is_some_and(|y| !y.is_empty()),
+                    ),
+                }
+            };
             // Persist the observed upstream status durably. The in-memory listing
             // renders the freeze, but a lockfile-pinned `/files/...` download of an
             // already-cached artifact never re-fetches the listing — only the
@@ -1971,19 +2077,28 @@ impl Proxy {
             // Off the request: these are storage writes (and, multi-bucket, a
             // wait on peers), and a read never waits on a write (dev/VISION.md).
             // The page renders from the listing in hand either way.
-            if let Some(proxy) = state.proxy.clone() {
-                let (state, pkg, status, yanks) = (
-                    state.clone(),
-                    pkg.to_string(),
-                    found.status.clone(),
-                    observed_yanks.clone(),
-                );
-                tokio::spawn(async move {
-                    proxy.persist_observed_status(&state, &pkg, &status).await;
-                    if let Some(yanks) = yanks {
-                        proxy.persist_observed_yanks(&state, &pkg, &yanks).await;
+            if (status_changed || yanks_changed) && state.proxy.is_some() {
+                if let Some(proxy) = state.proxy.clone() {
+                    if let Ok(permit) = PROXY_PERSIST_SEMAPHORE.clone().try_acquire_owned() {
+                        let (state, pkg, status, yanks) = (
+                            state.clone(),
+                            pkg.to_string(),
+                            status_changed.then(|| found.status.clone()),
+                            yanks_changed.then(|| observed_yanks.clone()).flatten(),
+                        );
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Some(status) = status {
+                                proxy.persist_observed_status(&state, &pkg, &status).await;
+                            }
+                            if let Some(yanks) = yanks {
+                                proxy.persist_observed_yanks(&state, &pkg, &yanks).await;
+                            }
+                        });
+                    } else {
+                        debug!(%pkg, "proxy: background status/yank persist saturated; skipping until next refresh");
                     }
-                });
+                }
             }
         }
         let mut cache = self.listings.lock().unwrap_or_else(|e| e.into_inner());
@@ -2507,17 +2622,48 @@ impl Proxy {
         }
         self.notice_releases(pkg, &files);
         let metas: Vec<FileMetadata> = files.iter().map(SimpleFile::as_file_metadata).collect();
-        let render_metas: &[FileMetadata] = if status.status.blocks_downloads() {
-            &[]
+        let (html, json) = if metas.len() >= 1_000 {
+            let pkg_owned = pkg.to_string();
+            let status_cloned = status.clone();
+            let metas_owned = if status.status.blocks_downloads() {
+                Vec::new()
+            } else {
+                metas
+            };
+            tokio::task::spawn_blocking(move || {
+                (
+                    rendered(render::pep503_project_html(
+                        &pkg_owned,
+                        &metas_owned,
+                        &status_cloned,
+                    )),
+                    rendered(render::pep691_project_json(
+                        &pkg_owned,
+                        &metas_owned,
+                        &status_cloned,
+                    )),
+                )
+            })
+            .await
+            .context("rendering proxied package index")?
         } else {
-            &metas
+            let render_metas: &[FileMetadata] = if status.status.blocks_downloads() {
+                &[]
+            } else {
+                &metas
+            };
+            (
+                rendered_offloaded(render::pep503_project_html(pkg, render_metas, &status)).await?,
+                rendered_offloaded(render::pep691_project_json(pkg, render_metas, &status)).await?,
+            )
         };
         Ok((
             Listing::Found(Arc::new(Found {
-                html: rendered(render::pep503_project_html(pkg, render_metas, &status)),
-                json: rendered(render::pep691_project_json(pkg, render_metas, &status)),
+                html,
+                json,
                 files,
                 status,
+                observed_yanks: observed_yanks.clone(),
             })),
             Some(observed_yanks),
         ))
@@ -2714,16 +2860,16 @@ async fn reconcile_observed_status(
 }
 
 /// May an observed upstream status replace `current`? Never over an
-/// operator-authored (private-origin) event, never as a no-op rewrite, and never
-/// to record the active default where no marker exists (absence already means
-/// active). An untagged or mirror event yields: upstream is authoritative for a
-/// mirror.
-fn relay_replaces(
+/// operator-authored (`Private` or legacy untagged `None`) event, never as a
+/// no-op rewrite, and never to record the active default where no marker exists
+/// (absence already means active). A mirror event yields: upstream is
+/// authoritative for a mirror relay.
+pub(crate) fn relay_replaces(
     current: Option<&crate::status::VersionedProjectStatus>,
     observed: &crate::status::ProjectStatusDoc,
 ) -> bool {
     match current {
-        Some(cur) if cur.origin == Some(crate::replicate::Origin::Private) => false,
+        Some(cur) if cur.origin != Some(crate::replicate::Origin::Mirror) => false,
         Some(cur) => cur.doc != *observed,
         None => *observed != crate::status::ProjectStatusDoc::default(),
     }
@@ -2885,6 +3031,7 @@ mod tests {
                 html: rendered(String::new()),
                 json: rendered(String::new()),
                 status: crate::status::ProjectStatusDoc::default(),
+                observed_yanks: HashMap::new(),
             })),
             fetched,
             expires: fetched + LISTING_TTL,
@@ -2900,18 +3047,24 @@ mod tests {
     #[test]
     fn the_listing_cache_is_bounded_by_bytes_not_only_by_count() {
         let now = Instant::now();
+        let empty = rendered(String::new());
+        let payload = rendered("x".repeat(MAX_LISTING_BYTES / 8 - 64 * 1024));
         let big = |expires: Instant| CacheEntry {
             listing: Listing::Found(Arc::new(Found {
                 files: Vec::new(),
-                html: rendered(String::new()),
-                json: rendered("x".repeat(MAX_LISTING_BYTES / 8)),
+                html: empty.clone(),
+                json: payload.clone(),
                 status: crate::status::ProjectStatusDoc::default(),
+                observed_yanks: HashMap::new(),
             })),
             fetched: now,
             expires,
         };
+        let entry_weight = big(now).weight();
+        assert!(entry_weight <= MAX_LISTING_BYTES / 4, "{entry_weight}");
+        assert!(5 * entry_weight > MAX_LISTING_BYTES, "{entry_weight}");
         let mut cache = ListingsCache::default();
-        // Each weighs a quarter of the budget: four fit, the fifth does not.
+        // Each weighs just under a quarter of the budget: four fit, the fifth does not.
         for i in 0..4u64 {
             cache.insert(format!("p{i}"), big(now + Duration::from_secs(10 + i)));
             cache.evict(now, &format!("p{i}"));
@@ -3246,8 +3399,9 @@ mod tests {
             (Some(stored(&frozen, Some(Private))), &active, false),
             (Some(stored(&active, Some(Private))), &frozen, false),
             (Some(stored(&frozen, Some(Mirror))), &active, true),
-            // Untagged yields: upstream is authoritative for a mirror.
-            (Some(stored(&frozen, None)), &active, true),
+            // Untagged (legacy operator) events also hold against mirror relays.
+            (Some(stored(&frozen, None)), &active, false),
+            (Some(stored(&active, None)), &frozen, false),
             (Some(stored(&frozen, Some(Mirror))), &frozen, false),
             (None, &active, false),
             (None, &frozen, true),

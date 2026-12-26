@@ -140,28 +140,8 @@ pub(crate) fn signal_for_error(error: &Error) -> BucketSignal {
                 return signal;
             }
         }
-        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
-            if request.is_timeout() {
-                return BucketSignal::Timeout;
-            }
-            if request.is_connect() {
-                return BucketSignal::ConnectionFailure;
-            }
-            if let Some(status) = request.status() {
-                return signal_for_status(status.as_u16());
-            }
-        }
-        if let Some(http) = cause.downcast_ref::<HttpError>() {
-            match http.kind() {
-                HttpErrorKind::Timeout => return BucketSignal::Timeout,
-                HttpErrorKind::Connect => return BucketSignal::ConnectionFailure,
-                _ => {}
-            }
-        }
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if let Some(signal) = io_signal(io.kind()) {
-                return signal;
-            }
+        if let Some(signal) = typed_transport_signal(cause) {
+            return signal;
         }
     }
 
@@ -170,38 +150,42 @@ pub(crate) fn signal_for_error(error: &Error) -> BucketSignal {
         .unwrap_or(BucketSignal::OtherError)
 }
 
+/// Shared transport/HTTP/IO error downcast used by both [`signal_for_error`]
+/// and [`typed_availability_signal`].
+fn typed_transport_signal(cause: &(dyn std::error::Error + 'static)) -> Option<BucketSignal> {
+    if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+        if request.is_timeout() {
+            return Some(BucketSignal::Timeout);
+        }
+        if request.is_connect() {
+            return Some(BucketSignal::ConnectionFailure);
+        }
+        if let Some(status) = request.status() {
+            return Some(signal_for_status(status.as_u16()));
+        }
+    }
+    if let Some(http) = cause.downcast_ref::<HttpError>() {
+        match http.kind() {
+            HttpErrorKind::Timeout => return Some(BucketSignal::Timeout),
+            HttpErrorKind::Connect => return Some(BucketSignal::ConnectionFailure),
+            _ => {}
+        }
+    }
+    if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+        return io_signal(io.kind());
+    }
+    None
+}
+
 /// Availability failures the error *type* proves — timeouts, connection loss,
 /// and 5xx/408 statuses — independent of any object name embedded in the text.
 /// Returns `None` for everything else (auth, KMS, quota, config, CAS) so those
 /// still fail closed and never move selection.
 fn typed_availability_signal(error: &Error) -> Option<BucketSignal> {
     for cause in error.chain() {
-        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
-            if request.is_timeout() {
-                return Some(BucketSignal::Timeout);
-            }
-            if request.is_connect() {
-                return Some(BucketSignal::ConnectionFailure);
-            }
-            if let Some(status) = request.status() {
-                let signal = signal_for_status(status.as_u16());
-                if is_availability_signal(signal) {
-                    return Some(signal);
-                }
-            }
-        }
-        if let Some(http) = cause.downcast_ref::<HttpError>() {
-            match http.kind() {
-                HttpErrorKind::Timeout => return Some(BucketSignal::Timeout),
-                HttpErrorKind::Connect => return Some(BucketSignal::ConnectionFailure),
-                _ => {}
-            }
-        }
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if let Some(signal) = io_signal(io.kind()) {
-                if is_availability_signal(signal) {
-                    return Some(signal);
-                }
+        if let Some(signal) = typed_transport_signal(cause) {
+            if is_availability_signal(signal) {
+                return Some(signal);
             }
         }
     }
@@ -386,6 +370,12 @@ impl Storage for ObservedStorage {
         result
     }
 
+    async fn stored_head(&self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        let result = self.inner.stored_head(key).await;
+        self.record(&result);
+        result
+    }
+
     async fn serve_artifact(&self, key: &str, range: Option<&str>) -> Result<Response<Body>> {
         let result = self.inner.serve_artifact(key, range).await;
         self.record(&result);
@@ -526,6 +516,17 @@ impl Storage for ObservedStorage {
         md5_hex: &str,
     ) -> Result<Option<crate::sidecar::StoreChecksum>> {
         self.inner.store_content_checksum(key, md5_hex).await
+    }
+
+    async fn store_content_checksum_with_head(
+        &self,
+        key: &str,
+        md5_hex: &str,
+        head: Option<(u64, Option<&str>)>,
+    ) -> Result<Option<crate::sidecar::StoreChecksum>> {
+        self.inner
+            .store_content_checksum_with_head(key, md5_hex, head)
+            .await
     }
 }
 

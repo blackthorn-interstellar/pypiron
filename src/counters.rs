@@ -355,9 +355,12 @@ pub struct DaySummary {
     pub top: BTreeMap<String, u64>,
 }
 
+type PendingBucketMap = BTreeMap<u16, BTreeMap<String, u64>>;
+type PendingSegs = BTreeMap<(&'static str, Date, char), PendingBucketMap>;
+
 #[derive(Default)]
 struct Pending {
-    segs: BTreeMap<(String, String, char), BucketMap>,
+    segs: PendingSegs,
     n_keys: usize,
 }
 
@@ -368,13 +371,13 @@ struct Pending {
 /// block on async, which is what makes it safe in `Drop`.
 struct Unflushed<'a> {
     counters: &'a Counters,
-    segs: BTreeMap<(String, String, char), BucketMap>,
+    segs: PendingSegs,
 }
 
 impl Drop for Unflushed<'_> {
     fn drop(&mut self) {
         for ((metric, day, shard), buckets) in std::mem::take(&mut self.segs) {
-            self.counters.rebuffer(&metric, &day, shard, buckets);
+            self.counters.rebuffer(metric, day, shard, buckets);
         }
     }
 }
@@ -568,11 +571,11 @@ impl Counters {
 
     /// Count one event against `(metric, key)` at the current instant. Hot path:
     /// a couple of map lookups under a short mutex, no I/O, never blocks.
-    pub fn record(&self, metric: &str, key: &str) {
+    pub fn record(&self, metric: &'static str, key: &str) {
         self.record_n(metric, key, 1);
     }
 
-    pub(crate) fn record_n(&self, metric: &str, key: &str, n: u64) {
+    pub(crate) fn record_n(&self, metric: &'static str, key: &str, n: u64) {
         if self.store.is_none() || n == 0 {
             return;
         }
@@ -581,14 +584,14 @@ impl Counters {
         // request path's own length checks.
         let key = bounded_key(metric, key);
         let now = OffsetDateTime::now_utc();
-        let (day, bucket) = day_and_bucket(now, self.cfg.resolution_secs);
+        let (day, bucket) = day_and_minute(now, self.cfg.resolution_secs);
         let shard = shard_of(key);
 
         let over = {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let Pending { segs, n_keys } = &mut *guard;
             let leaf = segs
-                .entry((metric.to_string(), day, shard))
+                .entry((metric, day, shard))
                 .or_default()
                 .entry(bucket)
                 .or_default();
@@ -633,25 +636,30 @@ impl Counters {
         // re-buffered on return, never retried here (a dark bucket would spin).
         let ids: Vec<_> = taken.segs.keys().cloned().collect();
         for id in ids {
-            let Some(buckets) = taken.segs.remove(&id) else {
+            let Some(pending_buckets) = taken.segs.remove(&id) else {
                 continue;
             };
-            if buckets.is_empty() {
+            if pending_buckets.is_empty() {
                 continue;
             }
-            let (metric, day, shard) = &id;
+            let (metric, day, shard) = id;
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            let day_s = day_str(day);
             let key = format!(
-                "{SEG_PREFIX}{metric}/{day}/{shard}/{}-{seq}.json",
+                "{SEG_PREFIX}{metric}/{day_s}/{shard}/{}-{seq}.json",
                 self.incarnation
             );
+            let formatted: BucketMap = pending_buckets
+                .iter()
+                .map(|(min, leaf)| (fmt_minute(*min), leaf.clone()))
+                .collect();
             let seg = Segment {
                 resolution_secs: self.cfg.resolution_secs,
-                buckets,
+                buckets: formatted,
             };
             let bytes = serde_json::to_vec(&seg).unwrap_or_default();
             // Still owed until the PUT lands: a cancel during it re-buffers.
-            taken.segs.insert(id.clone(), seg.buckets);
+            taken.segs.insert(id, pending_buckets);
             match store.put(&key, bytes).await {
                 Ok(()) => {
                     taken.segs.remove(&id);
@@ -677,7 +685,7 @@ impl Counters {
     ///   already spent → kept when the storage said nothing (honest counts win
     ///   over forgery defense), folded into [`OVERFLOW_KEY`] when the budget ran
     ///   out (the events survive as an aggregate; only the names are refused).
-    async fn drop_unprovable_keys(&self, segs: &mut BTreeMap<(String, String, char), BucketMap>) {
+    async fn drop_unprovable_keys(&self, segs: &mut PendingSegs) {
         let Some(verifier) = self.verifier.as_deref() else {
             return;
         };
@@ -727,7 +735,7 @@ impl Counters {
                         if !queued.insert(id.clone()) {
                             continue;
                         }
-                        unknown.push((metric.clone(), key.clone()));
+                        unknown.push((metric.to_string(), key.clone()));
                         if unknown.len() >= key_budget {
                             spent = true;
                             break 'scan;
@@ -809,12 +817,10 @@ impl Counters {
         }
     }
 
-    fn rebuffer(&self, metric: &str, day: &str, shard: char, buckets: BucketMap) {
+    fn rebuffer(&self, metric: &'static str, day: Date, shard: char, buckets: PendingBucketMap) {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let Pending { segs, n_keys } = &mut *guard;
-        let dest = segs
-            .entry((metric.to_string(), day.to_string(), shard))
-            .or_default();
+        let dest = segs.entry((metric, day, shard)).or_default();
         for (bucket, keys) in buckets {
             let leaf = dest.entry(bucket).or_default();
             for (k, v) in keys {
@@ -1053,6 +1059,7 @@ impl Counters {
     /// Per-package daily series: `day -> sub-key -> count`, where `sub-key` is
     /// `key` with the `"<pkg>/"` prefix stripped (a filename, for downloads).
     /// Reads only the package's shard, preferring the frozen file per day.
+    #[cfg(test)]
     pub async fn query_package(
         &self,
         metric: &str,
@@ -1060,9 +1067,21 @@ impl Counters {
         from: Date,
         to: Date,
     ) -> BTreeMap<String, BTreeMap<String, u64>> {
+        self.query_package_checked(metric, pkg, from, to).await.0
+    }
+
+    /// Like [`query_package`], also reporting whether any backend read or parse
+    /// failed so callers avoid caching partial/zero results.
+    pub async fn query_package_checked(
+        &self,
+        metric: &str,
+        pkg: &str,
+        from: Date,
+        to: Date,
+    ) -> (BTreeMap<String, BTreeMap<String, u64>>, bool) {
         let mut out = BTreeMap::new();
         let Some(selector) = self.store.as_deref() else {
-            return out;
+            return (out, false);
         };
         let store = selector.pin();
         let peers = selector.reachable_peers();
@@ -1073,22 +1092,24 @@ impl Counters {
         // Fetch all days in the window concurrently (bounded) instead of 30
         // sequential RTTs on S3.
         use futures::StreamExt as _;
-        let results: Vec<(String, Option<BucketMap>)> = futures::stream::iter(days)
+        let results: Vec<(String, Option<BucketMap>, bool)> = futures::stream::iter(days)
             .map(|ds| {
                 let store = store.as_ref();
                 let peers = &peers;
                 let tags = &tags;
                 async move {
-                    let buckets = self
+                    let (buckets, degraded) = self
                         .read_day_shard(store, peers, tags, metric, &ds, shard)
                         .await;
-                    (ds, buckets)
+                    (ds, buckets, degraded)
                 }
             })
             .buffer_unordered(SEGMENT_READ_CONCURRENCY)
             .collect()
             .await;
-        for (ds, buckets) in results {
+        let mut any_degraded = false;
+        for (ds, buckets, degraded) in results {
+            any_degraded |= degraded;
             if let Some(buckets) = buckets {
                 let mut per_key: BTreeMap<String, u64> = BTreeMap::new();
                 for keys_at in buckets.values() {
@@ -1103,7 +1124,7 @@ impl Counters {
                 }
             }
         }
-        out
+        (out, any_degraded)
     }
 
     /// Recent per-day summaries: `day -> DaySummary`, for a dashboard's
@@ -1117,57 +1138,71 @@ impl Counters {
     /// retention-pruned), so they cost nothing beyond the missing-summary GETs —
     /// deliberately N exact GETs against the pin rather than a prefix LIST, which
     /// would turn every empty day into a scan.
+    #[cfg(test)]
     pub async fn query_summaries(
         &self,
         metric: &str,
         from: Date,
         to: Date,
     ) -> BTreeMap<String, DaySummary> {
+        self.query_summaries_checked(metric, from, to).await.0
+    }
+
+    /// Like [`query_summaries`], also reporting whether any backend read or
+    /// parse failed so callers avoid caching partial/zero results.
+    pub async fn query_summaries_checked(
+        &self,
+        metric: &str,
+        from: Date,
+        to: Date,
+    ) -> (BTreeMap<String, DaySummary>, bool) {
         let mut out = BTreeMap::new();
         let Some(selector) = self.store.as_deref() else {
-            return out;
+            return (out, false);
         };
         let store = selector.pin();
-        // Peer buckets summed only for the open day's live segments (below); the
-        // rolled-up history is replicated, so every bucket's frozen variant reads
-        // from the pin — including a bucket that is currently down.
         let peers = selector.reachable_peers();
         let tags = selector.bucket_tags();
-        // `compact` cannot freeze a day inside `grace_days`, so its absent
-        // summary means "still open", not "empty", and it is scanned live. The
-        // newest closed day gets the same scan while any bucket's summary is
-        // missing: a day closes at midnight UTC but its summary only lands with
-        // the leader's next rollup, and reading that gap as "no downloads"
-        // dropped the day from the dashboard every night.
         let live_cutoff = day_str(
             OffsetDateTime::now_utc()
                 .date()
                 .saturating_sub(time::Duration::days(self.cfg.grace_days + 1)),
         );
         let days = date_range_days(from, to);
-        // Fetch all closed-day per-bucket summaries concurrently (bounded) so
-        // 30-day dashboards take ~2 RTTs on S3 instead of 30–60 sequential GETs.
         use futures::StreamExt as _;
         let fetches: Vec<(String, String)> = days
             .iter()
             .flat_map(|ds| tags.iter().map(move |tag| (ds.clone(), tag.clone())))
             .collect();
-        let fetched: Vec<(String, Option<DaySummary>)> = futures::stream::iter(fetches)
+        let fetched: Vec<(String, Option<DaySummary>, bool)> = futures::stream::iter(fetches)
             .map(|(ds, tag)| {
                 let store = store.as_ref();
                 async move {
-                    let parsed = match store.get(&summary_key(metric, &ds, &tag)).await {
-                        Ok(Some(bytes)) => serde_json::from_slice::<DaySummary>(&bytes).ok(),
-                        _ => None,
+                    let key = summary_key(metric, &ds, &tag);
+                    let (parsed, degraded) = match store.get(&key).await {
+                        Ok(Some(bytes)) => match serde_json::from_slice::<DaySummary>(&bytes) {
+                            Ok(s) => (Some(s), false),
+                            Err(e) => {
+                                warn!(error=?e, %key, "counter summary JSON corrupt");
+                                (None, true)
+                            }
+                        },
+                        Ok(None) => (None, false),
+                        Err(e) => {
+                            warn!(error=?e, %key, "counter summary read failed");
+                            (None, true)
+                        }
                     };
-                    (ds, parsed)
+                    (ds, parsed, degraded)
                 }
             })
             .buffer_unordered(SEGMENT_READ_CONCURRENCY)
             .collect()
             .await;
+        let mut any_degraded = false;
         let mut by_day: BTreeMap<String, (BTreeMap<String, u64>, u64, usize)> = BTreeMap::new();
-        for (ds, summary) in fetched {
+        for (ds, summary, degraded) in fetched {
+            any_degraded |= degraded;
             if let Some(s) = summary {
                 let entry = by_day.entry(ds).or_default();
                 entry.1 += s.total;
@@ -1179,13 +1214,12 @@ impl Counters {
         }
         for ds in days {
             let (totals, total, summarized) = by_day.remove(&ds).unwrap_or_default();
-            // A recent day missing a bucket's summary is read live, which
-            // honors every rollup already frozen and sums the segments not yet
-            // rolled up: the summaries present would hide the other buckets'
-            // share.
             let scanned = if ds >= live_cutoff && summarized < tags.len() {
-                self.summarize_open_day(store.as_ref(), &peers, metric, &ds)
-                    .await
+                let (s, degraded) = self
+                    .summarize_open_day(store.as_ref(), &peers, metric, &ds)
+                    .await;
+                any_degraded |= degraded;
+                s
             } else {
                 None
             };
@@ -1195,7 +1229,7 @@ impl Counters {
                 out.insert(ds, rank_summary(&totals, total));
             }
         }
-        out
+        (out, any_degraded)
     }
 
     /// Build a [`DaySummary`] for `day` from live state — the same shape
@@ -1215,7 +1249,7 @@ impl Counters {
         peers: &[Box<dyn ObjectStore>],
         metric: &str,
         day: &str,
-    ) -> Option<DaySummary> {
+    ) -> (Option<DaySummary>, bool) {
         let mut days = self.open_days.lock().await;
         // Days that have left the live window are never scanned again.
         let oldest = day_str(
@@ -1242,28 +1276,20 @@ impl Counters {
                     if complete {
                         days.insert(slot, state);
                     }
-                    return out;
+                    return (out, !complete);
                 }
                 Scan::Stale => state = OpenDay::default(),
                 Scan::Failed => {
                     if state.started {
                         days.insert(slot, state);
                     }
-                    return None;
+                    return (None, true);
                 }
             }
         }
-        None
+        (None, true)
     }
 
-    /// Sum the day-shard across every bucket: a bucket's frozen rollup wins over
-    /// its own live segments, and the buckets that have not frozen it yet still
-    /// contribute theirs. Rollups are replicated, so all `tags`' variants are read
-    /// from the `primary` pin — one exact GET each, no LIST — which is what keeps
-    /// a bucket that is currently down counted. Live segments are only ever on the
-    /// bucket that wrote them, so they come from `primary` and each reachable
-    /// `peer`; a down peer contributes nothing (the declared loss). `None` means
-    /// no data for that day-shard anywhere reachable.
     async fn read_day_shard(
         &self,
         primary: &dyn ObjectStore,
@@ -1272,16 +1298,30 @@ impl Counters {
         metric: &str,
         day: &str,
         shard: char,
-    ) -> Option<BucketMap> {
+    ) -> (Option<BucketMap>, bool) {
         let mut acc: BucketMap = BTreeMap::new();
         let mut any = false;
+        let mut degraded = false;
         let mut frozen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for tag in tags {
-            if let Ok(Some(bytes)) = primary.get(&frozen_key(metric, day, shard, tag)).await {
-                let seg: Segment = serde_json::from_slice(&bytes).unwrap_or_default();
-                merge_bucketmap(&mut acc, seg.buckets);
-                frozen.insert(tag.as_str());
-                any = true;
+            let key = frozen_key(metric, day, shard, tag);
+            match primary.get(&key).await {
+                Ok(Some(bytes)) => match serde_json::from_slice::<Segment>(&bytes) {
+                    Ok(seg) => {
+                        merge_bucketmap(&mut acc, seg.buckets);
+                        frozen.insert(tag.as_str());
+                        any = true;
+                    }
+                    Err(e) => {
+                        warn!(error=?e, %key, "counter rollup JSON corrupt");
+                        degraded = true;
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error=?e, %key, "counter rollup read failed");
+                    degraded = true;
+                }
             }
         }
         let seg_prefix = format!("{SEG_PREFIX}{metric}/{day}/{shard}/");
@@ -1294,7 +1334,11 @@ impl Counters {
             }
             let seg_keys = match store.list(&seg_prefix).await {
                 Ok(k) => k,
-                Err(_) => continue,
+                Err(e) => {
+                    warn!(error=?e, prefix=%seg_prefix, bucket=%store.bucket(), "counter segment list failed");
+                    degraded = true;
+                    continue;
+                }
             };
             if seg_keys.is_empty() {
                 continue;
@@ -1302,9 +1346,11 @@ impl Counters {
             if let Some(buckets) = sum_segments(store, &seg_keys).await {
                 merge_bucketmap(&mut acc, buckets);
                 any = true;
+            } else {
+                degraded = true;
             }
         }
-        any.then_some(acc)
+        (any.then_some(acc), degraded)
     }
 }
 
@@ -1697,15 +1743,22 @@ fn rank_summary(totals: &BTreeMap<String, u64>, total: u64) -> DaySummary {
     }
 }
 
-/// `(YYYY-MM-DD, HH:MM)` for an instant, with the time floored to the bucket.
-fn day_and_bucket(now: OffsetDateTime, resolution_secs: u32) -> (String, String) {
+/// `(Date, minute-of-day)` floored to the bucket resolution (zero allocation).
+fn day_and_minute(now: OffsetDateTime, resolution_secs: u32) -> (Date, u16) {
     let res_min = (resolution_secs / 60).max(1);
     let mins = now.hour() as u32 * 60 + now.minute() as u32;
     let floored = mins - (mins % res_min);
-    (
-        day_str(now.date()),
-        format!("{:02}:{:02}", floored / 60, floored % 60),
-    )
+    (now.date(), floored as u16)
+}
+
+fn fmt_minute(min: u16) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+#[cfg(test)]
+fn day_and_bucket(now: OffsetDateTime, resolution_secs: u32) -> (String, String) {
+    let (d, m) = day_and_minute(now, resolution_secs);
+    (day_str(d), fmt_minute(m))
 }
 
 fn day_str(d: Date) -> String {

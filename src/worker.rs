@@ -332,22 +332,34 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
                 // only when it is reachable and at a supported format; a mismatch
                 // or a still-unreachable read blocks selection this tick, and the
                 // next tick retries.
-                let format_ok = match state.buckets.handles().get(*index) {
-                    Some(handle) => matches!(
-                        timeout(
-                            BUCKET_HEALTH_IO_TIMEOUT,
-                            crate::format::reverify_format(std::slice::from_ref(handle), true),
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    ),
-                    None => false,
+                let (format_ok, format_err) = match state.buckets.handles().get(*index) {
+                    Some(handle) => match timeout(
+                        BUCKET_HEALTH_IO_TIMEOUT,
+                        crate::format::reverify_format(std::slice::from_ref(handle), true),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => (true, None),
+                        Ok(Err(e)) => (false, Some(format!("{e:#}"))),
+                        Err(_) => (false, Some("timed out".to_string())),
+                    },
+                    None => (false, Some("missing bucket handle".to_string())),
                 };
+                let bucket_name = state
+                    .buckets
+                    .handles()
+                    .get(*index)
+                    .map(|h| h.name.as_str())
+                    .unwrap_or("?");
                 if !format_ok {
                     selection_blocked.insert(*index);
-                    warn!(bucket=*index, "bucket storage-format not verified on recovery; selection blocked this tick");
+                    warn!(
+                        bucket = %bucket_name,
+                        error = %format_err.as_deref().unwrap_or("unknown"),
+                        "bucket storage-format not verified on recovery; selection blocked this tick"
+                    );
                 } else if let Err(error) = health.topology_check_passed(*index) {
-                    error!(bucket=*index, error=%error, "could not acknowledge topology validation");
+                    error!(bucket=%bucket_name, error=%error, "could not acknowledge topology validation");
                 } else {
                     // A bucket just crossed unhealthy→healthy. Fire the `_repl/`
                     // sweep at once so drain starts seconds after heal instead of
@@ -367,7 +379,13 @@ async fn maintain_bucket_selection(state: &AppState) -> bool {
                     .writes_fenced
                     .store(true, std::sync::atomic::Ordering::Release);
                 selection_blocked.insert(*index);
-                error!(bucket=*index, error=?error, "runtime bucket topology mismatch; writes fenced");
+                let bucket_name = state
+                    .buckets
+                    .handles()
+                    .get(*index)
+                    .map(|h| h.name.as_str())
+                    .unwrap_or("?");
+                error!(bucket=%bucket_name, error=?error, "runtime bucket topology mismatch; writes fenced");
             }
         }
     }
@@ -2537,9 +2555,9 @@ async fn build_advisory_report(
             }
         };
         // 30-day downloads for this package, rolled up filename → version.
-        let series = state
+        let (series, _) = state
             .counters
-            .query_package("downloads", &pkg, from, to)
+            .query_package_checked("downloads", &pkg, from, to)
             .await;
         let mut downloads: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
@@ -2948,24 +2966,72 @@ pub async fn tick(state: &Arc<AppState>, pinned: &crate::buckets::Pinned) -> Res
         consumed.extend(keys);
     }
     record_stale_intents_healed(state, healed);
-    // Best-effort: whatever this misses, the next audit refreshes. Detached,
-    // because refreshes serialize on one lock and the audit's corpus-wide pass
-    // holds it for minutes: awaited here, a cosmetic view stalled every later
-    // upload's markers. The lock is fair, so queued passes land in tick order.
+    // Best-effort: whatever this misses, the next audit refreshes. Coalesced
+    // into one drain task per AppState so a long corpus-wide audit holding
+    // `used_by_refresh` cannot pile up unbounded detached tasks.
     if !newest.is_empty() {
-        let (state, storage) = (state.clone(), pinned.storage.clone());
-        tokio::spawn(async move {
-            if let Err(e) = crate::used_by::refresh(
-                &state,
-                storage.as_ref(),
-                newest,
-                crate::used_by::Scope::Some,
-            )
-            .await
-            {
-                warn!(error=?e, "used-by: refresh failed; the next audit retries");
+        let should_spawn = {
+            let mut q = state
+                .used_by_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pinned.generation > q.generation {
+                q.pending.clear();
+                q.generation = pinned.generation;
             }
-        });
+            if pinned.generation == q.generation {
+                for (pkg, comp) in newest {
+                    q.pending.insert(pkg, comp);
+                }
+                if q.running {
+                    false
+                } else {
+                    q.running = true;
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let (state, pinned_gen, storage) =
+                (state.clone(), pinned.generation, pinned.storage.clone());
+            tokio::spawn(async move {
+                struct ResetRunning(Arc<std::sync::Mutex<crate::app::UsedByQueue>>);
+                impl Drop for ResetRunning {
+                    fn drop(&mut self) {
+                        self.0.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+                    }
+                }
+                let _reset = ResetRunning(state.used_by_pending.clone());
+                loop {
+                    if state.buckets.pin().generation != pinned_gen {
+                        break;
+                    }
+                    let batch: Vec<(String, Option<String>)> = {
+                        let mut q = state
+                            .used_by_pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if q.generation != pinned_gen || q.pending.is_empty() {
+                            q.running = false;
+                            break;
+                        }
+                        q.pending.drain().collect()
+                    };
+                    if let Err(e) = crate::used_by::refresh(
+                        &state,
+                        storage.as_ref(),
+                        batch,
+                        crate::used_by::Scope::Some,
+                    )
+                    .await
+                    {
+                        warn!(error=?e, "used-by: refresh failed; the next audit retries");
+                    }
+                }
+            });
+        }
     }
     // Flush the inventory once per tick if this tick's rebuilds changed it
     // (and a sweep has set the full baseline — before that the map is partial,
@@ -3188,10 +3254,6 @@ async fn rebuild_package_indexes_inner(
     pkg: &str,
     omit: Option<&str>,
 ) -> Result<RebuiltPackage> {
-    state
-        .metrics
-        .index_rebuilds
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (mut files, mut raw) =
         list_artifacts_for_claim(storage, &state.sidecar_cache, pkg, Some(state.intent_grace))
             .await?;
@@ -3252,6 +3314,10 @@ async fn rebuild_package_indexes_inner(
     // changed (its fingerprint/dirty marker moved), so a same-node reader sees
     // the upload immediately instead of waiting out the cache TTL.
     state.project_cache.invalidate_package(pkg);
+    state
+        .metrics
+        .index_rebuilds
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(RebuiltPackage {
         still_live: live,
         raw_artifacts: raw,
@@ -3605,7 +3671,7 @@ struct GlobalHtmlStamp {
 /// Identity of a rendered global index: a digest over the sorted name list.
 /// Content-addressed rather than ETag-addressed so it means the same thing in
 /// every bucket and on every backend.
-fn global_names_digest(packages: &[String]) -> String {
+fn global_names_digest<S: AsRef<str>>(packages: &[S]) -> String {
     // Streamed: the same digest as hashing `packages.join("\n")`, without
     // materializing a corpus-sized string on every global change.
     let mut hasher = Sha256::new();
@@ -3613,7 +3679,7 @@ fn global_names_digest(packages: &[String]) -> String {
         if i > 0 {
             hasher.update(b"\n");
         }
-        hasher.update(name.as_bytes());
+        hasher.update(name.as_ref().as_bytes());
     }
     format!("{:x}", hasher.finalize())
 }
@@ -3631,10 +3697,10 @@ async fn read_global_html_stamp(storage: &dyn Storage) -> Option<GlobalHtmlStamp
 /// Record that the HTML at `html_etag` renders `packages`. Written *after* the
 /// HTML it describes, so a crash in between leaves the stamp stale — which
 /// costs one redundant reconcile and never a false claim of currency.
-async fn write_global_html_stamp(
+async fn write_global_html_stamp<S: AsRef<str>>(
     storage: &dyn Storage,
     html_etag: &Option<String>,
-    packages: &[String],
+    packages: &[S],
 ) -> Result<()> {
     let Some(html_etag) = html_etag else {
         return Ok(()); // No conditional writes: no peers, nothing to prove.
@@ -3896,7 +3962,7 @@ async fn update_global_index_locked(
             // 780,000. Only an unproven pair pays the byte compare, and only
             // once per observed HTML ETag.
             if !cached.html_current {
-                let packages: Vec<String> = cached.names.iter().cloned().collect();
+                let packages: Vec<&str> = cached.names.iter().map(String::as_str).collect();
                 if !global_html_proved_current(storage, &cached.html_etag, &packages).await {
                     match reconcile_global_html(state, storage, &packages, &cached.html_etag)
                         .await?
@@ -3921,7 +3987,7 @@ async fn update_global_index_locked(
             }
             return Ok(());
         }
-        let packages: Vec<String> = cached.names.iter().cloned().collect();
+        let packages: Vec<&str> = cached.names.iter().map(String::as_str).collect();
         let expected_json = cached.etag.clone();
         let expected_html = cached.html_etag.clone();
         match write_global_indexes_cas(state, storage, &packages, &expected_json, &expected_html)
@@ -3991,14 +4057,33 @@ pub async fn drain_dirty_uncached(state: &AppState, storage: &dyn Storage) -> Re
     let mut consumed = Vec::new();
     let mut healed = 0;
     let mut ready = Vec::new();
-    for DirtyWork {
-        package,
-        keys,
-        stale_intents,
-    } in work
+    use futures::stream::{self, StreamExt as _};
+    let mut results: Vec<_> = stream::iter(work)
+        .map(|item| async move {
+            let res = rebuild_package_indexes(
+                state,
+                storage,
+                &item.package,
+                None,
+                OnFailure::MarkersHeld,
+            )
+            .await;
+            (item, res)
+        })
+        .buffer_unordered(PACKAGE_SWEEP_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_by(|(a, _), (b, _)| a.package.cmp(&b.package));
+    for (
+        DirtyWork {
+            package,
+            keys,
+            stale_intents,
+        },
+        res,
+    ) in results
     {
-        match rebuild_package_indexes(state, storage, &package, None, OnFailure::MarkersHeld).await
-        {
+        match res {
             Ok(RebuiltPackage {
                 still_live: live, ..
             }) => {
@@ -4072,7 +4157,7 @@ pub(crate) async fn update_global_index_uncached(
         for pkg in removes {
             changed |= names.remove(pkg);
         }
-        let packages: Vec<String> = names.into_iter().collect();
+        let packages: Vec<&str> = names.iter().map(String::as_str).collect();
         // A stranded load (canonical JSON absent under a published HTML, or
         // present but unparseable) derived its names from the per-package views,
         // so a delta that dedups against them is not a no-op: the JSON still has
@@ -4151,10 +4236,10 @@ enum HtmlReconcile {
 /// premature marker consumption). But the HTML is always written before the
 /// canonical JSON, so an absent one beside a non-empty name set was deleted from
 /// under us, and the view is recreated from truth like any other.
-async fn reconcile_global_html(
+async fn reconcile_global_html<S: AsRef<str>>(
     state: &AppState,
     storage: &dyn Storage,
-    packages: &[String],
+    packages: &[S],
     expected_etag: &Option<String>,
 ) -> Result<HtmlReconcile> {
     let key = format!("{SIMPLE_PREFIX}index.html");
@@ -4361,24 +4446,26 @@ enum CasOutcome {
 ///
 /// Returns `CasOutcome::Lost` when either conditional write lost its race, else
 /// `CasOutcome::Won` with the ETags the puts themselves returned.
-async fn write_global_indexes_cas(
+async fn write_global_indexes_cas<S: AsRef<str>>(
     state: &AppState,
     storage: &dyn Storage,
-    packages: &[String],
+    packages: &[S],
     expected_etag: &Option<String>,
     expected_html_etag: &Option<String>,
 ) -> Result<CasOutcome> {
     let json_key = format!("{SIMPLE_PREFIX}index.json");
-    let json = pep691_global_json(packages).into_bytes();
     if storage.supports_leases() {
         // HTML first so that a crash strands the derived view rather than the
         // authority — but conditionally, so a stale writer loses instead of
         // clobbering. Losing here means a peer moved the HTML under us: reload.
+        // Build JSON only after HTML wins so peak RAM holds one global render
+        // and a lost HTML CAS wastes no JSON build.
         let html_etag =
             match write_global_html_cas(state, storage, packages, expected_html_etag).await? {
                 HtmlWrite::Wrote(etag) => etag,
                 HtmlWrite::Lost => return Ok(CasOutcome::Lost),
             };
+        let json = pep691_global_json(packages).into_bytes();
         // Canonical JSON last, under CAS: its success is what consumes markers.
         let outcome = match expected_etag {
             Some(etag) => storage.put_if_match(&json_key, etag, json).await?,
@@ -4410,10 +4497,10 @@ async fn write_global_indexes_cas(
 /// Conditionally publish the global HTML for `packages`. `Ok(None)` means a peer
 /// moved it since `expected_etag` was observed — the caller must reload rather
 /// than overwrite, since its own name set is by definition stale.
-async fn write_global_html_cas(
+async fn write_global_html_cas<S: AsRef<str>>(
     state: &AppState,
     storage: &dyn Storage,
-    packages: &[String],
+    packages: &[S],
     expected_etag: &Option<String>,
 ) -> Result<HtmlWrite> {
     let key = format!("{SIMPLE_PREFIX}index.html");
@@ -4453,10 +4540,10 @@ enum HtmlWrite {
 /// object it wrote, and HTML writes are conditional, so an ETag match means the
 /// bytes are the ones that stamp describes. "Unproven" is not "wrong" — it only
 /// means the caller must fall back to comparing bytes.
-async fn global_html_proved_current(
+async fn global_html_proved_current<S: AsRef<str>>(
     storage: &dyn Storage,
     html_etag: &Option<String>,
-    packages: &[String],
+    packages: &[S],
 ) -> bool {
     let Some(html_etag) = html_etag.as_deref() else {
         return false;
@@ -4517,7 +4604,10 @@ async fn dirty_changed_block_names(
             (None, None) => true,
             _ => false,
         };
-        if same_db && Arc::ptr_eq(&seen.overlay, &snap.overlay) {
+        if same_db
+            && Arc::ptr_eq(&seen.overlay, &snap.overlay)
+            && Arc::ptr_eq(&seen.mal_superseded, &snap.mal_superseded)
+        {
             return Ok(());
         }
     }
@@ -4561,31 +4651,37 @@ async fn write_pkg_indexes(
 ) -> Result<(Vec<(String, Vec<u8>)>, bool, Option<Vec<u8>>)> {
     let (html, json, blocks_downloads) = render_pkg_views(state, storage, pkg, files).await?;
     let base = format!("{SIMPLE_PREFIX}{pkg}/");
-    let views = vec![
-        (format!("{base}index.html"), html.into_bytes()),
-        (format!("{base}index.json"), json.into_bytes()),
-    ];
-    let mut replaced_json = None;
-    for ((key, bytes), ct) in views
-        .iter()
-        .zip([SIMPLE_HTML_CONTENT_TYPE, SIMPLE_JSON_CONTENT_TYPE])
-    {
-        let replaced = put_if_changed(state, storage, key, bytes.clone(), ct).await?;
-        if ct == SIMPLE_JSON_CONTENT_TYPE {
-            replaced_json = replaced;
-        }
-    }
+    let html_key = format!("{base}index.html");
+    let json_key = format!("{base}index.json");
+    let html_bytes = html.into_bytes();
+    let json_bytes = json.into_bytes();
+    let (_, replaced_json) = futures::future::try_join(
+        put_if_changed(
+            state,
+            storage,
+            &html_key,
+            html_bytes.clone(),
+            SIMPLE_HTML_CONTENT_TYPE,
+        ),
+        put_if_changed(
+            state,
+            storage,
+            &json_key,
+            json_bytes.clone(),
+            SIMPLE_JSON_CONTENT_TYPE,
+        ),
+    )
+    .await?;
+    let views = vec![(html_key, html_bytes), (json_key, json_bytes)];
     Ok((views, blocks_downloads, replaced_json))
 }
 
-async fn write_global_indexes(
+async fn write_global_indexes<S: AsRef<str>>(
     state: &AppState,
     storage: &dyn Storage,
-    packages: &[String],
+    packages: &[S],
 ) -> Result<()> {
     let html = pep503_global_html(packages);
-    let json = pep691_global_json(packages);
-
     put_if_changed(
         state,
         storage,
@@ -4594,6 +4690,7 @@ async fn write_global_indexes(
         SIMPLE_HTML_CONTENT_TYPE,
     )
     .await?;
+    let json = pep691_global_json(packages);
     put_if_changed(
         state,
         storage,
@@ -4638,9 +4735,7 @@ mod tests {
 
         assert!(!Periodic::new(false).due(DAY), "no boot run when held back");
     }
-    use crate::app::{AccessLogFormat, ArtifactDelivery};
     use crate::buckets::{BucketHandle, BucketSet, Pinned};
-    use crate::names::PrivateNames;
     use crate::storage::test_support::InMemStorage;
     use axum::body::Body;
     use http::Response;
@@ -4695,77 +4790,12 @@ mod tests {
     /// against. The two call sites differed only in `worker_interval`, so that is
     /// the one override.
     fn test_app_state(storage: Arc<dyn Storage>, worker_interval: Duration) -> Arc<AppState> {
-        Arc::new(AppState {
-            buckets: Arc::new(crate::buckets::BucketSet::single(storage)),
-            bucket_health: None,
-            writes_fenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            uploader_user: None,
-            uploader_pass: None,
-            admin_user: None,
-            admin_pass: None,
-            read_user: None,
-            read_pass: None,
-            token_signing_key: None,
-            private: PrivateNames::default(),
-            artifact_delivery: ArtifactDelivery::Auto,
-            require_repo: crate::app::RequireRepo::Off,
-            metrics_repo_labels: false,
-            access_log: false,
-            access_log_format: AccessLogFormat::Structured,
-            trusted_proxy: false,
-            login_throttle: Default::default(),
-            worker_interval,
-            reconcile_interval: Duration::from_secs(3600),
-            quarantine_poll_interval: Duration::from_secs(30),
-            repl_sweep_interval: Duration::from_secs(300),
-            repl_sweep_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            last_request_unix: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            fanout_grace: Duration::from_secs(30),
-            intent_grace: time::Duration::seconds(900),
-            audit_on_boot: true,
-            transparency: true,
-            wait_on_upload: false,
-            wait_on_upload_timeout: Duration::from_secs(1),
-            allow_legacy_versions: false,
-            lease_ttl: Duration::from_secs(30),
-            index_cache: Arc::new(crate::cache::IndexCache::new(crate::cache::INDEX_CACHE_TTL)),
-            sidecar_cache: Default::default(),
-            project_cache: Arc::new(crate::project_cache::ProjectCache::new(
-                crate::cache::INDEX_CACHE_TTL,
-            )),
-            serve_cache: Arc::new(crate::cache::ArtifactServeCache::new(
-                crate::cache::PRESIGN_CACHE_TTL,
-            )),
-            spool_dir: std::env::temp_dir(),
-            artifact_write_semaphore: crate::app::artifact_write_semaphore(
-                crate::app::DEFAULT_MAX_CONCURRENT_ARTIFACT_WRITES,
-            ),
-            global_names: Arc::new(tokio::sync::Mutex::new(None)),
-            inventory: Arc::new(tokio::sync::Mutex::new(InventoryMap::default())),
-            used_by_refresh: Arc::new(tokio::sync::Mutex::new(())),
-            worker_nudge: Arc::new(tokio::sync::Notify::new()),
-            metrics: Arc::new(crate::metrics::Metrics::new()),
-            counters: Arc::new(crate::counters::Counters::disabled()),
-            download_board: crate::app::DownloadBoard::default(),
-            summary_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            package_stats_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            projects_page_cache: Arc::new(std::sync::Mutex::new(
-                crate::app::ProjectsPageCacheState::default(),
-            )),
-            proxy: None,
-            denylist: None,
-            proxy_stream_threshold: None,
-            started: std::time::Instant::now(),
-            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            advisory_feed: None,
-            malware_block: false,
-            malware_probe: Duration::ZERO,
-            advisories: Arc::new(std::sync::RwLock::new(Arc::new(
-                crate::advisories::AdvisoryState::default(),
-            ))),
-            advisory_reload_asap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            unloaded_feed: Arc::new(tokio::sync::Mutex::new(None)),
-        })
+        let mut state = AppState::headless(storage);
+        state.worker_interval = worker_interval;
+        state.reconcile_interval = Duration::from_secs(3600);
+        state.quarantine_poll_interval = Duration::from_secs(30);
+        state.wait_on_upload_timeout = Duration::from_secs(1);
+        Arc::new(state)
     }
 
     #[test]
@@ -4964,7 +4994,7 @@ mod tests {
 
         assert_eq!(
             global_html(&storage).await,
-            pep503_global_html(&[]),
+            pep503_global_html::<&str>(&[]),
             "a proved-current dead observation must delist the package"
         );
         assert!(
@@ -5705,7 +5735,7 @@ mod tests {
 
         assert_eq!(
             global_html(&storage).await,
-            pep503_global_html(&[]),
+            pep503_global_html::<&str>(&[]),
             "a dedupping delta must still reconcile an HTML that a crashed write stranded"
         );
     }
@@ -5808,7 +5838,7 @@ mod tests {
         );
         storage.insert(
             &format!("{SIMPLE_PREFIX}index.html"),
-            pep503_global_html(&[]).into_bytes(),
+            pep503_global_html::<&str>(&[]).into_bytes(),
         );
         let state = AppState::headless(storage.clone());
 
@@ -6522,7 +6552,7 @@ mod tests {
 
         assert_eq!(
             global_html(&storage).await,
-            pep503_global_html(&[]),
+            pep503_global_html::<&str>(&[]),
             "the retry must still drop the dead package from the global index"
         );
         let json = storage
@@ -6780,7 +6810,7 @@ mod tests {
         );
         assert_eq!(
             global_html(&storage).await,
-            pep503_global_html(&[]),
+            pep503_global_html::<&str>(&[]),
             "and must still publish the HTML for the set it wrote"
         );
     }

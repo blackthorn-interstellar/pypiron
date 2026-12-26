@@ -8063,11 +8063,11 @@ mod tests {
             (artifact.clone(), b"bytes".to_vec()),
             (
                 "simple/index.html".to_string(),
-                pypiron::render::pep503_global_html(&[]).into_bytes(),
+                pypiron::render::pep503_global_html::<&str>(&[]).into_bytes(),
             ),
             (
                 "simple/index.json".to_string(),
-                pypiron::render::pep691_global_json(&[]).into_bytes(),
+                pypiron::render::pep691_global_json::<&str>(&[]).into_bytes(),
             ),
         ]);
         assert!(delist_violations(&[kept], denied).is_empty());

@@ -260,11 +260,13 @@ async fn render_project(
     // per TTL, not one per request. The claim rides along to the `put` below and
     // releases when it drops (at the put, or on any early return here), so an
     // aborted render can't strand the key as forever-refilling.
-    let render_claim = match state.project_cache.get(&cache_key, generation) {
-        project_cache::Lookup::Fresh(cached) | project_cache::Lookup::Stale(cached) => {
-            return serve_project_page(cached, headers);
-        }
-        project_cache::Lookup::MustRender(claim) => claim,
+    let render_claim = match state
+        .project_cache
+        .get_or_wait(&cache_key, generation)
+        .await
+    {
+        Ok(cached) => return serve_project_page(cached, headers),
+        Err(claim) => claim,
     };
     // `storage` (not `pinned`, which below is the version-pinned flag) is this
     // render's captured handle (design §3), threaded to every read.
@@ -412,15 +414,22 @@ async fn render_project(
     // Representative files of the selected version — the newest carrying each
     // companion. Metadata and provenance may ride on different artifacts.
     let meta_rep = representative(&files, &selected, |f| f.core_metadata);
+    let mut degraded = false;
     let meta = match meta_rep {
-        Some(f) => load_core_metadata(storage.as_ref(), &pkg, f).await,
+        Some(f) => {
+            let (m, bad) = load_core_metadata(storage.as_ref(), &pkg, f).await;
+            degraded |= bad;
+            m
+        }
         None => None,
     };
     // The provenance shown is this one file's; the page names it.
     let provenance = match representative(&files, &selected, |f| f.provenance) {
-        Some(f) => load_provenance(storage.as_ref(), &pkg, f)
-            .await
-            .map(|p| (coremeta::strip_control_chars(&f.filename), p)),
+        Some(f) => {
+            let (p, bad) = load_provenance(storage.as_ref(), &pkg, f).await;
+            degraded |= bad;
+            p.map(|p| (coremeta::strip_control_chars(&f.filename), p))
+        }
         None => None,
     };
     // Hosted projects whose newest release requires this one, narrowed to those
@@ -483,7 +492,9 @@ async fn render_project(
         &status,
     );
     let body = bytes::Bytes::from(seal_base_url(&html, &slot));
-    state.project_cache.put(body.clone(), render_claim);
+    if !degraded {
+        state.project_cache.put(body.clone(), render_claim);
+    }
     serve_project_page(body, headers)
 }
 
@@ -662,13 +673,16 @@ pub fn rank_packages(
 
 /// The most-downloaded packages over the last 30 days, ranked busiest first and
 /// capped at 500. The uncached compute behind [`download_leaderboard`].
-async fn compute_download_board(state: &AppState) -> Vec<(String, u64)> {
+async fn compute_download_board(state: &AppState) -> (Vec<(String, u64)>, bool) {
     let to = OffsetDateTime::now_utc().date();
     let from = to.saturating_sub(time::Duration::days(29));
-    let summaries = state.counters.query_summaries("downloads", from, to).await;
+    let (summaries, degraded) = state
+        .counters
+        .query_summaries_checked("downloads", from, to)
+        .await;
     let mut ranked = rank_packages(&summaries);
     ranked.truncate(500);
-    ranked
+    (ranked, degraded)
 }
 
 /// How long a page waits for a leaderboard refresh before serving the board it
@@ -727,13 +741,15 @@ async fn download_leaderboard(state: &Arc<AppState>) -> Vec<(String, u64)> {
             let _guard = BoardRefreshGuard {
                 board: task_state.download_board.clone(),
             };
-            let board = compute_download_board(&task_state).await;
-            let mut guard = task_state
-                .download_board
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.board = Some((std::time::Instant::now(), board));
+            let (board, degraded) = compute_download_board(&task_state).await;
+            if !degraded {
+                let mut guard = task_state
+                    .download_board
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.board = Some((std::time::Instant::now(), board));
+            }
         });
     }
     let _ = tokio::time::timeout(DOWNLOAD_BOARD_WAIT, notified).await;
@@ -811,33 +827,47 @@ fn representative<'a>(
 }
 
 /// Parse a representative file's `.metadata` companion. Best-effort: any miss
-/// returns `None` and the page renders without a sidebar.
+/// returns `(None, false)`; a non-NotFound storage error logs a warning and
+/// returns `(None, true)` so the caller skips caching the degraded page.
 async fn load_core_metadata(
     storage: &dyn Storage,
     pkg: &str,
     rep: &render::FileMetadata,
-) -> Option<coremeta::CoreMetadata> {
+) -> (Option<coremeta::CoreMetadata>, bool) {
     let key = sidecar::metadata_key(&format!("{PACKAGES_PREFIX}{pkg}/{}", rep.filename));
-    let bytes = storage.get_bytes(&key).await.ok()?;
-    Some(coremeta::parse(&bytes).bounded_for_display())
+    match storage.get_bytes(&key).await {
+        Ok(bytes) => (Some(coremeta::parse(&bytes).bounded_for_display()), false),
+        Err(e) if storage::is_not_found(&e) => (None, false),
+        Err(e) => {
+            tracing::warn!(%pkg, %key, error=?e, "project page: failed to read core metadata");
+            (None, true)
+        }
+    }
 }
 
 /// Parse a representative file's relayed `.provenance` companion into its
 /// attested publisher, and check whether that attestation's in-toto subject
 /// digest binds to `rep`'s own sha256 (the bytes we serve). Best-effort: a miss
-/// or malformed bundle returns `None` and the page renders without a publisher-
-/// attestation section; an unbindable digest simply renders no checksum-match cue.
-/// The verification itself (cert chain, SCT, ECDSA) is CPU-bound, so it runs on
-/// the blocking pool — a cold project page claims no cache entry, so concurrent
-/// first hits would otherwise each burn a runtime worker on it.
+/// or malformed bundle returns `(None, false)`; a non-NotFound storage error
+/// logs a warning and returns `(None, true)` so the caller skips caching.
 async fn load_provenance(
     storage: &dyn Storage,
     pkg: &str,
     rep: &render::FileMetadata,
-) -> Option<provenance::Provenance> {
+) -> (Option<provenance::Provenance>, bool) {
     let key = sidecar::provenance_key(&format!("{PACKAGES_PREFIX}{pkg}/{}", rep.filename));
-    let bytes = storage.get_bytes(&key).await.ok()?;
-    provenance::parse_offloaded(bytes, rep.sha256.clone()).await
+    let bytes = match storage.get_bytes(&key).await {
+        Ok(bytes) => bytes,
+        Err(e) if storage::is_not_found(&e) => return (None, false),
+        Err(e) => {
+            tracing::warn!(%pkg, %key, error=?e, "project page: failed to read provenance");
+            return (None, true);
+        }
+    };
+    (
+        provenance::parse_offloaded(bytes, rep.sha256.clone()).await,
+        false,
+    )
 }
 
 /// Build the request-derived context both pages share. The base URL honors a
@@ -855,6 +885,7 @@ pub fn page_context(state: &AppState, headers: &HeaderMap) -> html::PageContext 
             ArtifactDelivery::Stream => "stream",
         },
         reads_authenticated: state.read_credential().is_some(),
+        writes_fenced: state.mutations_fenced(),
         uptime_secs: state.started.elapsed().as_secs(),
     }
 }

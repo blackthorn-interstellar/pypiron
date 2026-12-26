@@ -90,7 +90,7 @@ def test_failed_store_does_not_stall_the_next_release(disk_server, tmp_path):
     broken = make_wheel(pkg, "2.0", tmp_path)
     squat = disk_server["data_dir"] / "packages" / pkg / f"{broken.name}.meta.json"
     squat.mkdir()
-    upload_legacy(disk_server["legacy"], broken, expect_status=500, **creds)
+    upload_legacy(disk_server["legacy"], broken, expect_status=503, **creds)
     squat.rmdir()
 
     nxt = make_wheel(pkg, "3.0", tmp_path)

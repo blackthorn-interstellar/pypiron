@@ -1055,6 +1055,13 @@ pub trait Storage: Send + Sync {
         Ok(None)
     }
 
+    /// Like [`stored_size`](Self::stored_size), also returning the backend's
+    /// HEAD `ETag` when available so callers that verify size and then probe
+    /// the S3 ETag pay one HEAD instead of two.
+    async fn stored_head(&self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        Ok(self.stored_size(key).await?.map(|size| (size, None)))
+    }
+
     /// Serve an artifact as an HTTP response, honoring a `Range` header.
     /// Each backend uses its native range machinery (seek for disk, S3's own
     /// validation for S3). Errors mean "not found" to the caller. Also the
@@ -1286,6 +1293,17 @@ pub trait Storage: Send + Sync {
         _md5_hex: &str,
     ) -> Result<Option<StoreChecksum>> {
         Ok(None)
+    }
+
+    /// Like [`store_content_checksum`](Self::store_content_checksum), reusing
+    /// `(size, e_tag)` from a HEAD the caller already performed.
+    async fn store_content_checksum_with_head(
+        &self,
+        key: &str,
+        md5_hex: &str,
+        _head: Option<(u64, Option<&str>)>,
+    ) -> Result<Option<StoreChecksum>> {
+        self.store_content_checksum(key, md5_hex).await
     }
 }
 
@@ -1626,7 +1644,7 @@ pub async fn bounded_artifact_write<T>(
 /// D1's verdict on one object, with the *evidence* kept: a caller about to
 /// destroy its own write has to know whether the HEAD came back and condemned
 /// the object, or never came back at all. Both are errors; only one is proof.
-enum SizeCheck {
+pub(crate) enum SizeCheck {
     Ok,
     /// The HEAD came back and the object is not the bytes we wrote.
     Wrong(anyhow::Error),
@@ -1635,30 +1653,48 @@ enum SizeCheck {
     Unknown(anyhow::Error),
 }
 
-async fn check_stored_size(storage: &dyn Storage, key: &str, expected_size: u64) -> SizeCheck {
-    let stored = match storage.stored_size(key).await {
-        Ok(Some(stored)) => stored,
-        // Already absent: there is nothing here to condemn, and by the time a
-        // delete landed the key could hold a *successor* object some other
-        // writer created in the gap.
+async fn check_stored_head(
+    storage: &dyn Storage,
+    key: &str,
+    expected_size: u64,
+) -> (SizeCheck, Option<(u64, Option<String>)>) {
+    let (stored, etag) = match storage.stored_head(key).await {
+        Ok(Some((stored, etag))) => (stored, etag),
         Ok(None) => {
-            return SizeCheck::Unknown(anyhow!(
-                "artifact {key} vanished immediately after a create success"
-            ))
+            return (
+                SizeCheck::Unknown(anyhow!(
+                    "artifact {key} vanished immediately after a create success"
+                )),
+                None,
+            );
         }
         Err(error) => {
-            return SizeCheck::Unknown(
-                error.context(format!("HEAD {key} to verify the stored artifact")),
-            )
+            return (
+                SizeCheck::Unknown(
+                    error.context(format!("HEAD {key} to verify the stored artifact")),
+                ),
+                None,
+            );
         }
     };
     if stored == expected_size {
-        SizeCheck::Ok
+        (SizeCheck::Ok, Some((stored, etag)))
     } else {
-        SizeCheck::Wrong(anyhow!(
-            "artifact {key} stored {stored} bytes, expected {expected_size} (write landed corrupt)"
-        ))
+        (
+            SizeCheck::Wrong(anyhow!(
+                "artifact {key} stored {stored} bytes, expected {expected_size} (write landed corrupt)"
+            )),
+            Some((stored, etag)),
+        )
     }
+}
+
+pub(crate) async fn check_stored_size(
+    storage: &dyn Storage,
+    key: &str,
+    expected_size: u64,
+) -> SizeCheck {
+    check_stored_head(storage, key, expected_size).await.0
 }
 
 /// D1: HEAD `key` and require the stored object is exactly `expected_size`
@@ -1747,6 +1783,21 @@ pub async fn store_artifact_verified(
     content_type: Option<&str>,
     existing: Existing<'_>,
 ) -> Result<bool> {
+    store_artifact_verified_with_head(storage, key, body, expected_size, content_type, existing)
+        .await
+        .map(|(created, _)| created)
+}
+
+/// Like [`store_artifact_verified`], also returning the `(size, e_tag)` from
+/// the confirming HEAD when this call created the object.
+pub(crate) async fn store_artifact_verified_with_head(
+    storage: &dyn Storage,
+    key: &str,
+    body: ArtifactBody<'_>,
+    expected_size: u64,
+    content_type: Option<&str>,
+    existing: Existing<'_>,
+) -> Result<(bool, Option<(u64, Option<String>)>)> {
     // Consume owned `Bytes` directly under `Existing::Reject` so the common
     // upload path never clones the whole buffer just in case a repair is needed.
     let (created, repair_body) = match (body, matches!(existing, Existing::Repair(_))) {
@@ -1781,45 +1832,28 @@ pub async fn store_artifact_verified(
         }
     };
     if created {
-        return match check_stored_size(storage, key, expected_size).await {
-            SizeCheck::Ok => Ok(true),
-            // The HEAD condemned it: our own just-created object is corrupt, so
-            // drop it and an immutable retry is not permanently blocked by a
-            // 409 against debris only this writer could have left. Safe only
-            // because the HEAD proved these are bytes no reader may adopt — a
-            // concurrent replication copy that deduped against this key
-            // compares the sha and refuses them too.
+        let (check, head) = check_stored_head(storage, key, expected_size).await;
+        return match check {
+            SizeCheck::Ok => Ok((true, head)),
             SizeCheck::Wrong(error) => {
                 if matches!(existing, Existing::Reject) {
                     let _ = storage.delete_keys(&[key.to_string()]).await;
                 }
                 Err(error)
             }
-            // The HEAD never answered, so "corrupt" is a guess, and deleting on
-            // a guess destroys acked bytes: the key is immutable and
-            // content-addressed, so a concurrent replication copy of the *same*
-            // bytes deduped against this very object, called it landed, and is
-            // on its way to publish the sidecar that names it. Fail the write
-            // loudly and leave the object standing — a wrong-sha body is
-            // repairable later (`Existing::Repair`, `artifact_leg`); a deleted
-            // one under a published sidecar is silent corruption.
             SizeCheck::Unknown(error) => Err(error),
         };
     }
     let expected_sha = match existing {
-        Existing::Reject => return Ok(false),
+        Existing::Reject => return Ok((false, None)),
         Existing::Repair(sha) => sha,
     };
     let (current_sha, _) = stream_sha256(storage, key)
         .await
         .with_context(|| format!("read back already-present artifact {key}"))?;
     if current_sha == expected_sha {
-        return Ok(false);
+        return Ok((false, None));
     }
-    // A wrong-sha body under an immutable key is stale crash debris (e.g. a
-    // zero-byte object a 200-acked-but-failed write left behind). Overwrite it
-    // with the correct bytes (streaming when spooled) and re-verify, so heal
-    // converges without loading multi-GiB artifacts into RAM.
     tracing::warn!(
         key = %key,
         expected_sha = %expected_sha,
@@ -1852,7 +1886,7 @@ pub async fn store_artifact_verified(
             "artifact {key} still wrong after repair: stored {after_sha}, expected {expected_sha}"
         );
     }
-    Ok(true)
+    Ok((true, None))
 }
 
 /// Create `key` if absent — bounded (D3) and, on a create success, verified
@@ -3376,14 +3410,18 @@ impl Storage for ObjectStorage {
         }
     }
 
-    async fn stored_size(&self, key: &str) -> Result<Option<u64>> {
+    async fn stored_head(&self, key: &str) -> Result<Option<(u64, Option<String>)>> {
         match self.store.head(&self.oskey(key)).await {
-            Ok(meta) => Ok(Some(meta.size)),
+            Ok(meta) => Ok(Some((meta.size, meta.e_tag))),
             Err(e) => match self.classify_get(e, "head", key) {
                 None => Ok(None),
                 Some(err) => Err(err),
             },
         }
+    }
+
+    async fn stored_size(&self, key: &str) -> Result<Option<u64>> {
+        Ok(self.stored_head(key).await?.map(|(size, _)| size))
     }
 
     async fn presign_get(&self, key: &str, expires: std::time::Duration) -> Result<Option<String>> {
@@ -3826,27 +3864,29 @@ impl Storage for ObjectStorage {
         key: &str,
         md5_hex: &str,
     ) -> Result<Option<StoreChecksum>> {
+        self.store_content_checksum_with_head(key, md5_hex, None)
+            .await
+    }
+
+    async fn store_content_checksum_with_head(
+        &self,
+        key: &str,
+        md5_hex: &str,
+        head: Option<(u64, Option<&str>)>,
+    ) -> Result<Option<StoreChecksum>> {
         match self.backend {
-            // The SSE-S3/unencrypted single-part ETag is the content MD5: bind it
-            // and gate the write on it. An SSE-KMS/SSE-C single-part ETag is also
-            // 32 hex but NOT the plaintext MD5, and a corrupt store looks the same
-            // — [`probe_s3_home_write`] disambiguates with a size-bounded re-read;
-            // a multipart/absent ETag is not a plaintext digest and stays
-            // size-only. One HEAD on the happy path.
             "s3" => {
-                let meta = match self.store.head(&self.oskey(key)).await {
-                    Ok(meta) => meta,
-                    Err(e) => match self.classify_get(e, "head", key) {
-                        None => return Ok(None),
-                        Some(err) => return Err(err),
+                let (size, e_tag) = match head {
+                    Some((size, e_tag)) => (size, e_tag.map(str::to_string)),
+                    None => match self.store.head(&self.oskey(key)).await {
+                        Ok(meta) => (meta.size, meta.e_tag),
+                        Err(e) => match self.classify_get(e, "head", key) {
+                            None => return Ok(None),
+                            Some(err) => return Err(err),
+                        },
                     },
                 };
-                match probe_s3_home_write(
-                    meta.e_tag.as_deref(),
-                    md5_hex,
-                    meta.size,
-                    MULTIPART_THRESHOLD,
-                ) {
+                match probe_s3_home_write(e_tag.as_deref(), md5_hex, size, MULTIPART_THRESHOLD) {
                     HomeWriteProbe::Bind => Ok(Some(StoreChecksum::md5(md5_hex))),
                     // Multipart/absent ETag, or a divergent ETag on an object too
                     // large to re-read cheaply: keep the size-only check.
@@ -3990,6 +4030,9 @@ impl Storage for FaultInjectStorage {
     async fn stored_size(&self, key: &str) -> Result<Option<u64>> {
         self.inner.stored_size(key).await
     }
+    async fn stored_head(&self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        self.inner.stored_head(key).await
+    }
     async fn serve_artifact(&self, key: &str, range: Option<&str>) -> Result<Response<Body>> {
         self.inner.serve_artifact(key, range).await
     }
@@ -4034,6 +4077,16 @@ impl Storage for FaultInjectStorage {
         md5_hex: &str,
     ) -> Result<Option<StoreChecksum>> {
         self.inner.store_content_checksum(key, md5_hex).await
+    }
+    async fn store_content_checksum_with_head(
+        &self,
+        key: &str,
+        md5_hex: &str,
+        head: Option<(u64, Option<&str>)>,
+    ) -> Result<Option<StoreChecksum>> {
+        self.inner
+            .store_content_checksum_with_head(key, md5_hex, head)
+            .await
     }
 
     // Delegate the copy family too: inheriting the defaults made a

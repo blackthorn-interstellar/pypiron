@@ -52,6 +52,10 @@ pub(crate) async fn health() -> Response<Body> {
 /// `200 {"status":"ready"}`; a storage error is `503 {"status":"degraded"}`.
 /// The read pin is the bucket this node actually reads from, so a node whose near
 /// bucket is down reports not-ready while liveness stays up.
+/// Timeout for `/ready`'s storage probe so a hung bucket answers 503 promptly
+/// instead of inheriting the 120s request timeout.
+const READY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> {
     if state
         .shutting_down
@@ -65,10 +69,22 @@ pub(crate) async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> 
         );
     }
     let probe = format!("{SIMPLE_PREFIX}index.json");
-    let (status, body) = match state.read_pin().storage.head_exists(&probe).await {
-        Ok(_) => (StatusCode::OK, r#"{"status":"ready"}"#),
-        Err(e) => {
+    let (status, body) = match tokio::time::timeout(
+        READY_PROBE_TIMEOUT,
+        state.read_pin().storage.head_exists(&probe),
+    )
+    .await
+    {
+        Ok(Ok(_)) => (StatusCode::OK, r#"{"status":"ready"}"#),
+        Ok(Err(e)) => {
             warn!(error=?e, "ready: storage probe failed");
+            (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"degraded"}"#)
+        }
+        Err(_) => {
+            warn!(
+                timeout_secs = READY_PROBE_TIMEOUT.as_secs(),
+                "ready: storage probe timed out"
+            );
             (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"degraded"}"#)
         }
     };
@@ -176,20 +192,26 @@ async fn cached_summaries(
             }
         }
     }
-    let summaries = Arc::new(state.counters.query_summaries(metric, from, to).await);
-    let mut guard = state
-        .summary_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.insert(metric.to_string(), (Instant::now(), summaries.clone()));
-    // Bound the map: drop expired entries once past the cap, and clear outright
-    // if the live set still exceeds it (a caller cycling `:metric` can't grow it
-    // without bound). Callers only reach here with an allowlisted metric name,
-    // so this never fires today; it survives a second metric being added.
-    if guard.len() > SUMMARY_CACHE_MAX_METRICS {
-        guard.retain(|_, (at, _)| at.elapsed() < SUMMARY_CACHE_TTL);
+    let (summaries, degraded) = state
+        .counters
+        .query_summaries_checked(metric, from, to)
+        .await;
+    let summaries = Arc::new(summaries);
+    if !degraded {
+        let mut guard = state
+            .summary_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(metric.to_string(), (Instant::now(), summaries.clone()));
+        // Bound the map: drop expired entries once past the cap, and clear outright
+        // if the live set still exceeds it (a caller cycling `:metric` can't grow it
+        // without bound). Callers only reach here with an allowlisted metric name,
+        // so this never fires today; it survives a second metric being added.
         if guard.len() > SUMMARY_CACHE_MAX_METRICS {
-            guard.clear();
+            guard.retain(|_, (at, _)| at.elapsed() < SUMMARY_CACHE_TTL);
+            if guard.len() > SUMMARY_CACHE_MAX_METRICS {
+                guard.clear();
+            }
         }
     }
     summaries
@@ -220,19 +242,25 @@ pub(crate) async fn cached_package_series(
             }
         }
     }
-    let series = Arc::new(state.counters.query_package(metric, pkg, from, to).await);
-    let mut guard = state
-        .package_stats_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.insert(cache_key, (Instant::now(), series.clone()));
-    // Bound the map: past the cap drop expired entries, and clear outright if the
-    // live set still exceeds it — `:package` is a high-cardinality read-gated path
-    // param, so a caller cycling it can't grow the map without bound.
-    if guard.len() > PACKAGE_STATS_CACHE_MAX {
-        guard.retain(|_, (at, _)| at.elapsed() < SUMMARY_CACHE_TTL);
+    let (series, degraded) = state
+        .counters
+        .query_package_checked(metric, pkg, from, to)
+        .await;
+    let series = Arc::new(series);
+    if !degraded {
+        let mut guard = state
+            .package_stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(cache_key, (Instant::now(), series.clone()));
+        // Bound the map: past the cap drop expired entries, and clear outright if the
+        // live set still exceeds it — `:package` is a high-cardinality read-gated path
+        // param, so a caller cycling it can't grow the map without bound.
         if guard.len() > PACKAGE_STATS_CACHE_MAX {
-            guard.clear();
+            guard.retain(|_, (at, _)| at.elapsed() < SUMMARY_CACHE_TTL);
+            if guard.len() > PACKAGE_STATS_CACHE_MAX {
+                guard.clear();
+            }
         }
     }
     series
@@ -807,8 +835,13 @@ pub(crate) async fn mint_token(
         token::Role::Admin => state.is_admin(&headers),
     };
     if !granted {
+        let status = if state.authenticates(&headers) {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
         return Err((
-            StatusCode::UNAUTHORIZED,
+            status,
             format!("the supplied credential does not grant {role} (cannot mint a {role} token)"),
         ));
     }

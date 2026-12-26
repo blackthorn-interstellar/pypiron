@@ -239,6 +239,11 @@ pub struct AdvisoryState {
     /// the fix overlay holds their current rules, if any. A withdrawn "fix"
     /// stops exempting within a probe interval, not a day.
     pub fix_superseded: Arc<HashSet<String>>,
+    /// `MAL-*` advisory ids the probe re-read since the baseline loaded (edited,
+    /// narrowed, or withdrawn). Baseline block rules for these ids are ignored;
+    /// the block overlay holds their current rules, if any. A withdrawn or
+    /// narrowed baseline `MAL-*` stops blocking within a probe interval.
+    pub mal_superseded: Arc<HashSet<String>>,
     /// Worker-derived `quarantined` projects (rung 5), consulted by the byte
     /// gate. Carried across feed reloads; swapped by its own etag-gated reload.
     pub quarantined: HashSet<String>,
@@ -285,7 +290,8 @@ impl AdvisoryState {
     }
 
     /// The `MAL-*` ids blocking `(name_norm, version)` across the baseline block
-    /// set ∪ the probe overlay (deduped by id, union of matches — fail-closed).
+    /// set (minus ids the probe superseded) ∪ the probe overlay (deduped by id,
+    /// union of matches — fail-closed).
     /// Owned strings because the two sources are separate maps. `name_norm` must
     /// already be [`crate::names::normalize_pkg_name`]-normalized.
     pub fn blocking(&self, name_norm: &str, version: Option<&str>) -> Vec<String> {
@@ -295,6 +301,7 @@ impl AdvisoryState {
             .map(|db| blocking_advisories(db, name_norm, version))
             .unwrap_or_default()
             .into_iter()
+            .filter(|id| !self.mal_superseded.contains(*id))
             .map(str::to_string)
             .collect();
         for id in block_hits(&self.overlay, name_norm, version) {
@@ -306,16 +313,17 @@ impl AdvisoryState {
     }
 
     /// Whether malware blocking refuses `filename` of `name_norm` — the same
-    /// baseline ∪ probe-overlay set [`Self::blocking`] reads, without the id
-    /// list. The listing scrub's predicate, so a hidden file is exactly one the
-    /// byte gate would refuse.
+    /// baseline (minus superseded) ∪ probe-overlay set [`Self::blocking`] reads,
+    /// without the id list. The listing scrub's predicate, so a hidden file is
+    /// exactly one the byte gate would refuse.
     pub fn blocks_file(&self, name_norm: &str, filename: &str) -> bool {
         let version = crate::names::infer_version_from_filename(filename);
         let version = version.as_deref();
-        self.db
-            .as_ref()
-            .is_some_and(|db| !blocking_advisories(db, name_norm, version).is_empty())
-            || !block_hits(&self.overlay, name_norm, version).is_empty()
+        self.db.as_ref().is_some_and(|db| {
+            blocking_advisories(db, name_norm, version)
+                .into_iter()
+                .any(|id| !self.mal_superseded.contains(id))
+        }) || !block_hits(&self.overlay, name_norm, version).is_empty()
     }
 
     /// The names whose effective block rules (baseline then overlay) differ
@@ -330,6 +338,7 @@ impl AdvisoryState {
             baseline
                 .into_iter()
                 .flatten()
+                .filter(|rule| !state.mal_superseded.contains(&rule.id))
                 .chain(state.overlay.get(name).into_iter().flatten())
                 .cloned()
                 .collect()
@@ -369,6 +378,15 @@ impl AdvisoryState {
             .as_ref()
             .is_some_and(|db| hit(db.fixes(), &|id| self.fix_superseded.contains(id)))
             || hit(&self.fix_overlay, &|_| false)
+    }
+
+    /// Zero-alloc fast check for whether any baseline or overlay `MAL-*` rule
+    /// exists for `name_norm`.
+    pub fn has_block_rules_for(&self, name_norm: &str) -> bool {
+        self.db
+            .as_ref()
+            .is_some_and(|db| db.block_rules(name_norm).is_some())
+            || self.overlay.contains_key(name_norm)
     }
 
     /// Whether anything can block yet: a loaded baseline, or a non-empty probe
@@ -527,6 +545,15 @@ pub async fn fetch_feed_bytes(feed: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Total wall-clock budget for downloading the advisory zip snapshot.
+/// Generous for a ~32–256 MiB feed over a slow link while stopping a trickling
+/// upstream from wedging the advisory worker indefinitely.
+const FEED_FETCH_BUDGET: Duration = Duration::from_secs(300);
+
+/// Total wall-clock budget across all range-doubling iterations of one CSV
+/// probe walk.
+const CSV_WALK_BUDGET: Duration = Duration::from_secs(120);
+
 /// Conditional GET of a URL feed, size-capped. A `304` short-circuits with no
 /// body; otherwise the ETag rides back for the next poll.
 async fn fetch_url(
@@ -544,7 +571,7 @@ async fn fetch_url(
         client,
         guard,
         parsed,
-        None,
+        Some(FEED_FETCH_BUDGET),
         |req, _hop| match if_none_match {
             Some(tag) => req.header(reqwest::header::IF_NONE_MATCH, tag),
             None => req,
@@ -674,6 +701,7 @@ async fn load_from_storage(storage: &dyn Storage) -> Result<Option<AdvisoryState
         overlay: Arc::default(),
         fix_overlay: Arc::default(),
         fix_superseded: Arc::default(),
+        mal_superseded: Arc::default(),
         quarantined: loaded.set,
         quarantined_etag: loaded.etag,
         quarantined_epoch: loaded.epoch,
@@ -790,6 +818,7 @@ async fn obtain_from_source(storage: &dyn Storage, feed: &str) -> Option<Advisor
         overlay: Arc::default(),
         fix_overlay: Arc::default(),
         fix_superseded: Arc::default(),
+        mal_superseded: Arc::default(),
         quarantined: loaded.set,
         quarantined_etag: loaded.etag,
         quarantined_epoch: loaded.epoch,
@@ -1081,6 +1110,7 @@ fn adopt_snapshot(
         overlay: Arc::default(),
         fix_overlay: Arc::default(),
         fix_superseded: Arc::default(),
+        mal_superseded: Arc::default(),
         ..(**guard).clone()
     });
     true
@@ -1998,26 +2028,29 @@ impl OverlayRule for FixRule {
     }
 }
 
-/// One probe cycle's changes. `fix_seen` is every vulnerability advisory id the
-/// cycle re-read: its baseline rules are superseded and its overlay rules
-/// replaced by `fix_added` (empty for a withdrawal).
+/// One probe cycle's changes. `mal_seen` / `fix_seen` are every malware /
+/// vulnerability advisory id the cycle re-read: their baseline rules are
+/// superseded and their overlay rules replaced by `added` / `fix_added`
+/// (empty for a withdrawal).
 #[derive(Default)]
 struct ProbeDelta {
     added: Vec<(String, MalRule)>,
-    withdrawn: HashSet<String>,
+    mal_seen: HashSet<String>,
     fix_added: Vec<(String, FixRule)>,
     fix_seen: HashSet<String>,
 }
 
 impl ProbeDelta {
     fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.withdrawn.is_empty() && self.fix_seen.is_empty()
+        self.added.is_empty() && self.mal_seen.is_empty() && self.fix_seen.is_empty()
     }
 }
 
-/// Swap the probe overlays in the shared slot: upsert `added`, remove `withdrawn`,
-/// replace the fix rules of every `fix_seen` id, carrying the baseline/quarantine forward under the write lock (refcount bumps,
-/// no await, no deep clone of the db). Shared byte-gate reads stay lock-cheap.
+/// Swap the probe overlays in the shared slot: replace the rules of every
+/// `mal_seen` / `fix_seen` id and mark those ids superseded in the baseline,
+/// carrying the baseline/quarantine forward under the write lock (refcount
+/// bumps, no await, no deep clone of the db). Shared byte-gate reads stay
+/// lock-cheap.
 ///
 /// `aligned_sha` is the baseline snapshot sha this cycle's overlay was computed
 /// against. A daily-baseline reload can swap the snapshot mid-cycle (its fresher
@@ -2035,13 +2068,16 @@ fn apply_probe_overlay(
         return; // baseline swapped under us; the next cycle re-baselines
     }
     let mut overlay = (*guard.overlay).clone();
-    merge_overlay(&mut overlay, delta.added, &delta.withdrawn);
+    merge_overlay(&mut overlay, delta.added, &delta.mal_seen);
+    let mut mal_superseded = (*guard.mal_superseded).clone();
+    mal_superseded.extend(delta.mal_seen);
     let mut fix_overlay = (*guard.fix_overlay).clone();
     merge_overlay(&mut fix_overlay, delta.fix_added, &delta.fix_seen);
     let mut fix_superseded = (*guard.fix_superseded).clone();
     fix_superseded.extend(delta.fix_seen);
     *guard = Arc::new(AdvisoryState {
         overlay: Arc::new(overlay),
+        mal_superseded: Arc::new(mal_superseded),
         fix_overlay: Arc::new(fix_overlay),
         fix_superseded: Arc::new(fix_superseded),
         ..(**guard).clone()
@@ -2068,17 +2104,28 @@ impl ProbeSource {
     /// Conditional, ranged GET of the modified-id CSV. `Ok(None)` on a 304 (the
     /// common poll). `is_full` is inferred from a short read: asking for `end`
     /// bytes and getting fewer means EOF, so the whole file is in hand.
-    async fn fetch_csv(&self, if_none_match: Option<&str>, end: u64) -> Result<Option<CsvFetch>> {
+    async fn fetch_csv(
+        &self,
+        if_none_match: Option<&str>,
+        end: u64,
+        budget: Duration,
+    ) -> Result<Option<CsvFetch>> {
         let url = format!("{}/modified_id.csv", self.base);
         let parsed = reqwest::Url::parse(&url).with_context(|| format!("parsing {url}"))?;
         let range = format!("bytes=0-{}", end.saturating_sub(1));
-        let resp = guarded_get_with(&self.client, &self.guard, parsed, None, |req, _hop| {
-            let req = req.header(reqwest::header::RANGE, &range);
-            match if_none_match {
-                Some(tag) => req.header(reqwest::header::IF_NONE_MATCH, tag),
-                None => req,
-            }
-        })
+        let resp = guarded_get_with(
+            &self.client,
+            &self.guard,
+            parsed,
+            Some(budget),
+            |req, _hop| {
+                let req = req.header(reqwest::header::RANGE, &range);
+                match if_none_match {
+                    Some(tag) => req.header(reqwest::header::IF_NONE_MATCH, tag),
+                    None => req,
+                }
+            },
+        )
         .await
         .with_context(|| format!("fetching {url}"))?;
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -2139,11 +2186,18 @@ async fn walk_csv(
     etag: Option<&str>,
     watermark: Option<OffsetDateTime>,
 ) -> Result<CsvWalk> {
+    let deadline = std::time::Instant::now() + CSV_WALK_BUDGET;
     let mut end = PROBE_CSV_START_BYTES;
     // Only the first request is conditional; a doubling already knows it changed.
     let mut conditional = etag;
     loop {
-        let Some(fetch) = source.fetch_csv(conditional, end).await? else {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                anyhow::anyhow!("malware probe CSV walk exceeded {CSV_WALK_BUDGET:?}")
+            })?;
+        let Some(fetch) = source.fetch_csv(conditional, end, remaining).await? else {
             return Ok(CsvWalk::NotModified);
         };
         conditional = None;
@@ -2257,8 +2311,8 @@ async fn probe_once(ctx: &RefreshCtx<'_>, feed: &str, memo: &mut ProbeMemo) -> R
         } else {
             adv.id.clone()
         };
+        delta.mal_seen.insert(id.clone());
         if adv.withdrawn.is_some() {
-            delta.withdrawn.insert(id.clone());
             withdrawn_ids.push(id);
         } else {
             let rules = mal_rules(&adv);
@@ -2786,6 +2840,77 @@ mod tests {
         );
         let later = now + settle;
         assert!(!AdvisoryState::read(&slot).security_fix("certlib", "2.0", up, later, settle));
+    }
+
+    #[test]
+    fn probe_withdrawal_and_narrowing_supersede_baseline_mal_advisory() {
+        let base = parse_feed(&osv_zip(&[(
+            "m.json",
+            serde_json::json!({
+                "id": "MAL-2026-1",
+                "modified": "2026-01-01T00:00:00Z",
+                "affected": [{
+                    "package": {"name": "evil", "ecosystem": "PyPI"},
+                    "versions": ["1.0.0", "2.0.0"],
+                }],
+            }),
+        )]))
+        .unwrap();
+        let initial = AdvisoryState {
+            db: Some(Arc::new(base)),
+            ..AdvisoryState::default()
+        };
+        let slot = RwLock::new(Arc::new(initial.clone()));
+        assert_eq!(
+            AdvisoryState::read(&slot).blocking("evil", Some("1.0.0")),
+            ["MAL-2026-1"]
+        );
+        assert!(AdvisoryState::read(&slot).blocks_file("evil", "evil-2.0.0-py3-none-any.whl"));
+
+        // Probe sees MAL-2026-1 narrowed to 1.0.0 only: 2.0.0 must unblock right away.
+        let narrowed: OsvAdvisory = serde_json::from_value(serde_json::json!({
+            "id": "MAL-2026-1",
+            "modified": "2026-01-02T00:00:00Z",
+            "affected": [{
+                "package": {"name": "evil", "ecosystem": "PyPI"},
+                "versions": ["1.0.0"],
+            }],
+        }))
+        .unwrap();
+        apply_probe_overlay(
+            &slot,
+            None,
+            ProbeDelta {
+                added: mal_rules(&narrowed),
+                mal_seen: HashSet::from(["MAL-2026-1".to_string()]),
+                ..ProbeDelta::default()
+            },
+        );
+        let after_narrow = AdvisoryState::read(&slot);
+        assert_eq!(after_narrow.blocking("evil", Some("1.0.0")), ["MAL-2026-1"]);
+        assert!(after_narrow.blocking("evil", Some("2.0.0")).is_empty());
+        assert!(!after_narrow.blocks_file("evil", "evil-2.0.0-py3-none-any.whl"));
+        assert_eq!(
+            after_narrow.block_names_changed_since(Some(&initial)),
+            ["evil"]
+        );
+
+        // Probe sees MAL-2026-1 withdrawn: 1.0.0 unblocks too.
+        apply_probe_overlay(
+            &slot,
+            None,
+            ProbeDelta {
+                mal_seen: HashSet::from(["MAL-2026-1".to_string()]),
+                ..ProbeDelta::default()
+            },
+        );
+        let after_withdraw = AdvisoryState::read(&slot);
+        assert!(after_withdraw.blocking("evil", Some("1.0.0")).is_empty());
+        assert!(!after_withdraw.blocks_file("evil", "evil-1.0.0-py3-none-any.whl"));
+        assert_eq!(
+            after_withdraw.block_names_changed_since(Some(&after_narrow)),
+            ["evil"]
+        );
     }
 
     #[test]

@@ -106,3 +106,50 @@ def test_admin_uploads_a_wheel_over_one_gib(disk_server, tmp_path):
     doc = wait_for_file_in_index(disk_server["simple"], name, wheel.name)
     (listed,) = [f for f in doc["files"] if f["filename"] == wheel.name]
     assert listed["size"] == size
+
+
+def test_chunked_upload_over_limit_returns_413(disk_server):
+    """A chunked upload with no Content-Length that crosses the uploader's 1 GiB
+    cap must return 413 Payload Too Large rather than 400."""
+    boundary = "chunkedlimitboundary"
+    head = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name=":action"\r\n\r\nfile_upload\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="name"\r\n\r\nchunkedbig\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="version"\r\n\r\n1.0\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="content"; filename="chunkedbig-1.0-py3-none-any.whl"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    chunk = b"\0" * (1 << 20)
+    tail = f"\r\n--{boundary}--\r\n".encode()
+
+    conn = http.client.HTTPConnection(disk_server["bind"], timeout=60)
+    try:
+        conn.putrequest("POST", "/legacy/")
+        conn.putheader(
+            "Authorization", _auth(disk_server["uploader_user"], disk_server["uploader_password"])
+        )
+        conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+
+        def _send_chunk(data: bytes) -> None:
+            conn.send(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+
+        try:
+            _send_chunk(head)
+            for _ in range(1025):  # 1 GiB + 1 MiB
+                _send_chunk(chunk)
+            _send_chunk(tail)
+            conn.send(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+        resp = conn.getresponse()
+        body = resp.read()
+        assert resp.status == 413, (resp.status, body[:200])
+    finally:
+        conn.close()

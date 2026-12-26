@@ -999,6 +999,27 @@ def test_empty_config_package_list_refuses_startup(pypiron_bin, tmp_path):
     assert "include-packages" in out, out
 
 
+def test_proxy_simple_index_serves_gzip_when_accepted(proxy_pair, tmp_path):
+    """A proxied `/simple/<pkg>/` listing at least 1 KiB should honor
+    `Accept-Encoding: gzip` and return valid gzip bytes."""
+    import gzip
+
+    upstream, proxy = proxy_pair["upstream"], proxy_pair["proxy"]
+    pkg = "gzipproxy"
+    for i in range(12):
+        wheel = make_wheel(pkg, f"1.{i}.0", tmp_path)
+        _upload(upstream, wheel, pkg)
+
+    code, body, headers = http_get(
+        f"{proxy['simple']}{pkg}/",
+        headers={"Accept": ACCEPT_PEP691, "Accept-Encoding": "gzip"},
+    )
+    assert code == 200
+    assert headers.get("content-encoding") == "gzip", headers
+    doc = json.loads(gzip.decompress(body))
+    assert len(doc["files"]) == 12
+
+
 def test_invalid_inline_private_pattern_refuses_startup(pypiron_bin, tmp_path):
     """Only the pattern *file* has a comment syntax. An inline entry that is not
     a valid pattern must refuse startup, never be skipped: a name the operator

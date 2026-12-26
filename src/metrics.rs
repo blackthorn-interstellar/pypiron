@@ -758,7 +758,8 @@ impl Metrics {
                     let v = map[tag][r];
                     if v > 0 {
                         out.push_str(&format!(
-                            "pypiron_repo_requests_total{{repo=\"{tag}\",route=\"{route}\"}} {v}\n"
+                            "pypiron_repo_requests_total{{repo=\"{}\",route=\"{route}\"}} {v}\n",
+                            prometheus_label(tag)
                         ));
                     }
                 }
@@ -1244,5 +1245,16 @@ mod tests {
         assert!(!text.contains("and-another"));
         assert!(text.contains("pypiron_repo_requests_total{repo=\"_overflow\",route=\"simple\"} 2"));
         assert!(text.contains("pypiron_repo_requests_total{repo=\"tag0\",route=\"simple\"} 2"));
+    }
+
+    #[test]
+    fn repo_label_escapes_quotes_backslashes_and_newlines() {
+        let m = Metrics::new();
+        m.record_repo("org/\"a\\b\nc", Route::Simple);
+        let text = m.render();
+        assert!(
+            text.contains(r#"pypiron_repo_requests_total{repo="org/\"a\\b\nc",route="simple"} 1"#),
+            "escaped repo label missing in:\n{text}"
+        );
     }
 }

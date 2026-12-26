@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Args as ClapArgs;
 
 use crate::advisories::AdvisoryState;
@@ -169,10 +169,34 @@ pub async fn run_verify(
     malware_block: bool,
 ) -> Result<bool> {
     args.storage.require_existing_disk_root()?;
-    let storage = args.storage.build().await?;
-    let denylist = crate::worker::enforced_denylist(storage.as_ref(), fallback).await?;
+    let storages = args.storage.build_all().await?;
+    let names = args.storage.bucket_names();
+    let multi = storages.len() > 1;
+    let mut all_clean = true;
+    for (i, storage) in storages.iter().enumerate() {
+        let bucket_name = names.get(i).map(String::as_str).unwrap_or("?");
+        if multi {
+            println!("=== bucket {bucket_name} ===");
+        }
+        let clean = verify_one_bucket(storage.as_ref(), args.deep, fallback, malware_block)
+            .await
+            .with_context(|| format!("verifying bucket {bucket_name}"))?;
+        if !clean {
+            all_clean = false;
+        }
+    }
+    Ok(all_clean)
+}
+
+async fn verify_one_bucket(
+    storage: &dyn Storage,
+    deep: bool,
+    fallback: &Denylist,
+    malware_block: bool,
+) -> Result<bool> {
+    let denylist = crate::worker::enforced_denylist(storage, fallback).await?;
     let blocks = if malware_block {
-        Some(crate::advisories::load_for_maintenance(storage.as_ref()).await?)
+        Some(crate::advisories::load_for_maintenance(storage).await?)
     } else {
         None
     };
@@ -193,7 +217,7 @@ pub async fn run_verify(
     // One pass: the diff counts the truth it already enumerated, so the summary
     // totals cost nothing extra and no second copy of the truth map (a full
     // mirror is ~10^6 objects) is ever alive.
-    let report = verify_storage(storage.as_ref(), args.deep, &denylist, blocks.as_ref()).await?;
+    let report = verify_storage(storage, deep, &denylist, blocks.as_ref()).await?;
 
     let (mut views, mut stored) = (0usize, 0usize);
     for d in &report.divergences {

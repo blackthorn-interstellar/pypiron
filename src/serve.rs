@@ -229,16 +229,17 @@ async fn unowned_companion_passthrough_safe(
     {
         return Ok(false);
     }
-    for key in [
-        artifact_key,
-        companion_key,
-        &tombstone_key(artifact_key),
-        &frozen_key(artifact_key),
-        &mirror_quarantined_key(artifact_key),
-    ] {
-        if storage.head_exists(key).await? {
-            return Ok(false);
-        }
+    let checks = [
+        artifact_key.to_string(),
+        companion_key.to_string(),
+        tombstone_key(artifact_key),
+        frozen_key(artifact_key),
+        mirror_quarantined_key(artifact_key),
+    ];
+    let present =
+        futures::future::try_join_all(checks.iter().map(|key| storage.head_exists(key))).await?;
+    if present.into_iter().any(|exists| exists) {
+        return Ok(false);
     }
     Ok(require_settled_package_read(state, storage, pkg).await? == before)
 }
@@ -349,7 +350,20 @@ async fn serve_root_index(
     } else {
         (format!("{SIMPLE_PREFIX}index.html"), CT_HTML)
     };
-    serve_index(state, &pinned, key, ct, INDEX_CACHE_CONTROL, headers).await
+    let resp = serve_index(state, &pinned, key, ct, INDEX_CACHE_CONTROL, headers).await;
+    if resp.status() == StatusCode::NOT_FOUND {
+        // A read-only boot against a tree without `simple/index.*` skips seeding
+        // the empty global index; serve an empty view instead of 404.
+        let empty: Vec<String> = Vec::new();
+        let body = if format.is_json() {
+            render::pep691_global_json(&empty)
+        } else {
+            render::pep503_global_html(&empty)
+        };
+        let (identity, gzip) = cache::build_variants(body.into_bytes());
+        return render_index_variant(&identity, &gzip, ct, INDEX_CACHE_CONTROL, headers);
+    }
+    resp
 }
 
 pub(crate) async fn simple_pkg(
@@ -634,7 +648,7 @@ async fn proxy_package_index(
             return ControlFlow::Continue(true);
         }
     };
-    match proxy::eligible(state, storage, pkg).await {
+    match proxy::eligible_with_origin(state, storage, pkg, before.as_ref()).await {
         Ok(true) => {}
         Ok(false) => return ControlFlow::Continue(false),
         // Scope not read yet: serve what is local, else the retryable outage.
@@ -648,7 +662,7 @@ async fn proxy_package_index(
             return ControlFlow::Continue(true);
         }
     }
-    let rendered = match proxy
+    let (identity, gzip) = match proxy
         .package_index(state, storage, pkg, format.is_json())
         .await
     {
@@ -669,30 +683,15 @@ async fn proxy_package_index(
         Ok(proxy::Listing::Unreachable) => return ControlFlow::Continue(true),
         Err(error) => return ControlFlow::Break(read_error(error)),
     };
-    let revalidated = if_none_match(headers, &[&*rendered.etag]);
-    let builder = Response::builder()
-        .header(header::ETAG, &*rendered.etag)
-        .header(header::VARY, "Accept")
-        .header(header::CACHE_CONTROL, INDEX_CACHE_CONTROL);
-    let response = if revalidated {
-        builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
-    } else {
-        builder
-            .status(StatusCode::OK)
-            .header(
-                header::CONTENT_TYPE,
-                if format.is_json() { CT_JSON } else { CT_HTML },
-            )
-            .header(header::CONTENT_LENGTH, rendered.body.len())
-            .body(Body::from(rendered.body.clone()))
-    };
+    let ct = if format.is_json() { CT_JSON } else { CT_HTML };
+    let response = render_index_variant(&identity, &gzip, ct, INDEX_CACHE_CONTROL, headers);
     if state.buckets.is_multi() {
         if let Some(resp) = recheck_settled(state, storage, pkg, &before, "serving its index").await
         {
             return ControlFlow::Break(resp);
         }
     }
-    ControlFlow::Break(response.unwrap_or_else(not_found))
+    ControlFlow::Break(response)
 }
 
 /// Serve a materialized index file with a content-hash ETag; conditional GETs
@@ -958,8 +957,8 @@ pub(crate) async fn files_get(
     // at the two delivery exits (302 redirect, 200 stream) — see counters.rs. A
     // HEAD transfers no body (axum routes it to this GET handler), so it is not a
     // download: gate on GET so a bodiless probe never inflates the count.
-    let dl_key = (method == Method::GET && sidecar::is_artifact(&filename))
-        .then(|| format!("{pkg}/{filename}"));
+    let count_download = method == Method::GET && sidecar::is_artifact(&filename);
+    let dl_key = (count_download && state.counters.enabled()).then(|| format!("{pkg}/{filename}"));
 
     // The artifact these bytes belong to: a companion request annotates the file
     // its suffix names, a bare artifact request is its own. Computed before the
@@ -1024,7 +1023,7 @@ pub(crate) async fn files_get(
     // back a live handle and the client is served from it as the bytes land.
     // Only a plain whole-file GET qualifies — a ranged read needs the committed
     // artifact, and a companion is never big enough to matter.
-    let tee_allowed = dl_key.is_some() && headers.get(header::RANGE).is_none();
+    let tee_allowed = count_download && headers.get(header::RANGE).is_none();
     let streaming = match proxy_ensure_artifact(&state, &pins, &pkg, &filename, tee_allowed).await {
         ProxyEnsure::Fail(resp) => return resp,
         ProxyEnsure::Serve { filled } => {
@@ -1098,8 +1097,10 @@ pub(crate) async fn files_get(
         // The presign cache is keyed by the (shared) read-pin generation and
         // populated only from this read-pin-routed path.
         if let Some(url) = state.serve_cache.fresh(&key, read_pinned.generation) {
-            if let Some(k) = dl_key {
-                state.counters.record("downloads", k);
+            if count_download && !headers.contains_key(header::RANGE) {
+                if let Some(k) = dl_key {
+                    state.counters.record("downloads", k);
+                }
                 state.metrics.record_download();
             }
             return found_redirect(&url);
@@ -1108,15 +1109,15 @@ pub(crate) async fn files_get(
         // object is present there, otherwise the write pin — never hand out a URL
         // that will 404. The HEAD is skipped when the two pins are one bucket, so
         // single-region and no-affinity nodes add no round trip here.
-        let presign_storage = if pins.same_pin {
-            read_pinned.storage.clone()
+        let (presign_storage, from_read_pin) = if pins.same_pin {
+            (read_pinned.storage.clone(), true)
         } else {
             match read_pinned.storage.head_exists(&key).await {
-                Ok(true) => read_pinned.storage.clone(),
-                Ok(false) => write_pinned.storage.clone(),
+                Ok(true) => (read_pinned.storage.clone(), true),
+                Ok(false) => (write_pinned.storage.clone(), false),
                 Err(e) => {
                     warn!(error=?e, %key, "read-pin existence check failed; presigning the write pin");
-                    write_pinned.storage.clone()
+                    (write_pinned.storage.clone(), false)
                 }
             }
         };
@@ -1126,11 +1127,15 @@ pub(crate) async fn files_get(
         {
             Ok(Some(url)) => {
                 let url: Arc<str> = url.into();
-                state
-                    .serve_cache
-                    .put(&key, url.clone(), read_pinned.generation);
-                if let Some(k) = dl_key {
-                    state.counters.record("downloads", k);
+                if from_read_pin {
+                    state
+                        .serve_cache
+                        .put(&key, url.clone(), read_pinned.generation);
+                }
+                if count_download && !headers.contains_key(header::RANGE) {
+                    if let Some(k) = dl_key {
+                        state.counters.record("downloads", k);
+                    }
                     state.metrics.record_download();
                 }
                 return found_redirect(&url);
@@ -1160,11 +1165,11 @@ pub(crate) async fn files_get(
     // one logical download, a 416 is none. (A whole-file range served as 206 —
     // rare, e.g. `curl -C-`/`wget -c` — is undercounted; download stats are
     // best-effort, so we don't parse Content-Range.)
-    if resp.status() == StatusCode::OK {
-        if let Some(k) = &dl_key {
+    if count_download && resp.status() == StatusCode::OK {
+        if let Some(k) = dl_key.as_deref() {
             state.counters.record("downloads", k);
-            state.metrics.record_download();
         }
+        state.metrics.record_download();
     }
     // Only a delivered body (2xx: 200 or a 206 range) is immutable and safe to
     // pin for a year. A 416 (unsatisfiable range) — which both backends return as
@@ -1211,13 +1216,14 @@ async fn advisory_byte_gate(
     //     toggle: `--malware-block=false` disables OSV blocking, not quarantine.
     //   * OSV MAL-* advisory blocking — gated by `--malware-block`.
     let quarantined = snap.is_quarantined(pkg);
-    let version = infer_version_from_filename(artifact_filename);
-    let ids: Vec<String> = if state.malware_block {
-        // Baseline block set ∪ the per-node probe overlay.
-        snap.blocking(pkg, version.as_deref())
-    } else {
-        Vec::new()
-    };
+    let (ids, version): (Vec<String>, Option<String>) =
+        if state.malware_block && snap.has_block_rules_for(pkg) {
+            let version = infer_version_from_filename(artifact_filename);
+            let ids = snap.blocking(pkg, version.as_deref());
+            (ids, version)
+        } else {
+            (Vec::new(), None)
+        };
     if ids.is_empty() && !quarantined {
         return None; // the common path: no origin read, no I/O
     }

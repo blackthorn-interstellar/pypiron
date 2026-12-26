@@ -143,19 +143,37 @@ async fn read_pkg_origin(storage: &dyn Storage, pkg: &str) -> Result<Option<Orig
 
 /// Build a [`Record`] from a package listing already in hand (the diff path):
 /// object existence comes from `names`, and the sidecar is read only when
-/// present. `pkg_origin` is read once per package by the caller.
-async fn record_from_names(
+/// present (reusing `sidecar_cache` read-only when the listing ETag matches).
+/// `pkg_origin` is read once per package by the caller.
+async fn record_from_names_cached(
     storage: &dyn Storage,
     pkg: &str,
     filename: &str,
     names: &HashSet<String>,
     pkg_origin: Option<Origin>,
+    etags: Option<&HashMap<String, String>>,
+    sidecar_cache: Option<&crate::sidecar_cache::SidecarCache>,
 ) -> Result<Record> {
-    let sidecar = if names.contains(&format!("{filename}{SIDECAR_SUFFIX}")) {
-        let akey = artifact_key(pkg, filename);
-        let bytes = storage.get_bytes(&sidecar_key(&akey)).await?;
-        let sidecar: Sidecar =
-            serde_json::from_slice(&bytes).with_context(|| format!("parse sidecar for {akey}"))?;
+    let sc_name = format!("{filename}{SIDECAR_SUFFIX}");
+    let sidecar = if names.contains(&sc_name) {
+        let cached_sc = sidecar_cache
+            .zip(etags.and_then(|m| m.get(&sc_name)))
+            .and_then(|(cache, etag)| {
+                let memo = cache.get(storage, pkg);
+                memo.sidecars
+                    .get(filename)
+                    .filter(|(cached_etag, _)| cached_etag == etag)
+                    .map(|(_, sc)| sc.clone())
+            });
+        let sidecar = match cached_sc {
+            Some(sc) => sc,
+            None => {
+                let akey = artifact_key(pkg, filename);
+                let bytes = storage.get_bytes(&sidecar_key(&akey)).await?;
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse sidecar for {akey}"))?
+            }
+        };
         if let Some(raw) = sidecar.origin.as_deref() {
             if Origin::parse(raw).is_none() {
                 bail!("sidecar for {pkg}/{filename} holds an unexpected origin '{raw}'");
@@ -172,17 +190,75 @@ async fn record_from_names(
     ))
 }
 
-/// Build a [`Record`] with its own listing + origin read (the single-file eager
-/// / marker-sweep path).
+/// Build a [`Record`] using O(1) exact-key probes and an already-read package
+/// origin (the single-file eager / marker-sweep path). Phase 1 probes the body,
+/// sidecar, and companions strictly BEFORE Phase 2 probes fence markers, so a
+/// concurrent `delete_record` (which writes `.tombstone` before deleting the
+/// body) can never cause this reader to observe `Absent` instead of `Tombstoned`.
+async fn read_record_with_origin(
+    storage: &dyn Storage,
+    pkg: &str,
+    filename: &str,
+    pkg_origin: Option<Origin>,
+) -> Result<Record> {
+    let akey = artifact_key(pkg, filename);
+    let sc_key = sidecar_key(&akey);
+    let md_key = crate::sidecar::metadata_key(&akey);
+    let prov_key = crate::sidecar::provenance_key(&akey);
+    let (has_artifact, sidecar_bytes, has_metadata, has_provenance) = futures::future::try_join4(
+        storage.head_exists(&akey),
+        storage.get_opt(&sc_key),
+        storage.head_exists(&md_key),
+        storage.head_exists(&prov_key),
+    )
+    .await?;
+
+    let tomb_key = tombstone_key(&akey);
+    let frz_key = frozen_key(&akey);
+    let mq_key = mirror_quarantined_key(&akey);
+    let sup_key = superseding_key(&akey);
+    let (tombstoned, frozen, mirror_quarantined, superseding) = futures::future::try_join4(
+        storage.head_exists(&tomb_key),
+        storage.head_exists(&frz_key),
+        storage.head_exists(&mq_key),
+        storage.head_exists(&sup_key),
+    )
+    .await?;
+
+    let sidecar = match sidecar_bytes {
+        Some(bytes) => {
+            let sidecar: Sidecar = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse sidecar for {akey}"))?;
+            if let Some(raw) = sidecar.origin.as_deref() {
+                if Origin::parse(raw).is_none() {
+                    bail!("sidecar for {pkg}/{filename} holds an unexpected origin '{raw}'");
+                }
+            }
+            Some(sidecar)
+        }
+        None => None,
+    };
+    Ok(Record::from_listing(
+        |suffix| match suffix {
+            "" => has_artifact,
+            crate::sidecar::METADATA_SUFFIX => has_metadata,
+            crate::sidecar::PROVENANCE_SUFFIX => has_provenance,
+            crate::sidecar::TOMBSTONE_SUFFIX => tombstoned,
+            crate::sidecar::FROZEN_SUFFIX => frozen,
+            crate::sidecar::MIRROR_QUARANTINED_SUFFIX => mirror_quarantined,
+            crate::sidecar::SUPERSEDING_SUFFIX => superseding,
+            _ => false,
+        },
+        sidecar,
+        pkg_origin,
+    ))
+}
+
+/// Build a [`Record`] with its own exact-key probes + origin read (the
+/// single-file eager / marker-sweep path).
 pub async fn read_record(storage: &dyn Storage, pkg: &str, filename: &str) -> Result<Record> {
-    let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
-    let entries = storage.list_dir_entries(&prefix).await?;
-    let names: HashSet<String> = entries
-        .iter()
-        .filter_map(|e| e.key.strip_prefix(&prefix).map(str::to_string))
-        .collect();
     let pkg_origin = read_pkg_origin(storage, pkg).await?;
-    record_from_names(storage, pkg, filename, &names, pkg_origin).await
+    read_record_with_origin(storage, pkg, filename, pkg_origin).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2804,8 +2880,11 @@ async fn replicate_record(
         reconcile_project_status(state, src, dst, pkg).await?;
         return Ok(Convergence::Converged);
     }
-    let mut a = read_record(src, pkg, filename).await?;
-    let mut b = read_record(dst, pkg, filename).await?;
+    let (mut a, mut b) = futures::future::try_join(
+        read_record_with_origin(src, pkg, filename, src_origin),
+        read_record_with_origin(dst, pkg, filename, dst_origin),
+    )
+    .await?;
     if is_late_mirror(&a, src_origin) || is_late_mirror(&b, dst_origin) {
         // A fill can finish after both claims already became private. There
         // is no split left for reconcile_split_origin to repair, and copying
@@ -2816,8 +2895,13 @@ async fn replicate_record(
         // Another filename's deferral is not this note's business: the
         // re-read and merge below decide whether *this* record converged.
         let _: Convergence = converge_package(state, src, dst, pkg).await?;
-        a = read_record(src, pkg, filename).await?;
-        b = read_record(dst, pkg, filename).await?;
+        let refreshed = futures::future::try_join(
+            read_record_with_origin(src, pkg, filename, src_origin),
+            read_record_with_origin(dst, pkg, filename, dst_origin),
+        )
+        .await?;
+        a = refreshed.0;
+        b = refreshed.1;
     }
     let verdict = decide(&a, &b);
     execute(state, (src, dst), pkg, filename, (&a, &b), verdict, source).await
@@ -3573,7 +3657,8 @@ pub async fn reconcile(state: &AppState, pinned: &Pinned) -> Result<bool> {
     // says why a sentinel is still standing.
     let mut unproven: Vec<String> = Vec::new();
     let left = &handles[pinned.index].name;
-    for _ in 0..2 {
+    let passes = if handles.len() <= 2 { 1 } else { 2 };
+    for _ in 0..passes {
         for (index, handle) in handles.iter().enumerate() {
             if index == pinned.index {
                 continue;
@@ -3730,14 +3815,22 @@ fn candidate_filenames(names: &HashSet<String>) -> HashSet<String> {
     out
 }
 
-async fn package_member_names(storage: &dyn Storage, pkg: &str) -> Result<HashSet<String>> {
+async fn package_member_names_and_etags(
+    storage: &dyn Storage,
+    pkg: &str,
+) -> Result<(HashSet<String>, HashMap<String, String>)> {
     let prefix = format!("{PACKAGES_PREFIX}{pkg}/");
-    Ok(storage
-        .list_dir_entries(&prefix)
-        .await?
-        .into_iter()
-        .filter_map(|entry| entry.key.strip_prefix(&prefix).map(str::to_string))
-        .collect())
+    let mut names = HashSet::new();
+    let mut etags = HashMap::new();
+    for entry in storage.list_dir_entries(&prefix).await? {
+        if let Some(name) = entry.key.strip_prefix(&prefix) {
+            if let Some(etag) = entry.etag {
+                etags.insert(name.to_string(), etag);
+            }
+            names.insert(name.to_string());
+        }
+    }
+    Ok((names, etags))
 }
 
 /// Diff two buckets' private truth and converge them through the merge rules.
@@ -3808,9 +3901,11 @@ async fn converge_package(
     require_replication_unfenced(state)?;
     // The flat scan that discovered the package may predate a writer;
     // use fresh member listings for the per-package convergence pass.
-    let (mut a_names, mut b_names) =
-        futures::future::try_join(package_member_names(a, pkg), package_member_names(b, pkg))
-            .await?;
+    let ((mut a_names, mut a_etags), (mut b_names, mut b_etags)) = futures::future::try_join(
+        package_member_names_and_etags(a, pkg),
+        package_member_names_and_etags(b, pkg),
+    )
+    .await?;
 
     let (a_origin, b_origin) =
         futures::future::try_join(read_pkg_origin(a, pkg), read_pkg_origin(b, pkg)).await?;
@@ -3821,16 +3916,18 @@ async fn converge_package(
         scanned_b,
     } = reconcile_split_origin(a, b, pkg, a_origin, b_origin).await?;
     if scanned_a {
-        a_names = package_member_names(a, pkg).await?;
+        (a_names, a_etags) = package_member_names_and_etags(a, pkg).await?;
     }
     if scanned_b {
-        b_names = package_member_names(b, pkg).await?;
+        (b_names, b_etags) = package_member_names_and_etags(b, pkg).await?;
     }
 
     // Every status converges, a mirror's relay of upstream included: the bytes
     // replicate, so the status that gates them must too, or a failover serves
-    // what upstream froze.
-    reconcile_project_status(state, a, b, pkg).await?;
+    // what upstream froze. Skip when neither side holds a status marker.
+    if a_names.contains(PROJECT_STATUS_MARKER) || b_names.contains(PROJECT_STATUS_MARKER) {
+        reconcile_project_status(state, a, b, pkg).await?;
+    }
 
     let mut converged = None;
     for _ in 0..3 {
@@ -3845,12 +3942,36 @@ async fn converge_package(
         // forensics both want one canonical order.
         filenames.sort();
         let mut retry_after_late_mirror = false;
-        for filename in filenames {
-            let (ra, rb) = futures::future::try_join(
-                record_from_names(a, pkg, &filename, &a_names, a_origin),
-                record_from_names(b, pkg, &filename, &b_names, b_origin),
-            )
+        let mut prefetched: Vec<(String, Record, Record)> = Vec::with_capacity(filenames.len());
+        for chunk in filenames.chunks(crate::records::SIDECAR_READ_CONCURRENCY) {
+            let fetched = futures::future::try_join_all(chunk.iter().map(|filename| async {
+                let (ra, rb) = futures::future::try_join(
+                    record_from_names_cached(
+                        a,
+                        pkg,
+                        filename,
+                        &a_names,
+                        a_origin,
+                        Some(&a_etags),
+                        Some(&state.sidecar_cache),
+                    ),
+                    record_from_names_cached(
+                        b,
+                        pkg,
+                        filename,
+                        &b_names,
+                        b_origin,
+                        Some(&b_etags),
+                        Some(&state.sidecar_cache),
+                    ),
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((filename.clone(), ra, rb))
+            }))
             .await?;
+            prefetched.extend(fetched);
+        }
+        for (filename, ra, rb) in prefetched {
             // A proxy/mirror writer can cross the final claim read and
             // finish after package demotion. Package-private +
             // artifact-mirror is therefore an invalid late record,
@@ -3865,13 +3986,13 @@ async fn converge_package(
                     if quarantine_mirror_artifacts(a, pkg).await? > 0 {
                         markers::mark_dirty(a, pkg).await?;
                     }
-                    a_names = package_member_names(a, pkg).await?;
+                    (a_names, a_etags) = package_member_names_and_etags(a, pkg).await?;
                 }
                 if late_b {
                     if quarantine_mirror_artifacts(b, pkg).await? > 0 {
                         markers::mark_dirty(b, pkg).await?;
                     }
-                    b_names = package_member_names(b, pkg).await?;
+                    (b_names, b_etags) = package_member_names_and_etags(b, pkg).await?;
                 }
                 retry_after_late_mirror = true;
                 break;

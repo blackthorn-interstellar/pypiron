@@ -3152,7 +3152,7 @@ async fn relay_status(
         return Ok(());
     }
     let base = resolved.dst_base.trim_end_matches('/');
-    let url = format!("{base}/project/{pkg}/status");
+    let url = format!("{base}/project/{pkg}/status?source=mirror");
     // Active carries no marker, so an active target is a clear (DELETE); any
     // freeze is a POST of the status doc — same set/clear shape as yank.
     let req = with_admin_auth(

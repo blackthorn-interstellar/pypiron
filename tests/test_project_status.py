@@ -197,7 +197,7 @@ def test_admin_status_endpoint_sets_and_clears(disk_server, tmp_path):
     stored = json.loads(
         (server["data_dir"] / "packages" / pkg / ".project-status.json").read_text()
     )
-    assert stored == {"status": "active", "pypiron-epoch": 2, "pypiron-origin": "mirror"}, stored
+    assert stored == {"status": "active", "pypiron-epoch": 2, "pypiron-origin": "private"}, stored
 
     # A status on a name that holds nothing is accepted, and says so: it is
     # also what a typo looks like.
@@ -266,3 +266,43 @@ def test_proxy_relays_upstream_project_status(proxy_pair, tmp_path):
     index = get_index_json(proxy["simple"], pkg)
     assert index["meta"]["api-version"] == "1.4"
     assert index["project-status"] == {"status": "archived", "reason": "upstream said so"}
+
+
+def test_operator_quarantine_survives_proxy_refresh(proxy_pair, tmp_path):
+    """An operator quarantine on a proxied package must not be overwritten when
+    the proxy refreshes an active listing from upstream, and both `/simple/` and
+    `/files/` must stay blocked."""
+    upstream, proxy = proxy_pair["upstream"], proxy_pair["proxy"]
+    pkg = "operatorquarantine"
+    wheel = make_wheel(pkg, "1.0", tmp_path)
+    _mirror_upload(upstream, wheel)
+    wait_for_file_in_index(upstream["simple"], pkg, wheel.name)
+
+    # First let the proxy cache the wheel and observe the active upstream listing.
+    index = get_index_json(proxy["simple"], pkg)
+    assert any(f["filename"] == wheel.name for f in index["files"])
+    file_url = f"{proxy['base_url']}/files/{pkg}/{wheel.name}"
+    assert http_get(file_url)[0] == 200
+
+    # Operator quarantines the package locally on the proxy.
+    code, _, _ = http_request_auth(
+        "POST",
+        f"{proxy['base_url']}/project/{pkg}/status",
+        data=b'{"status":"quarantined","reason":"local review"}',
+        username=proxy["admin_user"],
+        password=proxy["admin_password"],
+    )
+    assert code == 200
+
+    # Force a fresh proxy listing fetch (upstream is still active).
+    code, body, _ = http_get(f"{proxy['simple']}{pkg}/", headers={"Accept": ACCEPT_PEP691})
+    assert code == 200
+    doc = json.loads(body)
+    assert doc.get("project-status", {}).get("status") == "quarantined", doc
+    assert doc["files"] == [], doc
+
+    # Marker remains operator-owned and downloads stay refused.
+    marker = json.loads((proxy["data_dir"] / "packages" / pkg / ".project-status.json").read_text())
+    assert marker["status"] == "quarantined"
+    assert marker.get("pypiron-origin") == "private"
+    assert http_get(file_url)[0] == 403

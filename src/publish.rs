@@ -130,7 +130,11 @@ pub(crate) const ADMIN_UPLOAD_BODY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// climbed with file count while the live heap stayed flat). Splitting is
 /// zero-copy; the extra yield per piece is noise next to the bytes. A body that
 /// runs past `limit` (one sent without a Content-Length) ends in an error.
-fn bounded_form_reads(body: Body, limit: u64) -> Body {
+fn bounded_form_reads(
+    body: Body,
+    limit: u64,
+    exceeded: Arc<std::sync::atomic::AtomicBool>,
+) -> Body {
     let mut inner = body.into_data_stream();
     let mut rest = axum::body::Bytes::new();
     let mut yielded = false;
@@ -147,6 +151,7 @@ fn bounded_form_reads(body: Body, limit: u64) -> Body {
             }
             seen += rest.len() as u64;
             if seen > limit {
+                exceeded.store(true, std::sync::atomic::Ordering::Relaxed);
                 return std::task::Poll::Ready(Some(Err(axum::Error::new(
                     "upload body over the size limit",
                 ))));
@@ -174,6 +179,8 @@ pub(crate) async fn legacy_upload(
                 StatusCode::FORBIDDEN,
                 "Uploads are disabled (no upload credential configured)".into(),
             )
+        } else if state.authenticates(&headers) {
+            (StatusCode::FORBIDDEN, "Upload credential required".into())
         } else {
             (StatusCode::UNAUTHORIZED, "Unauthorized".into())
         });
@@ -193,7 +200,8 @@ pub(crate) async fn legacy_upload(
             format!("Upload is larger than this server accepts ({limit} bytes)"),
         ));
     }
-    let request = request.map(|body| bounded_form_reads(body, limit));
+    let limit_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request = request.map(|body| bounded_form_reads(body, limit, limit_exceeded.clone()));
     let mut multipart = Multipart::from_request(request, &state)
         .await
         .map_err(|e| (e.status(), e.body_text()))?;
@@ -205,10 +213,17 @@ pub(crate) async fn legacy_upload(
     let mut metadata_total_bytes: usize = 0;
 
     while let Some(mut field) = multipart.next_field().await.map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "Invalid multipart form data".into(),
-        )
+        if limit_exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Upload is larger than this server accepts ({limit} bytes)"),
+            )
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid multipart form data".into(),
+            )
+        }
     })? {
         let field_name = field.name().unwrap_or("").to_string();
         let part_filename = field.file_name().map(|s| s.to_string());
@@ -236,10 +251,18 @@ pub(crate) async fn legacy_upload(
                         })?,
                         Ok(None) => break,
                         Err(_) => {
+                            if limit_exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err((
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    format!(
+                                        "Upload is larger than this server accepts ({limit} bytes)"
+                                    ),
+                                ));
+                            }
                             return Err((
                                 StatusCode::BAD_REQUEST,
                                 "Could not read uploaded file".into(),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -434,20 +457,7 @@ pub(crate) async fn legacy_upload(
         }
     }
     if is_mirror {
-        if !is_admin {
-            // Distinguish "admin disabled here" from "you're not admin".
-            return Err(if state.admin_credential().is_none() {
-                (
-                    StatusCode::FORBIDDEN,
-                    "Mirror uploads are disabled (no admin credential configured)".into(),
-                )
-            } else {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "Mirror uploads require the admin credential".into(),
-                )
-            });
-        }
+        require_admin(&state, &headers)?;
     } else if (!is_migration && fields.contains_key("upload_time"))
         || fields.contains_key("yanked")
         || fields.contains_key("yanked_reason")
@@ -631,7 +641,7 @@ pub(crate) fn upload_conflict(code: StatusCode, msg: &str) -> Option<UploadConfl
 /// `store_artifact_verified`, so queue time never burns that call's
 /// payload-scaled write timeout; the returned permit is held across the store and
 /// released on drop.
-async fn acquire_artifact_write_permit<'a>(
+pub(crate) async fn acquire_artifact_write_permit<'a>(
     sem: &'a tokio::sync::Semaphore,
     storage: &dyn Storage,
     size: u64,
@@ -781,23 +791,20 @@ pub async fn publish_record(
             ),
         )
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to claim origin: {e}"),
-            )
-        })?;
+        .map_err(|e| storage_unavailable("Failed to claim origin", e))?;
         if claim.owner != desired_origin {
-            if let Err(e) = intent.commit().await {
-                warn!(error=?e, "legacy: failed to close refused-claim intent marker");
-            }
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "Package '{pkg_norm}' is {}-owned; {desired_origin} uploads are rejected",
-                    claim.owner
+            return finish_intent_err(
+                intent,
+                "legacy: failed to close refused-claim intent marker",
+                (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Package '{pkg_norm}' is {}-owned; {desired_origin} uploads are rejected",
+                        claim.owner
+                    ),
                 ),
-            ));
+            )
+            .await;
         }
         // A claim can survive even when the uploader dies before writing an
         // artifact. Fan the package-level claim out to every healthy bucket
@@ -839,13 +846,15 @@ pub async fn publish_record(
             {
                 Some(observed) => observed,
                 None => {
-                    if let Err(e) = intent.commit().await {
-                        warn!(error=?e, "legacy: failed to close refused-claim intent marker");
-                    }
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!("Package '{pkg_norm}' changed origin while claiming"),
-                    ));
+                    return finish_intent_err(
+                        intent,
+                        "legacy: failed to close refused-claim intent marker",
+                        (
+                            StatusCode::CONFLICT,
+                            format!("Package '{pkg_norm}' changed origin while claiming"),
+                        ),
+                    )
+                    .await;
                 }
             },
         });
@@ -853,23 +862,28 @@ pub async fn publish_record(
 
     // Every multi-bucket writer consumes the exact origin observation it began
     // under, closing concurrent origin changes around its artifact write.
-    if let Some(ref expected) = write_fence {
-        match origin::read_origin_observation(storage, &pkg_norm).await {
-            Ok(Some(current)) if current == *expected => {}
-            Ok(_) => {
-                if let Err(e) = intent.commit().await {
-                    warn!(error=?e, "legacy: failed to close abandoned intent marker");
+    // Single-bucket cannot demote behind this writer and skips the extra GET.
+    if state.buckets.is_multi() {
+        if let Some(ref expected) = write_fence {
+            match origin::read_origin_observation(storage, &pkg_norm).await {
+                Ok(Some(current)) if current == *expected => {}
+                Ok(_) => {
+                    return finish_intent_err(
+                        intent,
+                        "legacy: failed to close abandoned intent marker",
+                        (
+                            StatusCode::CONFLICT,
+                            format!("Package '{pkg_norm}' changed origin during upload"),
+                        ),
+                    )
+                    .await;
                 }
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("Package '{pkg_norm}' changed origin during upload"),
-                ));
-            }
-            Err(e) => {
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("storage error re-checking origin claim: {e}"),
-                ));
+                Err(e) => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("storage error re-checking origin claim: {e}"),
+                    ));
+                }
             }
         }
     }
@@ -890,7 +904,7 @@ pub async fn publish_record(
     // to write it (object stores). Held across the store call, released on drop.
     let write_permit =
         acquire_artifact_write_permit(&state.artifact_write_semaphore, storage, size).await;
-    let store_result = storage::store_artifact_verified(
+    let store_result = storage::store_artifact_verified_with_head(
         storage,
         &key,
         artifact_body,
@@ -902,32 +916,36 @@ pub async fn publish_record(
     // Release the permit as soon as the RAM-buffering store is done; the sidecar
     // and index work below is cheap and must not hold a scarce write slot.
     drop(write_permit);
-    let resumed = match store_result {
-        Ok(true) => false,
+    let (resumed, verified_head) = match store_result {
+        Ok((true, head)) => (false, head),
         // The key is taken. Usually by a finished upload (409), but a write
         // that failed after its bytes landed (a sidecar PUT, a fence HEAD, a
         // client timeout) leaves the body with no sidecar naming it. A retry of
         // those exact bytes finishes that write rather than lock its uploader
         // out and leave the body to a lossy backfill. Other bytes still 409.
-        Ok(false) => match own_unfinished_write(storage, &key, &sha256, size).await {
+        Ok((false, _)) => match own_unfinished_write(storage, &key, &sha256, size).await {
             Ok(true) => {
                 warn!(%filename, "resuming an interrupted upload of identical bytes");
-                true
+                (true, None)
             }
             Ok(false) => {
-                if let Err(e) = intent.commit().await {
-                    warn!(error=?e, "legacy: failed to close duplicate-upload intent marker");
-                }
-                return Err((StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")));
+                return finish_intent_err(
+                    intent,
+                    "legacy: failed to close duplicate-upload intent marker",
+                    (StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")),
+                )
+                .await;
             }
             Err(e) => {
-                if let Err(commit_error) = intent.commit().await {
-                    warn!(error=?commit_error, "legacy: failed to close duplicate-upload intent marker");
-                }
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("storage error checking the existing file: {e}"),
-                ));
+                return finish_intent_err(
+                    intent,
+                    "legacy: failed to close duplicate-upload intent marker",
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("storage error checking the existing file: {e}"),
+                    ),
+                )
+                .await;
             }
         },
         Err(e) => {
@@ -947,7 +965,13 @@ pub async fn publish_record(
     // carry the checksum (its other fields do not change between here and the
     // pre-write point it used to be built at).
     let store_checksum = if let Some(md5) = md5.as_deref().filter(|_| state.buckets.is_multi()) {
-        match storage.store_content_checksum(&key, md5).await {
+        let head = verified_head
+            .as_ref()
+            .map(|(sz, etag)| (*sz, etag.as_deref()));
+        match storage
+            .store_content_checksum_with_head(&key, md5, head)
+            .await
+        {
             Ok(checksum) => checksum,
             Err(e) => {
                 if let Some(corrupt) = e.downcast_ref::<storage::HomeWriteCorrupt>() {
@@ -1052,10 +1076,12 @@ pub async fn publish_record(
                     )
                 })?;
             if !stored {
-                if let Err(e) = intent.commit().await {
-                    warn!(error=?e, "legacy: failed to close duplicate-upload intent marker");
-                }
-                return Err((StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")));
+                return finish_intent_err(
+                    intent,
+                    "legacy: failed to close duplicate-upload intent marker",
+                    (StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")),
+                )
+                .await;
             }
         } else {
             let created = storage
@@ -1095,13 +1121,15 @@ pub async fn publish_record(
         match post_publish_mirror_claim_is_current(state, storage, &pkg_norm, expected).await {
             Ok(true) => {}
             Ok(false) => {
-                if let Err(e) = intent.commit().await {
-                    warn!(error=?e, "legacy: failed to close post-publish origin race");
-                }
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("Package '{pkg_norm}' changed origin during mirror upload"),
-                ));
+                return finish_intent_err(
+                    intent,
+                    "legacy: failed to close post-publish origin race",
+                    (
+                        StatusCode::CONFLICT,
+                        format!("Package '{pkg_norm}' changed origin during mirror upload"),
+                    ),
+                )
+                .await;
             }
             Err(e) => {
                 return Err((
@@ -1244,18 +1272,15 @@ pub async fn publish_record(
                 .await
                 .map(|()| true)
         }
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to store sidecar: {e}"),
-            )
-        })?;
+        .map_err(|e| storage_unavailable("Failed to store sidecar", e))?;
         if !stored {
             // The other upload finished first: an ordinary duplicate.
-            if let Err(e) = intent.commit().await {
-                warn!(error=?e, "legacy: failed to close duplicate-upload intent marker");
-            }
-            return Err((StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")));
+            return finish_intent_err(
+                intent,
+                "legacy: failed to close duplicate-upload intent marker",
+                (StatusCode::CONFLICT, format!("{FILE_EXISTS}: {filename}")),
+            )
+            .await;
         }
     }
 
@@ -2158,10 +2183,16 @@ async fn edit_sidecar(
     Ok(StatusCode::OK)
 }
 
+fn query_is_mirror_relay(uri: &axum::http::Uri) -> bool {
+    uri.query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "source=mirror"))
+}
+
 /// Set a project's PEP 792 status (admin). The body is the status doc, e.g.
 /// `{"status":"quarantined","reason":"..."}`. An `active` target is a logical
-/// clear, retained as an epoch-bearing event for cross-bucket convergence. This
-/// is how mirror-over-HTTP `sync` relays an upstream freeze.
+/// clear, retained as an epoch-bearing event for cross-bucket convergence.
+/// `sync` appends `?source=mirror` so upstream relays cannot overwrite an
+/// operator-authored override.
 pub(crate) async fn project_status_set(
     State(state): State<Arc<AppState>>,
     Path(package): Path<String>,
@@ -2174,6 +2205,7 @@ pub(crate) async fn project_status_set(
     // A status doc is a few fields of JSON; read it under a tight cap only once the
     // admin credential is proven.
     require_admin(&state, request.headers())?;
+    let is_mirror_relay = query_is_mirror_relay(request.uri());
     let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
         .await
         .map_err(|_| {
@@ -2184,28 +2216,58 @@ pub(crate) async fn project_status_set(
         })?;
     let doc: status::ProjectStatusDoc = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid status doc: {e}")))?;
-    write_project_status(&state, &package, doc).await
+    write_project_status(&state, &package, doc, is_mirror_relay).await
 }
 
 /// Clear a project's status, reverting it to the default `active` (admin).
 pub(crate) async fn project_status_clear(
     State(state): State<Arc<AppState>>,
     Path(package): Path<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_admin(&state, &headers)?;
-    write_project_status(&state, &package, status::ProjectStatusDoc::default()).await
+    let is_mirror_relay = query_is_mirror_relay(&uri);
+    write_project_status(
+        &state,
+        &package,
+        status::ProjectStatusDoc::default(),
+        is_mirror_relay,
+    )
+    .await
 }
 
 /// Record a project-status event, then rebuild the index — status changes what
 /// the listing renders (a quarantine serves no files). Active clears remain as
 /// epoch-bearing truth so an older status on another bucket cannot resurrect.
+/// Direct operator calls stamp `Origin::Private` even on a mirror/unclaimed
+/// package so upstream relays (`?source=mirror`, proxy) never overwrite them.
 /// The intent/commit pair keeps the derived index crash-safe.
 /// Callers MUST enforce admin auth first.
+/// Close a package write intent on an early-return path, logging any commit
+/// failure without masking the original HTTP response.
+async fn finish_intent_err<T>(
+    intent: markers::Intent,
+    label: &str,
+    err: (StatusCode, String),
+) -> Result<T, (StatusCode, String)> {
+    if let Err(e) = intent.commit().await {
+        warn!(error=?e, "{label}");
+    }
+    Err(err)
+}
+
+/// Map a backend storage error on the write path to a retryable `503`.
+fn storage_unavailable(msg: &str, err: anyhow::Error) -> (StatusCode, String) {
+    error!(error=?err, "{msg}");
+    (StatusCode::SERVICE_UNAVAILABLE, format!("{msg}: {err}"))
+}
+
 async fn write_project_status(
     state: &AppState,
     package: &str,
     doc: status::ProjectStatusDoc,
+    is_mirror_relay: bool,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
     let Some(pkg) = checked_pkg_name(package) else {
         return Err((StatusCode::NOT_FOUND, "no such package".to_string()));
@@ -2224,21 +2286,29 @@ async fn write_project_status(
     // The epoch envelope whatever the bucket count: a fleet evacuated to one
     // bucket and grown back merges by epoch, and a plain marker written in
     // between would lose to the older event it replaced.
-    let observed = origin::read_origin_observation(storage, &pkg)
+    let wrote = if is_mirror_relay {
+        status::advance_status_if(
+            storage,
+            &pkg,
+            &doc,
+            Some(replicate::Origin::Mirror),
+            |cur| crate::proxy::relay_replaces(cur, &doc),
+        )
         .await
-        .map_err(|e| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("storage error reading origin for replication: {e}"),
-            )
-        })?;
-    let status_origin = observed
-        .as_ref()
-        .map(|value| value.state)
-        .and_then(|state| replicate::Origin::try_from(state).ok());
-    status::advance_status(storage, &pkg, &doc, status_origin)
-        .await
-        .map_err(|e| internal("write", e))?;
+        .map_err(|e| internal("write", e))?
+        .is_some()
+    } else {
+        status::advance_status(storage, &pkg, &doc, Some(replicate::Origin::Private))
+            .await
+            .map_err(|e| internal("write", e))?;
+        true
+    };
+    if !wrote {
+        if let Err(e) = intent.commit().await {
+            warn!(error=?e, "status: failed to write commit marker");
+        }
+        return Ok((StatusCode::OK, String::new()));
+    }
 
     // Fold the change into the byte gate NOW: arm this node in memory, and publish
     // the one-name increment so every other node adopts it on its next quarantine
@@ -2453,7 +2523,9 @@ mod tests {
     async fn bounded_form_reads_caps_pieces_and_keeps_bytes() {
         let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         let len = data.len() as u64;
-        let mut stream = bounded_form_reads(Body::from(data.clone()), len).into_data_stream();
+        let exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream =
+            bounded_form_reads(Body::from(data.clone()), len, exceeded.clone()).into_data_stream();
         let mut got = Vec::new();
         while let Some(piece) = futures::StreamExt::next(&mut stream).await {
             let piece = piece.unwrap();
@@ -2461,9 +2533,12 @@ mod tests {
             got.extend_from_slice(&piece);
         }
         assert_eq!(got, data, "a body exactly at the limit passes whole");
+        assert!(!exceeded.load(std::sync::atomic::Ordering::Relaxed));
 
         // One byte over (as a body with no Content-Length would be) ends in an error.
-        let mut stream = bounded_form_reads(Body::from(data), len - 1).into_data_stream();
+        let exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream =
+            bounded_form_reads(Body::from(data), len - 1, exceeded.clone()).into_data_stream();
         let mut failed = false;
         while let Some(piece) = futures::StreamExt::next(&mut stream).await {
             if piece.is_err() {
@@ -2472,6 +2547,7 @@ mod tests {
             }
         }
         assert!(failed, "a body over the limit must error");
+        assert!(exceeded.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

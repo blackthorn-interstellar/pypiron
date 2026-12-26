@@ -208,11 +208,12 @@ pub fn pep503_project_html(
 ///
 /// Written straight into one buffer: at full-PyPI scale (780k names) a
 /// per-name `format!` was most of the render.
-pub fn pep503_global_html(packages: &[String]) -> String {
+pub fn pep503_global_html<S: AsRef<str>>(packages: &[S]) -> String {
     let mut body = String::with_capacity(128 + packages.len() * 64);
     body.push_str(&html_head_open());
     body.push_str(r#"<title>Simple index</title></head><body>"#);
     for p in packages {
+        let p = p.as_ref();
         body.push_str(r#"<a href="/simple/"#);
         encode_double_quoted_attribute_to_string(p, &mut body);
         body.push_str(r#"/">"#);
@@ -328,7 +329,7 @@ pub fn pep691_project_json(
 /// [`pep503_global_html`]). Each name is JSON-escaped once and reused for both
 /// fields; the output is what serializing `{"meta", "projects": [{name, url}]}`
 /// with serde produces.
-pub fn pep691_global_json(packages: &[String]) -> String {
+pub fn pep691_global_json<S: AsRef<str>>(packages: &[S]) -> String {
     let mut body = Vec::with_capacity(64 + packages.len() * 64);
     body.extend_from_slice(
         format!("{{\"meta\":{{\"api-version\":\"{API_VERSION}\"}},\"projects\":[").as_bytes(),
@@ -336,7 +337,7 @@ pub fn pep691_global_json(packages: &[String]) -> String {
     let mut quoted = Vec::new();
     for (i, p) in packages.iter().enumerate() {
         quoted.clear();
-        if serde_json::to_writer(&mut quoted, p).is_err() {
+        if serde_json::to_writer(&mut quoted, p.as_ref()).is_err() {
             return pep691_meta_only();
         }
         if i > 0 {

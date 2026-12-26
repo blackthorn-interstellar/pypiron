@@ -166,6 +166,23 @@ def _wait_yanked_upstream(server, package, filename, reason, timeout=15.0):
     raise TimeoutError(f"upstream never flagged {filename} yanked")
 
 
+def _wait_yanked_sidecar(data_dir, package, filename, reason, timeout=15.0):
+    """The listing fetch persists upstream yanks off the request (a read never
+    waits on a write). Kill that process too soon and the sidecar never records
+    the yank, so an offline relaunch has nothing durable to rebuild from."""
+    sidecar = data_dir / "packages" / package / f"{filename}.meta.json"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            doc = json.loads(sidecar.read_text())
+        except (OSError, json.JSONDecodeError):
+            doc = {}
+        if doc.get("yanked") == reason:
+            return
+        time.sleep(0.2)
+    raise TimeoutError(f"proxy never persisted yank onto {sidecar}")
+
+
 def test_yanked_upstream_file_stays_listed_and_serves_a_pin(
     tmp_path_factory, pypiron_bin, tmp_path
 ):
@@ -221,6 +238,7 @@ def test_yanked_upstream_file_stays_listed_and_serves_a_pin(
             )
             assert code == 200
             assert b"Metadata-Version" in md
+            _wait_yanked_sidecar(proxy["data_dir"], "yankedpin", wheel.name, "broken release")
 
         # The yank was written down, not just rendered: with upstream gone the
         # page comes from the local index, and it must not re-list a withdrawn

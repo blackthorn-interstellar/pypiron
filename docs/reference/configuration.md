@@ -220,7 +220,7 @@ backends are supported. With more than one bucket:
 | `--advisory-feed URL\|PATH` | `PYPIRON_ADVISORY_FEED` | OSV PyPI export | Feed for malware blocking and the org audit: a URL or local path to the [OSV](https://osv.dev) PyPI advisory export. Defaults to `https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip` (named in the startup log); a URL fetch honors `HTTP(S)_PROXY`. `""` disables both features. |
 | `--malware-block true\|false` | `PYPIRON_MALWARE_BLOCK` | `true` | Refuse public files named by OSV `MAL-*` advisories. The binary includes a first-boot block set; a live or synced snapshot replaces it. An explicit `true`, or an explicit `--advisory-feed` with blocking on, refuses startup until a live or stored snapshot loads; `false` never waits on one. Does not control PEP 792 quarantine. |
 | `--malware-probe-secs N` | `PYPIRON_MALWARE_PROBE_SECS` | `120` | Check OSV for new malware between daily snapshots. `0` disables. Requires malware blocking and the standard OSV `all.zip` feed. |
-| `--metrics-repo-labels` | `PYPIRON_METRICS_REPO_LABELS` | `false` | Attach per-client `repo` labels to `/metrics`. Off by default: `/metrics` is unauthenticated and the label is the repo from the [username tags](#username-tags), so exposing it lets any scraper list internal repo names. |
+| `--metrics-repo-labels` | `PYPIRON_METRICS_REPO_LABELS` | `false` | Attach per-client `repo` labels to `/metrics`. Off by default: `/metrics` is unauthenticated and the label is the repo from [username tags](#username-tags) or an [install token](#install-tokens), so exposing it lets any scraper list internal repo names. |
 | `--spool-dir PATH` | `PYPIRON_SPOOL_DIR` | system temp | Upload/proxy spool directory. Spool files a crash left behind are removed once they are a day old. A first proxy download that would leave less than 1 GiB free here (5% on a disk under 20 GiB), counting downloads already running, gets a `503` with `Retry-After`, which pip and uv retry. |
 | `--artifact-delivery auto\|redirect\|stream` | `PYPIRON_ARTIFACT_DELIVERY` | `auto` | Redirect object-store downloads for compatible clients or stream through the server. A first uncached proxy download may stream under `--proxy-stream-threshold`. A client can [ask to be streamed](#clients-that-cannot-reach-the-bucket). |
 | `--require-repo off\|report\|enforce` | `PYPIRON_REQUIRE_REPO` | `off` | Require installs to [name their repo](#requiring-a-repo). `report` counts index requests that name none; `enforce` refuses them with `428`. |
@@ -588,6 +588,9 @@ export UV_INDEX_COMPANY_PASSWORD=$(
 | `--user VALUE` | none | local user | Attribution override. |
 
 Tokens live for 5 minutes and cannot outrank the credential that minted them.
+Verified tokens record their `repo`, `commit`, and `user` claims in access
+logs, and feed `pypiron_repo_requests_total` when `--metrics-repo-labels` is
+enabled.
 When reads are public, a reader token needs no credential, but a wrong
 credential gets `401` and counts as a failed login.
 A server with no write credential stays read-only for every token, including
@@ -607,8 +610,8 @@ set a new `--token-signing-key` on every server.
 | Command | Use |
 | --- | --- |
 | `pypiron healthcheck` | Probe `/health` on the port from `PYPIRON_BIND_ADDR` or the config file, else 8080. The probe cannot see the server's command-line flags: if you set the port with `serve --bind-addr`, or in a file passed with `--config` rather than `PYPIRON_CONFIG`, set `--url` / `PYPIRON_HEALTHCHECK_URL` too (in a container, `PYPIRON_HEALTHCHECK_URL`), or a healthy server is reported unhealthy. |
-| `pypiron verify-index` | Read-only full index check against the selected storage backend. `--deep` re-hashes every stored file too. |
-| `pypiron rebuild-index` | Rebuild every index from stored files. It records no `_transparency/` entry; the server's next audit does. |
+| `pypiron verify-index` | Read-only full index check across every configured bucket (or `--data-dir`). `--deep` re-hashes every stored file too. |
+| `pypiron rebuild-index` | Rebuild every index across every configured bucket (or `--data-dir`) from stored files. It records no `_transparency/` entry; the server's next audit does. |
 | `pypiron buckets migrate` | Apply a changed `--buckets` list across every reachable bucket. |
 | `pypiron origin release PACKAGE` | Release an empty package name for deliberate private/public repurposing — the only way to flip a mirror-owned name to private; there is no in-place reclaim. Every configured bucket must be reachable and empty for that package. Safe to run again: it releases only buckets still claimed, and succeeds when all are already released. |
 
@@ -725,7 +728,7 @@ pending repairs, not bytes.
 | `/tokens` | read/uploader/admin, or open reader token | Mint install tokens. |
 | `/files/.../yank` | admin | `POST` yanks a file, with the body as the reason; `DELETE` un-yanks it. A yank with no reason keeps a reason already recorded. On a file that came from an upstream, the upstream's yank state replaces yours at the next sync or proxy refresh; to keep a mirrored release away from installs, exclude it or set the project status. `404` if there is no such file. `409` if the file exists but no index lists it: deleted, frozen, or a cached upstream copy under a name that is now private; the message says which. `409` also while a replication repair is rewriting the file's details, and `503` if storage could not be read; retry both. |
 | `DELETE /files/<pkg>/<file>` | admin | Delete a file. Refused for mirrored files — anything that came from an upstream, cached on demand or pulled by `sync` — when you run more than one bucket. |
-| `/project/<pkg>/status` | admin | `POST` JSON `{"status": "quarantined", "reason": "why"}` sets the project status; `DELETE` clears it. `status` is `active`, `archived`, `deprecated`, or `quarantined`, and `reason` is optional. `quarantined` empties the project's index and refuses its downloads; `archived` and `deprecated` only label it for installers. The `200` body is empty, or a note when the name holds no files here: check it for a typo. |
+| `/project/<pkg>/status` | admin | `POST` JSON `{"status": "quarantined", "reason": "why"}` sets the project status; `DELETE` clears it. `status` is `active`, `archived`, `deprecated`, or `quarantined`, and `reason` is optional. `quarantined` empties the project's index and refuses its downloads; `archived` and `deprecated` only label it for installers. Status set directly on this endpoint takes precedence over upstream `sync` and proxy refreshes. The `200` body is empty, or a note when the name holds no files here: check it for a typo. |
 
 File deletion returns `204` after the artifact is removed. A storage or
 replication failure returns `503` or `500`, sometimes after the file is already

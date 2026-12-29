@@ -147,12 +147,12 @@ fuzz_target!(|data: &[u8]| {
                 // The filename is a URL path segment: the renderer percent-encodes
                 // the bytes that would end or restructure it (CI
                 // crash-8eac83002381b3fe1befad18cb5868cf0a5d5b0a: a form feed).
-                let intended = format!(
-                    "/files/{}/{}#sha256={}",
-                    pkg,
-                    render::file_url_segment(&fm.filename),
-                    fm.sha256
-                );
+                let mut intended =
+                    format!("/files/{}/{}", pkg, render::file_url_segment(&fm.filename));
+                // No known digest, no fragment.
+                if !fm.sha256.is_empty() {
+                    intended.push_str(&format!("#sha256={}", fm.sha256));
+                }
                 assert_eq!(
                     decoded.as_ref(),
                     intended.as_str(),

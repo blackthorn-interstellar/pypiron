@@ -62,7 +62,7 @@ pub const FEED_KEY: &str = "_advisories/osv-pypi.zip";
 /// write's dirty marker (the retry for a failed or crashed increment, and what
 /// orders two racing ones); the sweep republishes the whole set as last-resort
 /// repair ([`QuarantinedEdit::Sweep`]).
-pub(crate) const QUARANTINED_KEY: &str = "_advisories/quarantined.json";
+pub const QUARANTINED_KEY: &str = "_advisories/quarantined.json";
 
 /// Materialized org audit report: the walked inventory joined with the advisory
 /// index and 30-day download counters, rebuilt at the end of each leader audit

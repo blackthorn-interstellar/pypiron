@@ -1609,33 +1609,8 @@ impl Proxy {
         // identity (etag) so the pre-commit re-check below can prove the name is
         // still ours after a slow download. Losing to a private claim means this
         // name is no longer ours to serve.
-        let claim_observation = match origin::read_origin_observation(storage, pkg).await? {
-            Some(observed) if observed.state == origin::OriginState::Mirror => observed,
-            Some(observed) if observed.state == origin::OriginState::Private => return Ok(false),
-            // A caller that already saw the sentinel passes it through so the
-            // claim goes straight to CAS instead of a guaranteed-losing create.
-            observed => {
-                let request = origin::ClaimRequest::new(
-                    origin::MIRROR,
-                    observed
-                        .as_ref()
-                        .filter(|value| value.state == origin::OriginState::Unclaimed),
-                );
-                let claim = origin::claim_origin(storage, pkg, request).await?;
-                if claim.owner != origin::MIRROR {
-                    return Ok(false);
-                }
-                match claim.etag {
-                    Some(etag) => origin::OriginObservation {
-                        state: origin::OriginState::Mirror,
-                        etag,
-                    },
-                    None => origin::read_origin_observation(storage, pkg)
-                        .await?
-                        .filter(|value| value.state == origin::OriginState::Mirror)
-                        .ok_or_else(|| anyhow!("mirror claim for '{pkg}' vanished after claim"))?,
-                }
-            }
+        let Some(claim_observation) = claim_mirror_origin(storage, pkg).await? else {
+            return Ok(false);
         };
 
         info!(%pkg, %filename, upstream = %self.upstream, "proxy: caching artifact");
@@ -1651,14 +1626,6 @@ impl Proxy {
                 // from an orphan and used to reopen names mid-publish.
                 return Err(e);
             }
-        };
-
-        // Intent before truth, commit after (see worker.rs): a crash between
-        // the artifact landing and the commit marker heals via stale intent.
-        let intent = if state.buckets.is_multi() {
-            crate::markers::Intent::open(state, owned_storage, pkg).await?
-        } else {
-            crate::markers::Intent::open_best_effort(state, owned_storage, pkg).await
         };
 
         let sidecar = Sidecar {
@@ -1686,174 +1653,20 @@ impl Proxy {
             // checksum here is a later refinement.
             store_checksum: None,
         };
-        // Type the record before its artifact can exist. An orphan sidecar is
-        // inert; an orphan artifact would be backfilled from a later private
-        // package claim and launder public bytes into private truth. A sidecar
-        // already standing (a crashed or refused earlier fill, a peer's copy) is
-        // adopted only when it names these exact mirror bytes.
-        let sidecar_key = sidecar_key(key);
-        let sidecar_bytes = serde_json::to_vec(&sidecar)?;
-        if !storage
-            .put_if_absent(
-                &sidecar_key,
-                sidecar_bytes.clone(),
-                Some("application/json"),
-            )
-            .await?
-            .is_some()
-            && !adopt_standing_sidecar(storage, &sidecar_key, &sidecar, &sidecar_bytes).await?
-        {
-            intent.commit().await?;
-            return Ok(false);
-        }
-
-        // Pre-commit re-check: a slow download can
-        // straddle a mirror→private demotion (or a re-claim). Re-read the claim;
-        // if it is no longer the exact MIRROR claim this fill started against,
-        // abandon the fill and fall back to the private-name behavior — never
-        // commit mirror bytes into a name that went private mid-flight. One
-        // extra GET per first-time cache fill.
-        // This is intentionally the final storage operation before the
-        // conditional artifact PUT. The redundant tombstone HEAD that used to
-        // sit here widened the fencing window and bought nothing: a mirror
-        // claim and a private tombstone cannot legally coexist.
-        match origin::read_origin_observation(storage, pkg).await? {
-            Some(observed) if observed == claim_observation => {}
-            _ => {
-                info!(%pkg, %filename, "proxy: origin claim changed mid-download; abandoning fill");
-                intent.commit().await?;
-                return Ok(false);
-            }
-        }
-
-        // Release a teed client's withheld tail here, and only here: the bytes
-        // hash to what upstream declared AND the name is still the mirror claim
-        // this fill started against. Deliberately before the storage commit —
-        // the last 64 KiB must not wait on an S3 upload — so a commit that later
-        // loses a race leaves the cache cold while the client keeps a body that
-        // was verified before its first withheld byte moved.
-        //
-        // The one thing a download long enough to stream is long enough to
-        // straddle is a *refusal* arriving mid-flight: a MAL advisory landing in
-        // the feed, an upstream quarantine, an operator freeze. The buffered path
-        // re-gates after the fill returns (serve.rs `advisory_byte_gate`); this
-        // is the teed path's copy, and it makes the teed path at least as strict.
-        // Refusing here aborts the tee mid-body (the tail never exists) and
-        // leaves nothing but the inert sidecar behind.
-        if let Some(progress) = progress {
-            if self
-                .release_refused(state, storage, pkg, filename, key)
-                .await?
-            {
-                intent.commit().await?;
-                return Ok(false);
-            }
-            progress.verified(spool.size);
-        }
-
-        // Sidecar is durable and the exact package claim is still ours. Publish
-        // the artifact last; this read-to-PUT edge is the origin fence.
-        // Hold the shared write-RAM permit and enforce the payload-scaled write
-        // deadline, matching direct uploads.
-        let write_permit = crate::publish::acquire_artifact_write_permit(
-            &state.artifact_write_semaphore,
-            storage,
-            spool.size,
-        )
-        .await;
-        let created = crate::storage::bounded_artifact_write(
-            key,
-            spool.size,
-            storage.put_file_if_absent(key, spool.path.path(), Some("application/octet-stream")),
-        )
-        .await?;
-        drop(write_permit);
-        if !created {
-            // Another mirror writer won the immutable filename. Its own
-            // sidecar protocol completes the record; never overwrite it with
-            // metadata paired to our stale observation.
-            intent.commit().await?;
-            return Ok(false);
-        }
-        match crate::storage::check_stored_size(storage, key, spool.size).await {
-            crate::storage::SizeCheck::Ok => {}
-            crate::storage::SizeCheck::Wrong(err) => {
-                // Only delete corrupt debris in single-bucket mode. On
-                // multi-bucket sidecar-first fills, a racing private supersede
-                // may already have replaced `key`, and deleting would destroy
-                // private bytes.
-                if !state.buckets.is_multi() {
-                    let _ = storage.delete_keys(&[key.to_string()]).await;
-                }
-                return Err(err);
-            }
-            crate::storage::SizeCheck::Unknown(err) => return Err(err),
-        }
-        // Multi-bucket demotion can still win after the pre-PUT read. The
-        // record is already typed mirror, so never delete through a cross-object
-        // race; private precedence will quarantine and suppress it. A lone
-        // bucket cannot demote concurrently and skips this extra origin GET.
-        if !crate::publish::post_publish_mirror_claim_is_current(
+        let tee = progress.map(|progress| (self, progress));
+        commit_proxy_fill_inner(
             state,
-            storage,
+            owned_storage,
             pkg,
+            filename,
+            key,
             &claim_observation,
+            sidecar,
+            crate::publish::PublishBody::Spool(spool.path),
+            tee,
+            file.provenance.as_deref(),
         )
         .await
-        .context("re-check mirror claim after artifact publish")?
-        {
-            intent.commit().await?;
-            info!(%pkg, %filename, "proxy: origin changed after artifact publish; leaving typed mirror loser");
-            return Ok(false);
-        }
-        if state.buckets.is_multi() && storage.head_exists(&frozen_key(key)).await? {
-            // The marker suppresses the filename immediately. Leave the typed
-            // body for freeze recovery; deleting here would create another
-            // cross-object race with staged private promotion.
-            intent.commit().await?;
-            return Ok(false);
-        }
-        if filename.ends_with(".whl") {
-            // The companion is the verified wheel's own METADATA, as on upload
-            // and sync: whatever upstream answers at `<url>.metadata` (a login
-            // page, a soft 404) never becomes this file's permanent metadata.
-            // Best-effort: a missing companion only costs the resolver a wheel
-            // download.
-            let path = spool.path.path().to_path_buf();
-            let name = filename.to_string();
-            let _permit = crate::publish::PARSE_SLOTS.acquire().await.ok();
-            let md = tokio::task::spawn_blocking(move || {
-                crate::wheel::extract_metadata_from_file(&path, &name)
-            })
-            .await;
-            if let Ok(Ok(md)) = md {
-                let _ = storage
-                    .put_if_absent(&metadata_key(key), md, Some("text/plain; charset=utf-8"))
-                    .await;
-            }
-        }
-        if let Some(prov_url) = &file.provenance {
-            // PEP 740 provenance, relayed verbatim alongside the artifact.
-            // Best-effort like metadata: a missing companion only drops the
-            // supply-chain signal, never the artifact.
-            if let Some(prov) = self.fetch_provenance_url(pkg, prov_url).await {
-                let _ = storage
-                    .put_if_absent(
-                        &provenance_key(key),
-                        prov.to_vec(),
-                        Some("application/json"),
-                    )
-                    .await;
-            }
-        }
-        intent.commit().await?;
-        state
-            .metrics
-            .proxy_artifacts_cached
-            .fetch_add(1, Ordering::Relaxed);
-        // A fresh fill committed: signal the caller to schedule the peer
-        // replication notes off the request's critical path.
-        Ok(true)
     }
 
     /// The last chance to refuse a teed body, run immediately before the withheld
@@ -2162,61 +1975,8 @@ impl Proxy {
         pkg: &str,
         observed: &crate::status::ProjectStatusDoc,
     ) {
-        if state.mutations_fenced() {
-            crate::advisories::hold_fenced_quarantine(
-                &state.advisories,
-                pkg,
-                observed.status.blocks_downloads(),
-            );
-            return;
-        }
         let pinned = state.pin();
-        match reconcile_observed_status(pinned.storage.as_ref(), pkg, observed).await {
-            // Only a real status change touches the shared quarantined set: a poll
-            // that found upstream unchanged must not republish it on every listing
-            // refresh. On a change, arm this node's byte gate and hand the
-            // increment to the rest of the fleet — the audit sweep is repair, not
-            // propagation.
-            //
-            // A second dirty marker follows the publish, whatever it returned. The
-            // first (written with the status) keeps the index crash-safe; this one
-            // is the retry for a failed publish, and it is what keeps a delayed
-            // relay harmless: when this publish lands after an operator's newer
-            // event and the rebuild for it, the worker drains this marker next,
-            // re-derives the name from the durable status and publishes it last.
-            Ok(true) => {
-                let replicas = state.singleton_replicas(pinned.index);
-                if let Err(e) = crate::advisories::arm_quarantine(
-                    pinned.storage.as_ref(),
-                    &replicas,
-                    &state.advisories,
-                    pkg,
-                    observed.status.blocks_downloads(),
-                )
-                .await
-                {
-                    warn!(%pkg, error=?e, "proxy: publishing the upstream status to the fleet's quarantined set failed; the worker retries from the status");
-                }
-                if let Err(e) = crate::markers::mark_dirty(pinned.storage.as_ref(), pkg).await {
-                    warn!(%pkg, error=?e, "proxy: could not mark the package dirty after publishing its status; the audit sweep repairs the set");
-                }
-                // The cached bytes replicate, so the status gating them must
-                // too: a peer without it would serve them after a failover.
-                if let Err(e) = crate::replicate::fanout_sync(
-                    state,
-                    &pinned,
-                    pkg,
-                    crate::status::PROJECT_STATUS_MARKER,
-                    None,
-                )
-                .await
-                {
-                    warn!(%pkg, error=?e, "proxy: could not record the upstream status for replication; the daily reconcile copies it");
-                }
-            }
-            Ok(false) => {}
-            Err(e) => warn!(%pkg, error=?e, "proxy: failed to persist upstream project status"),
-        }
+        persist_observed_status_on(state, &pinned, pkg, observed).await;
     }
 
     /// Write upstream's yank state (PEP 592) onto the files already cached, so
@@ -2236,40 +1996,8 @@ impl Proxy {
         pkg: &str,
         upstream: &HashMap<String, crate::sidecar::Yanked>,
     ) {
-        if state.mutations_fenced() || upstream.is_empty() {
-            return;
-        }
         let pinned = state.pin();
-        let local = match crate::records::list_artifacts_readonly(
-            pinned.storage.as_ref(),
-            &state.sidecar_cache,
-            pkg,
-        )
-        .await
-        {
-            Ok((local, _)) => local,
-            Err(e) => {
-                warn!(%pkg, error=?e, "proxy: could not list cached files to persist upstream yanks");
-                return;
-            }
-        };
-        if local.is_empty() {
-            return;
-        }
-        for file in &local {
-            let Some(seen) = upstream.get(&file.filename) else {
-                continue;
-            };
-            let desired = seen.normalized();
-            if file.yanked.settles(&desired) {
-                continue;
-            }
-            if let Err((_, e)) =
-                crate::publish::relay_yank(state, &pinned, pkg, &file.filename, desired).await
-            {
-                warn!(%pkg, filename = %file.filename, error = %e, "proxy: failed to persist upstream yank");
-            }
-        }
+        persist_observed_yanks_on(state, &pinned, pkg, upstream).await;
     }
 
     /// Keep the dependency scope current for as long as the server runs: the
@@ -2830,6 +2558,412 @@ impl Proxy {
     fn resolve_url(&self, pkg: &str, raw: &str) -> Result<reqwest::Url> {
         let base = reqwest::Url::parse(&format!("{}/simple/{pkg}/", self.upstream))?;
         Ok(base.join(raw)?)
+    }
+}
+
+/// Ensure `pkg` carries a `mirror` origin claim on `storage`, returning its
+/// exact observation (etag) so the caller can fence the commit against a
+/// mid-download demotion. Returns `Ok(None)` when a private claim owns the name.
+pub async fn claim_mirror_origin(
+    storage: &dyn Storage,
+    pkg: &str,
+) -> Result<Option<origin::OriginObservation>> {
+    match origin::read_origin_observation(storage, pkg).await? {
+        Some(observed) if observed.state == origin::OriginState::Mirror => Ok(Some(observed)),
+        Some(observed) if observed.state == origin::OriginState::Private => Ok(None),
+        // A caller that already saw the sentinel passes it through so the
+        // claim goes straight to CAS instead of a guaranteed-losing create.
+        observed => {
+            let request = origin::ClaimRequest::new(
+                origin::MIRROR,
+                observed
+                    .as_ref()
+                    .filter(|value| value.state == origin::OriginState::Unclaimed),
+            );
+            let claim = origin::claim_origin(storage, pkg, request).await?;
+            if claim.owner != origin::MIRROR {
+                return Ok(None);
+            }
+            match claim.etag {
+                Some(etag) => Ok(Some(origin::OriginObservation {
+                    state: origin::OriginState::Mirror,
+                    etag,
+                })),
+                None => origin::read_origin_observation(storage, pkg)
+                    .await?
+                    .filter(|value| value.state == origin::OriginState::Mirror)
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("mirror claim for '{pkg}' vanished after claim")),
+            }
+        }
+    }
+}
+
+/// Shared commit path for a proxy cache fill (real HTTP spool or simulator
+/// bytes). Keeps the sidecar-first origin fence, post-write size check,
+/// post-publish claim re-check, and frozen check in one place.
+#[allow(clippy::too_many_arguments)]
+async fn commit_proxy_fill_inner(
+    state: &AppState,
+    owned_storage: &Arc<dyn Storage>,
+    pkg: &str,
+    filename: &str,
+    key: &str,
+    claim_observation: &origin::OriginObservation,
+    sidecar: Sidecar,
+    body: crate::publish::PublishBody,
+    tee: Option<(&Proxy, &Progress)>,
+    provenance_url: Option<&str>,
+) -> Result<bool> {
+    let storage = owned_storage.as_ref();
+    let expected_size = sidecar.size;
+
+    // Intent before truth, commit after (see worker.rs): a crash between
+    // the artifact landing and the commit marker heals via stale intent.
+    let intent = if state.buckets.is_multi() {
+        crate::markers::Intent::open(state, owned_storage, pkg).await?
+    } else {
+        crate::markers::Intent::open_best_effort(state, owned_storage, pkg).await
+    };
+
+    // Type the record before its artifact can exist. An orphan sidecar is
+    // inert; an orphan artifact would be backfilled from a later private
+    // package claim and launder public bytes into private truth. A sidecar
+    // already standing (a crashed or refused earlier fill, a peer's copy) is
+    // adopted only when it names these exact mirror bytes.
+    let sidecar_key = sidecar_key(key);
+    let sidecar_bytes = serde_json::to_vec(&sidecar)?;
+    if !storage
+        .put_if_absent(
+            &sidecar_key,
+            sidecar_bytes.clone(),
+            Some("application/json"),
+        )
+        .await?
+        .is_some()
+        && !adopt_standing_sidecar(storage, &sidecar_key, &sidecar, &sidecar_bytes).await?
+    {
+        intent.commit().await?;
+        return Ok(false);
+    }
+
+    // Pre-commit re-check: a slow download can
+    // straddle a mirror→private demotion (or a re-claim). Re-read the claim;
+    // if it is no longer the exact MIRROR claim this fill started against,
+    // abandon the fill and fall back to the private-name behavior — never
+    // commit mirror bytes into a name that went private mid-flight. One
+    // extra GET per first-time cache fill.
+    // This is intentionally the final storage operation before the
+    // conditional artifact PUT. The redundant tombstone HEAD that used to
+    // sit here widened the fencing window and bought nothing: a mirror
+    // claim and a private tombstone cannot legally coexist.
+    match origin::read_origin_observation(storage, pkg).await? {
+        Some(observed) if observed == *claim_observation => {}
+        _ => {
+            info!(%pkg, %filename, "proxy: origin claim changed mid-download; abandoning fill");
+            intent.commit().await?;
+            return Ok(false);
+        }
+    }
+
+    // Release a teed client's withheld tail here, and only here: the bytes
+    // hash to what upstream declared AND the name is still the mirror claim
+    // this fill started against. Deliberately before the storage commit —
+    // the last 64 KiB must not wait on an S3 upload — so a commit that later
+    // loses a race leaves the cache cold while the client keeps a body that
+    // was verified before its first withheld byte moved.
+    //
+    // The one thing a download long enough to stream is long enough to
+    // straddle is a *refusal* arriving mid-flight: a MAL advisory landing in
+    // the feed, an upstream quarantine, an operator freeze. The buffered path
+    // re-gates after the fill returns (serve.rs `advisory_byte_gate`); this
+    // is the teed path's copy, and it makes the teed path at least as strict.
+    // Refusing here aborts the tee mid-body (the tail never exists) and
+    // leaves nothing but the inert sidecar behind.
+    if let Some((proxy, progress)) = tee {
+        if proxy
+            .release_refused(state, storage, pkg, filename, key)
+            .await?
+        {
+            intent.commit().await?;
+            return Ok(false);
+        }
+        progress.verified(expected_size);
+    }
+
+    // Sidecar is durable and the exact package claim is still ours. Publish
+    // the artifact last; this read-to-PUT edge is the origin fence.
+    // Hold the shared write-RAM permit and enforce the payload-scaled write
+    // deadline, matching direct uploads.
+    let write_permit = crate::publish::acquire_artifact_write_permit(
+        &state.artifact_write_semaphore,
+        storage,
+        expected_size,
+    )
+    .await;
+    let created = match &body {
+        crate::publish::PublishBody::Spool(spool) => {
+            crate::storage::bounded_artifact_write(
+                key,
+                expected_size,
+                storage.put_file_if_absent(key, spool.path(), Some("application/octet-stream")),
+            )
+            .await?
+        }
+        crate::publish::PublishBody::Bytes(bytes) => {
+            crate::storage::bounded_artifact_write(key, expected_size, async {
+                storage
+                    .put_if_absent(key, bytes.clone(), Some("application/octet-stream"))
+                    .await
+                    .map(|etag| etag.is_some())
+            })
+            .await?
+        }
+    };
+    drop(write_permit);
+    if !created {
+        // Another mirror writer won the immutable filename. Its own
+        // sidecar protocol completes the record; never overwrite it with
+        // metadata paired to our stale observation.
+        intent.commit().await?;
+        return Ok(false);
+    }
+    match crate::storage::check_stored_size(storage, key, expected_size).await {
+        crate::storage::SizeCheck::Ok => {}
+        crate::storage::SizeCheck::Wrong(err) => {
+            // Only delete corrupt debris in single-bucket mode. On
+            // multi-bucket sidecar-first fills, a racing private supersede
+            // may already have replaced `key`, and deleting would destroy
+            // private bytes.
+            if !state.buckets.is_multi() {
+                let _ = storage.delete_keys(&[key.to_string()]).await;
+            }
+            return Err(err);
+        }
+        crate::storage::SizeCheck::Unknown(err) => return Err(err),
+    }
+    // Multi-bucket demotion can still win after the pre-PUT read. The
+    // record is already typed mirror, so never delete through a cross-object
+    // race; private precedence will quarantine and suppress it. A lone
+    // bucket cannot demote concurrently and skips this extra origin GET.
+    if !crate::publish::post_publish_mirror_claim_is_current(state, storage, pkg, claim_observation)
+        .await
+        .context("re-check mirror claim after artifact publish")?
+    {
+        intent.commit().await?;
+        info!(%pkg, %filename, "proxy: origin changed after artifact publish; leaving typed mirror loser");
+        return Ok(false);
+    }
+    if state.buckets.is_multi() && storage.head_exists(&frozen_key(key)).await? {
+        // The marker suppresses the filename immediately. Leave the typed
+        // body for freeze recovery; deleting here would create another
+        // cross-object race with staged private promotion.
+        intent.commit().await?;
+        return Ok(false);
+    }
+    if let (true, crate::publish::PublishBody::Spool(spool)) = (filename.ends_with(".whl"), &body) {
+        // The companion is the verified wheel's own METADATA, as on upload
+        // and sync: whatever upstream answers at `<url>.metadata` (a login
+        // page, a soft 404) never becomes this file's permanent metadata.
+        // Best-effort: a missing companion only costs the resolver a wheel
+        // download.
+        let path = spool.path().to_path_buf();
+        let name = filename.to_string();
+        let _permit = crate::publish::PARSE_SLOTS.acquire().await.ok();
+        let md = tokio::task::spawn_blocking(move || {
+            crate::wheel::extract_metadata_from_file(&path, &name)
+        })
+        .await;
+        if let Ok(Ok(md)) = md {
+            let _ = storage
+                .put_if_absent(&metadata_key(key), md, Some("text/plain; charset=utf-8"))
+                .await;
+        }
+    }
+    drop(body);
+    if let (Some((proxy, _)), Some(prov_url)) = (tee, provenance_url) {
+        // PEP 740 provenance, relayed verbatim alongside the artifact.
+        // Best-effort like metadata: a missing companion only drops the
+        // supply-chain signal, never the artifact.
+        if let Some(prov) = proxy.fetch_provenance_url(pkg, prov_url).await {
+            let _ = storage
+                .put_if_absent(
+                    &provenance_key(key),
+                    prov.to_vec(),
+                    Some("application/json"),
+                )
+                .await;
+        }
+    }
+    intent.commit().await?;
+    state
+        .metrics
+        .proxy_artifacts_cached
+        .fetch_add(1, Ordering::Relaxed);
+    // A fresh fill committed: signal the caller to schedule the peer
+    // replication notes off the request's critical path.
+    Ok(true)
+}
+
+/// The storage-protocol core of a proxy cache fill, without HTTP download or
+/// axum, so a deterministic simulator can drive the exact sidecar-first origin
+/// fence and commit path against any pinned bucket.
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_fill_record(
+    state: &AppState,
+    pinned: &crate::buckets::Pinned,
+    pkg: &str,
+    filename: &str,
+    body: Vec<u8>,
+    version: String,
+    upload_time: String,
+    yanked: crate::sidecar::Yanked,
+) -> Result<bool> {
+    if state.mutations_fenced() {
+        bail!("bucket topology mismatch; proxy cache writes are fenced");
+    }
+    let key = format!("{PACKAGES_PREFIX}{pkg}/{filename}");
+    let storage = pinned.storage.as_ref();
+    if storage.head_exists(&key).await? {
+        return Ok(false);
+    }
+    let Some(claim_observation) = claim_mirror_origin(storage, pkg).await? else {
+        return Ok(false);
+    };
+    let sidecar = Sidecar {
+        sha256: crate::hash::sha256_hex(&body),
+        size: body.len() as u64,
+        version,
+        upload_time,
+        requires_python: None,
+        yanked,
+        origin: Some(origin::MIRROR.to_string()),
+        yank_epoch: 0,
+        upload_time_revision: 0,
+        upload_epoch_ms: None,
+        store_checksum: None,
+    };
+    commit_proxy_fill_inner(
+        state,
+        &pinned.storage,
+        pkg,
+        filename,
+        &key,
+        &claim_observation,
+        sidecar,
+        crate::publish::PublishBody::Bytes(body),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Persist an observed upstream PEP 792 status onto `pinned`. Split out of
+/// [`Proxy::persist_observed_status`] so a deterministic simulator can drive
+/// the exact relay path against a chosen bucket.
+pub async fn persist_observed_status_on(
+    state: &AppState,
+    pinned: &crate::buckets::Pinned,
+    pkg: &str,
+    observed: &crate::status::ProjectStatusDoc,
+) {
+    if state.mutations_fenced() {
+        crate::advisories::hold_fenced_quarantine(
+            &state.advisories,
+            pkg,
+            observed.status.blocks_downloads(),
+        );
+        return;
+    }
+    match reconcile_observed_status(pinned.storage.as_ref(), pkg, observed).await {
+        // Only a real status change touches the shared quarantined set: a poll
+        // that found upstream unchanged must not republish it on every listing
+        // refresh. On a change, arm this node's byte gate and hand the
+        // increment to the rest of the fleet — the audit sweep is repair, not
+        // propagation.
+        //
+        // A second dirty marker follows the publish, whatever it returned. The
+        // first (written with the status) keeps the index crash-safe; this one
+        // is the retry for a failed publish, and it is what keeps a delayed
+        // relay harmless: when this publish lands after an operator's newer
+        // event and the rebuild for it, the worker drains this marker next,
+        // re-derives the name from the durable status and publishes it last.
+        Ok(true) => {
+            let replicas = state.singleton_replicas(pinned.index);
+            if let Err(e) = crate::advisories::arm_quarantine(
+                pinned.storage.as_ref(),
+                &replicas,
+                &state.advisories,
+                pkg,
+                observed.status.blocks_downloads(),
+            )
+            .await
+            {
+                warn!(%pkg, error=?e, "proxy: publishing the upstream status to the fleet's quarantined set failed; the worker retries from the status");
+            }
+            if let Err(e) = crate::markers::mark_dirty(pinned.storage.as_ref(), pkg).await {
+                warn!(%pkg, error=?e, "proxy: could not mark the package dirty after publishing its status; the audit sweep repairs the set");
+            }
+            // The cached bytes replicate, so the status gating them must
+            // too: a peer without it would serve them after a failover.
+            if let Err(e) = crate::replicate::fanout_sync(
+                state,
+                pinned,
+                pkg,
+                crate::status::PROJECT_STATUS_MARKER,
+                None,
+            )
+            .await
+            {
+                warn!(%pkg, error=?e, "proxy: could not record the upstream status for replication; the daily reconcile copies it");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => warn!(%pkg, error=?e, "proxy: failed to persist upstream project status"),
+    }
+}
+
+/// Write upstream's yank state (PEP 592) onto the files already cached on
+/// `pinned`. Split out of [`Proxy::persist_observed_yanks`] so a deterministic
+/// simulator can drive the exact relay path against a chosen bucket.
+pub async fn persist_observed_yanks_on(
+    state: &AppState,
+    pinned: &crate::buckets::Pinned,
+    pkg: &str,
+    upstream: &HashMap<String, crate::sidecar::Yanked>,
+) {
+    if state.mutations_fenced() || upstream.is_empty() {
+        return;
+    }
+    let local = match crate::records::list_artifacts_readonly(
+        pinned.storage.as_ref(),
+        &state.sidecar_cache,
+        pkg,
+    )
+    .await
+    {
+        Ok((local, _)) => local,
+        Err(e) => {
+            warn!(%pkg, error=?e, "proxy: could not list cached files to persist upstream yanks");
+            return;
+        }
+    };
+    if local.is_empty() {
+        return;
+    }
+    for file in &local {
+        let Some(seen) = upstream.get(&file.filename) else {
+            continue;
+        };
+        let desired = seen.normalized();
+        if file.yanked.settles(&desired) {
+            continue;
+        }
+        if let Err((_, e)) =
+            crate::publish::relay_yank(state, pinned, pkg, &file.filename, desired).await
+        {
+            warn!(%pkg, filename = %file.filename, error = %e, "proxy: failed to persist upstream yank");
+        }
     }
 }
 

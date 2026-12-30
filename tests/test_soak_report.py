@@ -41,6 +41,10 @@ REAL_REPROS = [
     " --files 1 --ops 5 --fail-percent 0 --weights 40,0,0,0,0,0,0,0 --break attest",
     "cargo run --release --example vopr -- --seed 9 --nodes 2 --buckets 1 --ops 80"
     " --fail-percent 0 --force-fault 12:crash",
+    "cargo run --release --example vopr -- --seed 9 --nodes 2 --buckets 1 --ops 80"
+    " --fail-percent 0 --force-fault 12:fail-after",
+    "cargo run --release --example vopr -- --seed 42 --rotate --partition 50 --excludes 25"
+    " --ambiguous-writes 50 --yank 50 --status 50 --proxy 50",
     "cargo run --release --example vopr -- --seed 9 --rotate --recheck-every 1",
 ]
 

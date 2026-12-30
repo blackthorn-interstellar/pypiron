@@ -114,6 +114,9 @@ jobs:
           # a violation, which is exactly how the gap presented, and two buckets
           # add the warm-copy reconcile the single-bucket shape cannot reach.
           - { name: delist, args: '--nodes 3 --buckets 2 --ops 160 --packages 6 --files 2 --fail-percent 0 --excludes 100' }
+          - { name: ambiguous-writes, args: '--nodes 3 --buckets 2 --ops 160 --packages 6 --files 2 --ambiguous-writes 50' }
+          - { name: yank-status-proxy, args: '--nodes 3 --buckets 2 --ops 160 --packages 6 --files 2 --yank 100 --status 100 --proxy 100' }
+          - { name: rotating-full, args: '--rotate --partition 50 --excludes 50 --ambiguous-writes 50 --yank 50 --status 50 --proxy 100' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

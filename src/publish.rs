@@ -1831,7 +1831,7 @@ pub(crate) enum SidecarEdit {
 /// every real change, pairs an intent/commit marker so the derived index heals,
 /// and fans a private flip out to every healthy bucket. Split out of
 /// [`yank_handler`] so a deterministic simulator can drive it without axum.
-pub(crate) async fn set_yank(
+pub async fn set_yank(
     state: &AppState,
     pinned: &buckets::Pinned,
     pkg: &str,
@@ -1852,7 +1852,7 @@ pub(crate) async fn set_yank(
 /// [`set_yank`] for an upstream's yank state: applied only to a file that came
 /// from upstream. The sidecar's own origin is judged on the same read the CAS
 /// guards, so a private file that took the name mid-relay is left alone.
-pub(crate) async fn relay_yank(
+pub async fn relay_yank(
     state: &AppState,
     pinned: &buckets::Pinned,
     pkg: &str,
@@ -2274,8 +2274,22 @@ async fn write_project_status(
     };
 
     let pinned = state.pin();
+    set_project_status(state, &pinned, &pkg, doc, is_mirror_relay).await
+}
+
+/// The storage-protocol core of a PEP 792 project-status write. Callers MUST
+/// validate `pkg` (normalized storage segment) and enforce admin auth first.
+/// Split out of [`write_project_status`] so a deterministic simulator can drive
+/// it without axum and pin writes to a chosen bucket.
+pub async fn set_project_status(
+    state: &AppState,
+    pinned: &buckets::Pinned,
+    pkg: &str,
+    doc: status::ProjectStatusDoc,
+    is_mirror_relay: bool,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
     let storage = pinned.storage.as_ref();
-    let intent = markers::Intent::open(state, &pinned.storage, &pkg)
+    let intent = markers::Intent::open(state, &pinned.storage, pkg)
         .await
         .map_err(|e| {
             (
@@ -2287,18 +2301,14 @@ async fn write_project_status(
     // bucket and grown back merges by epoch, and a plain marker written in
     // between would lose to the older event it replaced.
     let wrote = if is_mirror_relay {
-        status::advance_status_if(
-            storage,
-            &pkg,
-            &doc,
-            Some(replicate::Origin::Mirror),
-            |cur| crate::proxy::relay_replaces(cur, &doc),
-        )
+        status::advance_status_if(storage, pkg, &doc, Some(replicate::Origin::Mirror), |cur| {
+            crate::proxy::relay_replaces(cur, &doc)
+        })
         .await
         .map_err(|e| internal("write", e))?
         .is_some()
     } else {
-        status::advance_status(storage, &pkg, &doc, Some(replicate::Origin::Private))
+        status::advance_status(storage, pkg, &doc, Some(replicate::Origin::Private))
             .await
             .map_err(|e| internal("write", e))?;
         true
@@ -2328,7 +2338,7 @@ async fn write_project_status(
         storage,
         &replicas,
         &state.advisories,
-        &pkg,
+        pkg,
         doc.status.blocks_downloads(),
     )
     .await;
@@ -2347,8 +2357,8 @@ async fn write_project_status(
     }
     replicate::fanout_sync(
         state,
-        &pinned,
-        &pkg,
+        pinned,
+        pkg,
         crate::status::PROJECT_STATUS_MARKER,
         None,
     )

@@ -257,6 +257,16 @@ enum Break {
     /// every bucket: a delete that crashed between its tombstone and its body
     /// drop, which nothing finished → RECORD_STATE.
     TornDelete,
+    /// Rewrite a yanked live record's sidecar back to `yank_epoch=0,
+    /// yanked=false` fleet-wide → YANK_MONOTONICITY. Needs `--yank`.
+    YankRegress,
+    /// Drop a quarantined project from `_advisories/quarantined.json` while
+    /// keeping `.project-status.json = quarantined` → PROJECT_STATUS. Needs
+    /// `--status`.
+    Unquarantine,
+    /// Delete an acked proxy-filled artifact and sidecar fleet-wide (no
+    /// tombstone/freeze/demotion) → PROXY_FILL. Needs `--proxy`.
+    ProxyDrop,
 }
 
 /// The package name every phantom-clone break materializes. Not in
@@ -268,7 +278,7 @@ const BREAK_PKG: &str = "vopr-phantom";
 /// reproduce line all read this table: a second list that quietly fails to
 /// track the first is exactly how the reproduce line came to describe a
 /// different run than the one that failed.
-const BREAKS: [(&str, Break); 27] = [
+const BREAKS: [(&str, Break); 30] = [
     ("view", Break::View),
     ("fanout", Break::Fanout),
     ("rerun", Break::Rerun),
@@ -296,6 +306,9 @@ const BREAKS: [(&str, Break); 27] = [
     ("global-pair", Break::GlobalPair),
     ("relist", Break::Relist),
     ("torn-delete", Break::TornDelete),
+    ("yank-regress", Break::YankRegress),
+    ("unquarantine", Break::Unquarantine),
+    ("proxy-drop", Break::ProxyDrop),
 ];
 
 impl Break {
@@ -975,6 +988,129 @@ async fn apply_break(
                 }
             }
         }
+        // Regress a yanked live record's sidecar back to `yank_epoch = 0,
+        // yanked = false` fleet-wide, modeling a retry that overwrote a yank.
+        (Break::YankRegress, false) => {
+            let victim = {
+                let ledger = ledger.lock().expect("ledger lock");
+                let dump = buckets[0].dump();
+                ledger
+                    .min_yank_epoch
+                    .iter()
+                    .find(|((pkg, fname, sha, origin), min_epoch)| {
+                        if **min_epoch == 0 {
+                            return false;
+                        }
+                        let akey = format!("packages/{pkg}/{fname}");
+                        if dump.contains_key(&format!("{akey}.tombstone"))
+                            || dump.contains_key(&format!("{akey}.frozen"))
+                            || dump.contains_key(&format!("{akey}.mirror-quarantined"))
+                        {
+                            return false;
+                        }
+                        dump.get(&format!("{akey}.meta.json"))
+                            .and_then(|b| {
+                                serde_json::from_slice::<pypiron::sidecar::Sidecar>(b).ok()
+                            })
+                            .is_some_and(|sc| sc.sha256 == *sha && sc.origin == *origin)
+                    })
+                    .map(|((pkg, fname, _, _), _)| format!("packages/{pkg}/{fname}.meta.json"))
+            };
+            if let Some(skey) = victim {
+                for bucket in buckets {
+                    if let Some(mut sc) = bucket
+                        .dump()
+                        .get(&skey)
+                        .and_then(|b| serde_json::from_slice::<pypiron::sidecar::Sidecar>(b).ok())
+                    {
+                        sc.yanked = pypiron::sidecar::Yanked::Flag(false);
+                        sc.yank_epoch = 0;
+                        if let Ok(bytes) = serde_json::to_vec(&sc) {
+                            bucket.insert(&skey, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        // Drop quarantined projects from `_advisories/quarantined.json` while
+        // leaving `.project-status.json = quarantined` intact. If the run never
+        // ended with a quarantined project, plant one so the kill proof stays
+        // reliable on short schedules.
+        (Break::Unquarantine, false) => {
+            let qkey = pypiron::advisories::QUARANTINED_KEY;
+            let mut cleared = false;
+            for bucket in buckets {
+                let dump = bucket.dump();
+                if let Some(bytes) = dump.get(qkey) {
+                    if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                        let non_empty = doc
+                            .get("quarantined")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| !arr.is_empty());
+                        if non_empty {
+                            if let Some(obj) = doc.as_object_mut() {
+                                obj.insert("quarantined".into(), serde_json::json!([]));
+                                if let Ok(out) = serde_json::to_vec(&doc) {
+                                    bucket.insert(qkey, out);
+                                    cleared = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !cleared {
+                let doc = serde_json::json!({
+                    "status": "quarantined",
+                    "reason": "vopr: break unquarantine",
+                    "pypiron-epoch": 999,
+                    "pypiron-origin": "private"
+                });
+                let bytes = serde_json::to_vec(&doc).expect("encode break status");
+                let empty_q = serde_json::to_vec(&serde_json::json!({
+                    "epoch": 1,
+                    "quarantined": []
+                }))
+                .expect("encode empty quarantined set");
+                for bucket in buckets {
+                    bucket.insert(
+                        &pypiron::status::status_key(PACKAGE_NAMES[0]),
+                        bytes.clone(),
+                    );
+                    bucket.insert(qkey, empty_q.clone());
+                }
+            }
+        }
+        // Delete a proxy-filled artifact and its sidecar fleet-wide without any
+        // tombstone, freeze, or demotion fence.
+        (Break::ProxyDrop, false) => {
+            let victim = {
+                let ledger = ledger.lock().expect("ledger lock");
+                ledger
+                    .proxy_filled
+                    .keys()
+                    .find(|(pkg, fname)| {
+                        let akey = format!("packages/{pkg}/{fname}");
+                        !ledger.private_claimed.contains(pkg)
+                            && !(buckets.len() == 1 && ledger.authorized_delete(pkg, fname))
+                            && !buckets.iter().any(|b| {
+                                let keys = b.keys();
+                                keys.contains(&format!("{akey}.tombstone"))
+                                    || keys.contains(&format!("{akey}.frozen"))
+                                    || keys.contains(&format!("{akey}.mirror-quarantined"))
+                            })
+                    })
+                    .cloned()
+            };
+            if let Some((pkg, fname)) = victim {
+                let akey = format!("packages/{pkg}/{fname}");
+                for bucket in buckets {
+                    let _ = bucket
+                        .delete_keys(&[akey.clone(), format!("{akey}.meta.json")])
+                        .await;
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1247,11 +1383,38 @@ const STALENESS_CYCLE_SECS: u64 = 90;
 /// staleness clock during the heal phase. They were one closure inside the
 /// oracle; a second, drifting copy of "agreed" is how a bound comes to be
 /// measured against something other than the thing it gates.
+/// Whether `key` is an inert orphan sidecar (`Absent { debris: true }`) with
+/// no artifact body and no fence beside it.
+fn is_orphan_sidecar(dump: &BTreeMap<String, Vec<u8>>, key: &str) -> bool {
+    let Some(akey) = key
+        .strip_prefix("packages/")
+        .and_then(|_| key.strip_suffix(".meta.json"))
+    else {
+        return false;
+    };
+    !dump.contains_key(akey)
+        && !dump.contains_key(&format!("{akey}.tombstone"))
+        && !dump.contains_key(&format!("{akey}.frozen"))
+        && !dump.contains_key(&format!("{akey}.mirror-quarantined"))
+}
+
+fn has_orphan_debris(dumps: &[BTreeMap<String, Vec<u8>>]) -> bool {
+    dumps
+        .iter()
+        .any(|d| d.keys().any(|k| is_orphan_sidecar(d, k)))
+}
+
 fn agreement_projection(dump: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     let mut projected: BTreeMap<String, Vec<u8>> = dump
         .iter()
         .filter(|(k, _)| k.starts_with("packages/") || k.starts_with("simple/"))
         .filter(|(k, _)| *k != "simple/index.json" && *k != "simple/index.html")
+        // Inert orphan sidecars (`Absent { debris: true }`) left by a crashed
+        // sidecar-first proxy fill are ignored by `serve`, `verify_storage`,
+        // and `replicate::decide`, and reaped by the tier-3 audit. Excluding
+        // them here keeps STALENESS from waiting on the audit cycle while
+        // `RECORD_STATE` still strictly rejects any orphan surviving quiescence.
+        .filter(|(k, _)| !is_orphan_sidecar(dump, k))
         .map(|(k, v)| {
             if k.ends_with("/.origin") {
                 let state = serde_json::from_slice::<serde_json::Value>(v)
@@ -1443,9 +1606,13 @@ enum R {
     GlobalPair,
     Delist,
     RecordState,
+    AmbiguousWrite,
+    YankMonotonicity,
+    ProjectStatus,
+    ProxyFill,
 }
 
-const REACH_SLOTS: usize = 28;
+const REACH_SLOTS: usize = 32;
 
 /// `(label, what exactly one execution counts)` — in `R`'s declaration order.
 const REACH_METER: [(&str, &str); REACH_SLOTS] = [
@@ -1549,6 +1716,22 @@ const REACH_METER: [(&str, &str); REACH_SLOTS] = [
         "RECORD_STATE",
         "filename classified on a bucket at quiescence",
     ),
+    (
+        "AMBIGUOUS_WRITE",
+        "mutating op that committed in storage then failed or crashed",
+    ),
+    (
+        "YANK_MONOTONICITY",
+        "yanked live record checked for epoch regression and view flag",
+    ),
+    (
+        "PROJECT_STATUS",
+        "project status / quarantined set checked on a bucket",
+    ),
+    (
+        "PROXY_FILL",
+        "proxy-filled artifact checked against a bucket's bytes",
+    ),
 ];
 
 /// The violation prefix each reach slot's oracle pushes, in `R`'s declaration
@@ -1589,6 +1772,10 @@ const REACH_VIOLATION_PREFIX: [&str; REACH_SLOTS] = [
     "GLOBAL_PAIR",
     "DELIST",
     "RECORD_STATE",
+    "",
+    "YANK_MONOTONICITY",
+    "PROJECT_STATUS",
+    "PROXY_FILL",
 ];
 
 /// Zeros that are a known property of the harness or the product, not a hole.
@@ -1651,7 +1838,11 @@ const EXPECTED_ZERO: [(usize, &str); 11] = [
 /// single-bucket and cannot conflict at all. A floor no healthy run can meet is
 /// a gate people learn to ignore, so these two are exempt from the *share*
 /// check only: `reach_verdict` still fails them on zero.
-const FLOOR_EXEMPT: [usize; 2] = [R::MergeDivergence as usize, R::FreezeJustified as usize];
+const FLOOR_EXEMPT: [usize; 3] = [
+    R::MergeDivergence as usize,
+    R::FreezeJustified as usize,
+    R::AmbiguousWrite as usize,
+];
 
 /// The share of seeds an oracle must execute on. A run-total hit count cannot
 /// tell "checked a lot, on every seed" from "checked a lot on a fifth of the
@@ -1691,6 +1882,14 @@ struct Reach {
     partitioned: AtomicBool,
     /// True once any explored seed actually configured a denylist (`--excludes`).
     delisting: AtomicBool,
+    /// True once any explored seed armed ambiguous-write injection.
+    ambiguous: AtomicBool,
+    /// True once any explored seed armed yank ops.
+    yanking: AtomicBool,
+    /// True once any explored seed armed project-status ops.
+    statusing: AtomicBool,
+    /// True once any explored seed armed proxy ops.
+    proxying: AtomicBool,
 }
 
 static REACH: Reach = Reach::new();
@@ -1707,6 +1906,10 @@ impl Reach {
             multi_bucket: AtomicBool::new(false),
             partitioned: AtomicBool::new(false),
             delisting: AtomicBool::new(false),
+            ambiguous: AtomicBool::new(false),
+            yanking: AtomicBool::new(false),
+            statusing: AtomicBool::new(false),
+            proxying: AtomicBool::new(false),
         }
     }
     fn hit(&self, slot: R) {
@@ -1749,11 +1952,16 @@ impl Reach {
 /// Why a zero reading on `slot` is expected. Topology first: a single-bucket
 /// sample cannot reach the two replication oracles, and calling that a hole
 /// would train everyone to ignore the gate.
+#[allow(clippy::too_many_arguments)]
 fn expected_zero(
     slot: usize,
     multi_bucket: bool,
     partitioned: bool,
     delisting: bool,
+    ambiguous: bool,
+    yanking: bool,
+    statusing: bool,
+    proxying: bool,
 ) -> Option<&'static str> {
     if !multi_bucket && (slot == R::Convergence as usize || slot == R::AckTotality as usize) {
         return Some("single-bucket sample — the oracle needs >1 bucket");
@@ -1762,6 +1970,18 @@ fn expected_zero(
     // that configured no denylist has none, which is the default and not a hole.
     if !delisting && slot == R::Delist as usize {
         return Some("no denylist configured — the oracle needs --excludes");
+    }
+    if !ambiguous && slot == R::AmbiguousWrite as usize {
+        return Some("no ambiguous-write faults configured — needs --ambiguous-writes");
+    }
+    if !yanking && slot == R::YankMonotonicity as usize {
+        return Some("no yank ops configured — needs --yank");
+    }
+    if !statusing && slot == R::ProjectStatus as usize {
+        return Some("no project-status ops configured — needs --status");
+    }
+    if !proxying && slot == R::ProxyFill as usize {
+        return Some("no proxy ops configured — needs --proxy");
     }
     // The merge algebra's conflict arms need two buckets that disagree, which
     // only a partitioned fleet produces. An aligned sample fans every byte out
@@ -1834,6 +2054,10 @@ fn report_reach(explored: u64, rechecked: u64, brk: Break) -> Vec<&'static str> 
     let multi = REACH.multi_bucket.load(Ordering::Relaxed);
     let partitioned = REACH.partitioned.load(Ordering::Relaxed);
     let delisting = REACH.delisting.load(Ordering::Relaxed);
+    let ambiguous = REACH.ambiguous.load(Ordering::Relaxed);
+    let yanking = REACH.yanking.load(Ordering::Relaxed);
+    let statusing = REACH.statusing.load(Ordering::Relaxed);
+    let proxying = REACH.proxying.load(Ordering::Relaxed);
     let mut unreached = Vec::new();
     println!(
         "vopr: oracle reach over {explored} seeds — executions on NON-TRIVIAL input, and the \
@@ -1855,7 +2079,16 @@ fn report_reach(explored: u64, rechecked: u64, brk: Break) -> Vec<&'static str> 
             hits,
             seeds_reached,
             seeds,
-            expected_zero(slot, multi, partitioned, delisting),
+            expected_zero(
+                slot,
+                multi,
+                partitioned,
+                delisting,
+                ambiguous,
+                yanking,
+                statusing,
+                proxying,
+            ),
             brk != Break::None,
             FLOOR_EXEMPT.contains(&slot),
         );
@@ -2594,11 +2827,17 @@ fn global_names_from_html(bytes: &[u8]) -> Vec<String> {
 enum OpFate {
     /// Proceed after a virtual delay.
     Ok,
-    /// Surface an availability error after a virtual delay.
+    /// Surface an availability error after a virtual delay (before mutating).
     Fail,
-    /// The node loses power at this op boundary: park forever (the driver
-    /// aborts the task) and mark the node crashed.
+    /// The node loses power at this op boundary before mutating: park forever
+    /// (the driver aborts the task) and mark the node crashed.
     Crash,
+    /// Mutate storage, record effects, then return an availability error
+    /// (ambiguous write: the server sees an error after the commit landed).
+    FailAfter,
+    /// Mutate storage, record effects, then lose power (park forever):
+    /// the write landed but the caller died before seeing the ack.
+    CrashAfter,
 }
 
 impl OpFate {
@@ -2609,12 +2848,20 @@ impl OpFate {
             OpFate::Ok => "ok",
             OpFate::Fail => "fail",
             OpFate::Crash => "crash",
+            OpFate::FailAfter => "fail-after",
+            OpFate::CrashAfter => "crash-after",
         }
     }
 }
 
-/// The two fates a depth-1 sweep forces, in the order it sweeps them.
+/// The fates a depth-1 sweep forces, in the order it sweeps them.
 const SWEPT_FATES: [OpFate; 2] = [OpFate::Fail, OpFate::Crash];
+const SWEPT_FATES_AMBIGUOUS: [OpFate; 4] = [
+    OpFate::Fail,
+    OpFate::Crash,
+    OpFate::FailAfter,
+    OpFate::CrashAfter,
+];
 
 /// Seed-derived fault schedule plus the shared trace. One per run.
 struct FaultPlan {
@@ -2623,6 +2870,9 @@ struct FaultPlan {
     /// scheduling, which the trace hash then verifies).
     op_seq: AtomicU64,
     fail_percent: u64,
+    /// Chance (0..=100) that a failing/crashing write commits first and then
+    /// fails/crashes ("ambiguous write"). Zero draws no extra RNG.
+    ambiguous_percent: u64,
     /// Node crash points: op-sequence numbers at which the issuing node dies.
     crash_at: Mutex<BTreeMap<u64, ()>>,
     crashed: Vec<AtomicBool>,
@@ -2816,12 +3066,14 @@ impl Trace {
                     OpFate::Ok => "ok",
                     OpFate::Fail => "fail",
                     OpFate::Crash => "crash",
+                    OpFate::FailAfter => "fail_after",
+                    OpFate::CrashAfter => "crash_after",
                 },
                 "delay_ns": u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
                 "blackholed": blackholed,
             }),
         );
-        if matches!(fate, OpFate::Crash) && inner.down.insert(node) {
+        if matches!(fate, OpFate::Crash | OpFate::CrashAfter) && inner.down.insert(node) {
             Self::push(
                 &mut inner,
                 "crash",
@@ -2929,10 +3181,12 @@ fn viz_world(viz: &Option<Arc<Trace>>, buckets: &[Arc<SimStorage>], full: bool) 
 }
 
 impl FaultPlan {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         seed: u64,
         nodes: usize,
         fail_percent: u64,
+        ambiguous_percent: u64,
         forced: Option<(u64, OpFate)>,
         brk: Break,
         viz: Option<Arc<Trace>>,
@@ -2940,6 +3194,7 @@ impl FaultPlan {
         Arc::new(FaultPlan {
             op_seq: AtomicU64::new(0),
             fail_percent,
+            ambiguous_percent,
             crash_at: Mutex::new(BTreeMap::new()),
             crashed: (0..nodes).map(|_| AtomicBool::new(false)).collect(),
             healing: AtomicBool::new(false),
@@ -3011,6 +3266,7 @@ impl FaultPlan {
         bucket: usize,
         op: &str,
         key: &str,
+        is_write: bool,
     ) -> (OpFate, std::time::Duration, u64) {
         let seq = self.op_seq.fetch_add(1, Ordering::SeqCst);
         let jitter = {
@@ -3045,6 +3301,16 @@ impl FaultPlan {
         };
         if crash_due {
             self.crashed[node].store(true, Ordering::SeqCst);
+            if is_write
+                && self.ambiguous_percent > 0
+                && self
+                    .rng_stream
+                    .lock()
+                    .expect("rng lock")
+                    .chance(self.ambiguous_percent)
+            {
+                return (OpFate::CrashAfter, delay, seq);
+            }
             return (OpFate::Crash, delay, seq);
         }
         let fail = {
@@ -3061,14 +3327,25 @@ impl FaultPlan {
         if let Some((at, fate)) = self.forced {
             if seq == at {
                 self.forced_fired.store(true, Ordering::SeqCst);
-                if matches!(fate, OpFate::Crash) {
+                if matches!(fate, OpFate::Crash | OpFate::CrashAfter) {
                     self.crashed[node].store(true, Ordering::SeqCst);
                 }
                 return (fate, delay, seq);
             }
         }
         if fail {
-            (OpFate::Fail, delay, seq)
+            if is_write
+                && self.ambiguous_percent > 0
+                && self
+                    .rng_stream
+                    .lock()
+                    .expect("rng lock")
+                    .chance(self.ambiguous_percent)
+            {
+                (OpFate::FailAfter, delay, seq)
+            } else {
+                (OpFate::Fail, delay, seq)
+            }
         } else {
             (OpFate::Ok, delay, seq)
         }
@@ -3108,7 +3385,7 @@ impl FaultView {
     }
 
     async fn gate(&self, op: &'static str, key: &str) -> Result<()> {
-        let (fate, delay, seq) = self.plan.admit(self.node, self.bucket, op, key);
+        let (fate, delay, seq) = self.plan.admit(self.node, self.bucket, op, key, false);
         // Recorded here rather than in `admit`: this is where the fate, the
         // latency and the blackhole decision below all coexist, synchronously,
         // before the first await. Pure observation — no rng, no op-sequence
@@ -3132,8 +3409,10 @@ impl FaultView {
                 "vopr: --break fanout blackholed peer bucket 1 ({op} {key})"
             )),
             OpFate::Ok => Ok(()),
-            OpFate::Fail => Err(anyhow!("vopr: injected storage failure ({op} {key})")),
-            OpFate::Crash => {
+            OpFate::Fail | OpFate::FailAfter => {
+                Err(anyhow!("vopr: injected storage failure ({op} {key})"))
+            }
+            OpFate::Crash | OpFate::CrashAfter => {
                 // Power cut at an op boundary: never resume. The driver
                 // aborts this task; nothing after this await runs.
                 std::future::pending::<()>().await;
@@ -3141,6 +3420,71 @@ impl FaultView {
             }
         }
     }
+
+    async fn gate_write(&self, op: &'static str, key: &str) -> Result<PostWrite> {
+        let (fate, delay, seq) = self.plan.admit(self.node, self.bucket, op, key, true);
+        if let Some(viz) = &self.plan.viz {
+            let blackholed = matches!(fate, OpFate::Ok) && self.bucket == 1 && self.fanout_break();
+            viz.op(
+                self.node,
+                self.bucket,
+                op,
+                key,
+                seq,
+                fate,
+                delay,
+                blackholed,
+            );
+        }
+        tokio::time::sleep(delay).await;
+        match fate {
+            OpFate::Ok if self.bucket == 1 && self.fanout_break() => Err(anyhow!(
+                "vopr: --break fanout blackholed peer bucket 1 ({op} {key})"
+            )),
+            OpFate::Ok => Ok(PostWrite::Ok),
+            OpFate::Fail => Err(anyhow!("vopr: injected storage failure ({op} {key})")),
+            OpFate::Crash => {
+                std::future::pending::<()>().await;
+                unreachable!("parked op resumed after node crash")
+            }
+            OpFate::FailAfter => Ok(PostWrite::Fail),
+            OpFate::CrashAfter => Ok(PostWrite::Crash),
+        }
+    }
+
+    async fn finish_write(
+        &self,
+        post: PostWrite,
+        op: &'static str,
+        key: &str,
+        mutated: bool,
+    ) -> Result<()> {
+        match post {
+            PostWrite::Ok => Ok(()),
+            PostWrite::Fail => {
+                if mutated {
+                    REACH.hit(R::AmbiguousWrite);
+                }
+                Err(anyhow!(
+                    "vopr: injected post-write storage failure ({op} {key})"
+                ))
+            }
+            PostWrite::Crash => {
+                if mutated {
+                    REACH.hit(R::AmbiguousWrite);
+                }
+                std::future::pending::<()>().await;
+                unreachable!("parked op resumed after post-write node crash")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostWrite {
+    Ok,
+    Fail,
+    Crash,
 }
 
 #[async_trait::async_trait]
@@ -3165,12 +3509,12 @@ impl Storage for FaultView {
         self.inner.presign_get(key, expires).await
     }
     async fn put_bytes(&self, key: &str, bytes: Vec<u8>, ct: Option<&str>) -> Result<()> {
-        if key == "simple/index.json" {
+        let post = if key == "simple/index.json" {
             let body = String::from_utf8_lossy(&bytes).into_owned();
-            self.gate("put", &format!("{key} => {body}")).await?;
+            self.gate_write("put", &format!("{key} => {body}")).await?
         } else {
-            self.gate("put", key).await?;
-        }
+            self.gate_write("put", key).await?
+        };
         if key.starts_with("_repl/bucket-1/") && self.fanout_break() {
             if let Some(viz) = &self.plan.viz {
                 viz.emit(
@@ -3185,7 +3529,7 @@ impl Storage for FaultView {
         self.plan
             .obs
             .observe_mutation(self.node, self.bucket, key, body.as_deref());
-        Ok(())
+        self.finish_write(post, "put", key, true).await
     }
     async fn put_if_absent(
         &self,
@@ -3193,7 +3537,7 @@ impl Storage for FaultView {
         bytes: Vec<u8>,
         ct: Option<&str>,
     ) -> Result<Option<String>> {
-        self.gate("put_if_absent", key).await?;
+        let post = self.gate_write("put_if_absent", key).await?;
         let body = self.global_body(key, &bytes);
         let created = self.inner.put_if_absent(key, bytes, ct).await?;
         if created.is_some() {
@@ -3201,6 +3545,8 @@ impl Storage for FaultView {
                 .obs
                 .observe_mutation(self.node, self.bucket, key, body.as_deref());
         }
+        self.finish_write(post, "put_if_absent", key, created.is_some())
+            .await?;
         Ok(created)
     }
     async fn put_file_if_absent(
@@ -3209,13 +3555,14 @@ impl Storage for FaultView {
         path: &std::path::Path,
         ct: Option<&str>,
     ) -> Result<bool> {
-        self.gate("put_file", key).await?;
+        let post = self.gate_write("put_file", key).await?;
         let created = self.inner.put_file_if_absent(key, path, ct).await?;
         if created {
             self.plan
                 .obs
                 .observe_mutation(self.node, self.bucket, key, None);
         }
+        self.finish_write(post, "put_file", key, created).await?;
         Ok(created)
     }
     async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -3245,7 +3592,13 @@ impl Storage for FaultView {
     }
     async fn delete_keys(&self, keys: &[String]) -> Result<()> {
         let label = keys.first().map(String::as_str).unwrap_or("");
-        self.gate("delete", label).await?;
+        let post = self.gate_write("delete", label).await?;
+        let existed = if post == PostWrite::Ok {
+            false
+        } else {
+            let present = self.inner.keys();
+            keys.iter().any(|k| present.contains(k))
+        };
         self.inner.delete_keys(keys).await?;
         for key in keys {
             if let Some(rest) = key.strip_prefix("_dirty/") {
@@ -3263,7 +3616,7 @@ impl Storage for FaultView {
                     .observe_mutation(self.node, self.bucket, key, None);
             }
         }
-        Ok(())
+        self.finish_write(post, "delete", label, existed).await
     }
     fn supports_leases(&self) -> bool {
         true
@@ -3282,30 +3635,30 @@ impl Storage for FaultView {
         self.inner.head_etag(key).await
     }
     async fn put_if_match(&self, key: &str, etag: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        if key == "simple/index.json" {
+        let post = if key == "simple/index.json" {
             let body = String::from_utf8_lossy(&bytes).into_owned();
-            self.gate("put_im", &format!("{key} if={etag} => {body}"))
-                .await?;
+            self.gate_write("put_im", &format!("{key} if={etag} => {body}"))
+                .await?
         } else {
-            self.gate("put_im", key).await?;
-        }
+            self.gate_write("put_im", key).await?
+        };
         let body = self.global_body(key, &bytes);
-        let outcome = self.inner.put_if_match(key, etag, bytes).await;
+        let result = self.inner.put_if_match(key, etag, bytes).await?;
         if key == "simple/index.json" {
-            if let Ok(result) = &outcome {
-                self.plan.trace.lock().expect("trace lock").record(&[
-                    "cas-outcome",
-                    key,
-                    if result.is_some() { "won" } else { "lost" },
-                ]);
-            }
+            self.plan.trace.lock().expect("trace lock").record(&[
+                "cas-outcome",
+                key,
+                if result.is_some() { "won" } else { "lost" },
+            ]);
         }
-        if let Ok(Some(_)) = &outcome {
+        if result.is_some() {
             self.plan
                 .obs
                 .observe_mutation(self.node, self.bucket, key, body.as_deref());
         }
-        outcome
+        self.finish_write(post, "put_im", key, result.is_some())
+            .await?;
+        Ok(result)
     }
 }
 
@@ -3449,6 +3802,19 @@ struct Ledger {
     /// Publishes that acked while a peer bucket held neither the record nor a
     /// note owing it — totality failures, recorded at the ack.
     ack_totality: Vec<String>,
+    /// Highest acknowledged `yank_epoch` observed per `(pkg, fname, sha256,
+    /// origin)` — checked for monotonicity on live records matching that exact
+    /// body and origin (YANK_MONOTONICITY).
+    min_yank_epoch: BTreeMap<(String, String, String, Option<String>), u64>,
+    /// Packages for which an operator (non-relay) project status write acked.
+    operator_status_claimed: BTreeSet<String>,
+    /// Highest acknowledged operator-authored project status epoch per package.
+    min_operator_status_epoch: BTreeMap<String, u64>,
+    /// Artifacts committed by `proxy_fill_record`: `(pkg, fname) -> body`.
+    proxy_filled: BTreeMap<(String, String), Vec<u8>>,
+    /// Single-bucket mirror cache eviction attempts (`packages/<pkg>/<fname>`),
+    /// which are legally unfenced body deletions in single-bucket mode only.
+    mirror_eviction_attempts: BTreeSet<String>,
     published_attempts: u64,
     delete_attempts: u64,
     next_ack_seq: u64,
@@ -3549,6 +3915,13 @@ fn renderer_omits(
     if denylist.file_denied(pkg, fname) {
         return true;
     }
+    if dump
+        .get(&pypiron::status::status_key(pkg))
+        .and_then(|bytes| serde_json::from_slice::<pypiron::status::ProjectStatusDoc>(bytes).ok())
+        .is_some_and(|doc| doc.status.blocks_downloads())
+    {
+        return true;
+    }
     let akey = format!("packages/{pkg}/{fname}");
     let origin = dump
         .get(&format!("{akey}.meta.json"))
@@ -3637,6 +4010,7 @@ impl Fleet {
             seed,
             profile.nodes,
             profile.fail_percent,
+            profile.ambiguous_percent,
             profile.forced,
             profile.brk,
             viz,
@@ -3996,6 +4370,7 @@ async fn op_delete(
     viz: Option<Arc<Trace>>,
 ) {
     let fname = filename(&pkg, file);
+    let akey = format!("packages/{pkg}/{fname}");
     {
         // Counted BEFORE the call and withdrawn only on a refusal: a delete
         // that dies mid-flight (crash-only faults abort the task, so nothing
@@ -4007,6 +4382,21 @@ async fn op_delete(
             .authorized_deletes
             .entry((pkg.clone(), fname.clone()))
             .or_default() += 1;
+        if buckets.len() == 1
+            && buckets[0]
+                .dump()
+                .get(&format!("packages/{pkg}/.origin"))
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                .and_then(|doc| {
+                    doc.get("origin")
+                        .and_then(|o| o.as_str())
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("mirror")
+        {
+            ledger.mirror_eviction_attempts.insert(akey.clone());
+        }
     }
     let pinned = write_pin(&state, home);
     let outcome = pypiron::delete_record(&state, &pinned, &pkg, &fname).await;
@@ -4027,9 +4417,17 @@ async fn op_delete(
     }
     match outcome {
         Ok(_) => {
+            let tombstoned = buckets[pinned.index]
+                .keys()
+                .contains(&format!("{akey}.tombstone"));
             let mut ledger = ledger.lock().expect("ledger lock");
             ledger.deleted.insert((pkg.clone(), fname.clone()));
-            ledger.last_ack_deleted.insert((pkg, fname), true);
+            // Single-bucket mirror cache evictions write no tombstone and stay
+            // legally re-fillable, so only tombstoned deletes enter
+            // TOMBSTONE_MONOTONICITY.
+            if tombstoned {
+                ledger.last_ack_deleted.insert((pkg, fname), true);
+            }
         }
         // Withdrawn only when the delete provably destroyed nothing, and the
         // evidence for that is storage, not the status code. `delete_record`
@@ -4047,10 +4445,12 @@ async fn op_delete(
         // consume a sequence number and run a different schedule than the one
         // being judged.
         Err(_) => {
-            let tombstoned = buckets[pinned.index]
-                .keys()
-                .contains(&format!("packages/{pkg}/{fname}.tombstone"));
-            if !tombstoned {
+            let keys = buckets[pinned.index].keys();
+            let tombstoned = keys.contains(&format!("{akey}.tombstone"));
+            // On a single bucket, a mirror eviction that failed/crashed after
+            // dropping the body also destroyed it with no tombstone.
+            let body_still_present = keys.contains(&akey);
+            if !tombstoned && (buckets.len() > 1 || body_still_present) {
                 if let Some(count) = ledger
                     .lock()
                     .expect("ledger lock")
@@ -4062,6 +4462,132 @@ async fn op_delete(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn op_yank(
+    state: Arc<AppState>,
+    ledger: Arc<Mutex<Ledger>>,
+    buckets: Vec<Arc<SimStorage>>,
+    pkg: String,
+    file: u8,
+    yanked: pypiron::sidecar::Yanked,
+    home: usize,
+) {
+    let fname = filename(&pkg, file);
+    let pinned = write_pin(&state, home);
+    if pypiron::publish::set_yank(&state, &pinned, &pkg, &fname, yanked)
+        .await
+        .is_ok()
+    {
+        let skey = format!("packages/{pkg}/{fname}.meta.json");
+        if let Some(sc) = buckets[pinned.index]
+            .dump()
+            .get(&skey)
+            .and_then(|b| serde_json::from_slice::<pypiron::sidecar::Sidecar>(b).ok())
+        {
+            if sc.yank_epoch > 0 {
+                let mut ledger = ledger.lock().expect("ledger lock");
+                let entry = ledger
+                    .min_yank_epoch
+                    .entry((pkg, fname, sc.sha256, sc.origin))
+                    .or_insert(0);
+                *entry = (*entry).max(sc.yank_epoch);
+            }
+        }
+    }
+}
+
+async fn op_status(
+    state: Arc<AppState>,
+    ledger: Arc<Mutex<Ledger>>,
+    buckets: Vec<Arc<SimStorage>>,
+    pkg: String,
+    doc: pypiron::status::ProjectStatusDoc,
+    is_mirror_relay: bool,
+    home: usize,
+) {
+    let pinned = write_pin(&state, home);
+    if pypiron::publish::set_project_status(&state, &pinned, &pkg, doc, is_mirror_relay)
+        .await
+        .is_ok()
+        && !is_mirror_relay
+    {
+        let epoch = buckets[pinned.index]
+            .dump()
+            .get(&pypiron::status::status_key(&pkg))
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .and_then(|v| v.get("pypiron-epoch").and_then(|e| e.as_u64()))
+            .unwrap_or(0);
+        let mut ledger = ledger.lock().expect("ledger lock");
+        ledger.operator_status_claimed.insert(pkg.clone());
+        let entry = ledger.min_operator_status_epoch.entry(pkg).or_insert(0);
+        *entry = (*entry).max(epoch);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn op_proxy_fill(
+    state: Arc<AppState>,
+    ledger: Arc<Mutex<Ledger>>,
+    clock: Arc<SimClock>,
+    pkg: String,
+    file: u8,
+    variant: u8,
+    yanked: pypiron::sidecar::Yanked,
+    home: usize,
+) -> Option<(usize, String, String)> {
+    let body = body_bytes(&pkg, file, variant);
+    let fname = filename(&pkg, file);
+    let pinned = write_pin(&state, home);
+    let ok = pypiron::proxy::proxy_fill_record(
+        &state,
+        &pinned,
+        &pkg,
+        &fname,
+        body.clone(),
+        format!("{}.0", file + 1),
+        clock.now_rfc3339(),
+        yanked,
+    )
+    .await;
+    if matches!(ok, Ok(true)) {
+        let mut ledger = ledger.lock().expect("ledger lock");
+        ledger
+            .proxy_filled
+            .insert((pkg.clone(), fname.clone()), body);
+        ledger
+            .last_ack_deleted
+            .insert((pkg.clone(), fname.clone()), false);
+        if state.buckets.is_multi() {
+            return Some((pinned.index, pkg, fname));
+        }
+    }
+    None
+}
+
+async fn op_proxy_yank_relay(
+    state: Arc<AppState>,
+    pkg: String,
+    file: u8,
+    yanked: pypiron::sidecar::Yanked,
+    home: usize,
+) {
+    let fname = filename(&pkg, file);
+    let pinned = write_pin(&state, home);
+    let mut map = std::collections::HashMap::new();
+    map.insert(fname, yanked);
+    pypiron::proxy::persist_observed_yanks_on(&state, &pinned, &pkg, &map).await;
+}
+
+async fn op_proxy_status_relay(
+    state: Arc<AppState>,
+    pkg: String,
+    doc: pypiron::status::ProjectStatusDoc,
+    home: usize,
+) {
+    let pinned = write_pin(&state, home);
+    pypiron::proxy::persist_observed_status_on(&state, &pinned, &pkg, &doc).await;
 }
 
 async fn op_tick(
@@ -4178,7 +4704,50 @@ fn emit_meta(viz: &Arc<Trace>, seed: u64, profile: &Profile, part: &Partition) {
 /// contract contemplates, so the crash lane keeps the strict gate — which is
 /// what makes it the more valuable half of the sweep.
 fn availability_faults(fail_percent: u64, forced: Option<(u64, OpFate)>) -> bool {
-    fail_percent > 0 || matches!(forced, Some((_, OpFate::Fail)))
+    fail_percent > 0 || matches!(forced, Some((_, OpFate::Fail | OpFate::FailAfter)))
+}
+
+fn draw_yank(rng: &mut Rng) -> pypiron::sidecar::Yanked {
+    match rng.below(4) {
+        0 => pypiron::sidecar::Yanked::Flag(false),
+        1 => pypiron::sidecar::Yanked::Flag(true),
+        2 => pypiron::sidecar::Yanked::Reason("vopr: broken".to_string()),
+        _ => pypiron::sidecar::Yanked::Reason("vopr: superseded".to_string()),
+    }
+}
+
+fn draw_status(rng: &mut Rng) -> pypiron::status::ProjectStatusDoc {
+    use pypiron::status::{ProjectStatus, ProjectStatusDoc};
+    match rng.below(4) {
+        0 => ProjectStatusDoc::default(),
+        1 => ProjectStatusDoc {
+            status: ProjectStatus::Deprecated,
+            reason: Some("vopr: deprecated".to_string()),
+        },
+        2 => ProjectStatusDoc {
+            status: ProjectStatus::Archived,
+            reason: Some("vopr: archived".to_string()),
+        },
+        _ => ProjectStatusDoc {
+            status: ProjectStatus::Quarantined,
+            reason: Some("vopr: malware".to_string()),
+        },
+    }
+}
+
+fn draw_proxy_status(rng: &mut Rng) -> pypiron::status::ProjectStatusDoc {
+    use pypiron::status::{ProjectStatus, ProjectStatusDoc};
+    match rng.below(3) {
+        0 => ProjectStatusDoc::default(),
+        1 => ProjectStatusDoc {
+            status: ProjectStatus::Deprecated,
+            reason: Some("vopr: upstream deprecated".to_string()),
+        },
+        _ => ProjectStatusDoc {
+            status: ProjectStatus::Quarantined,
+            reason: Some("vopr: upstream malware".to_string()),
+        },
+    }
 }
 
 async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trace>>) -> RunOutcome {
@@ -4189,10 +4758,14 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
         files,
         ops,
         fail_percent,
+        ambiguous_percent,
         weights,
         brk,
         partition_percent,
         excludes_percent,
+        yank_percent,
+        status_percent,
+        proxy_percent,
         staleness_secs,
         depth1,
         forced,
@@ -4206,6 +4779,32 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
     if excludes.armed() {
         REACH.delisting.store(true, Ordering::Relaxed);
     }
+    if ambiguous_percent > 0 {
+        REACH.ambiguous.store(true, Ordering::Relaxed);
+    }
+    let yank_armed = yank_percent > 0 && Rng::new(seed ^ 0x7A4B_0001).chance(yank_percent);
+    let status_armed = status_percent > 0 && Rng::new(seed ^ 0x57A7_0002).chance(status_percent);
+    let proxy_armed = proxy_percent > 0 && Rng::new(seed ^ 0x990C_0003).chance(proxy_percent);
+    if yank_armed {
+        REACH.yanking.store(true, Ordering::Relaxed);
+    }
+    if status_armed {
+        REACH.statusing.store(true, Ordering::Relaxed);
+    }
+    if proxy_armed {
+        REACH.proxying.store(true, Ordering::Relaxed);
+    }
+    // Dedicated stream for the optional extra op classes so existing seeds
+    // draw zero bytes here when yank/status/proxy are unarmed. Fixed weights
+    // keep `--shrink` reproducible when it prints a non-`--rotate` command;
+    // under `--rotate`, the base `weight_total` still swarms their share.
+    let mut extra_rng = Rng::new(seed ^ 0xE77A_0950);
+    let (extra_yank, extra_status, extra_proxy) = (
+        if yank_armed { 12 } else { 0 },
+        if status_armed { 10 } else { 0 },
+        if proxy_armed { 15 } else { 0 },
+    );
+    let extra_total = extra_yank + extra_status + extra_proxy;
     // The name `--break relist` puts back. `None` on an unarmed seed, where that
     // break is refused at the flag (`parse_args_from`) rather than left inert.
     let break_subject = Some(excludes.fully_denied.as_str()).filter(|name| !name.is_empty());
@@ -4263,6 +4862,116 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
         }
         let state = fleet.nodes[node].state.clone();
         let ledger = fleet.ledger.clone();
+        if extra_total > 0 {
+            let roll = extra_rng.below(weight_total + extra_total);
+            if roll >= weight_total {
+                let mut e = roll - weight_total;
+                let home = plan.homes[node];
+                if e < extra_yank {
+                    let pkg = PACKAGE_NAMES[extra_rng.below(packages as u64) as usize].to_string();
+                    let file = extra_rng.below(u64::from(files)) as u8;
+                    let yanked = draw_yank(&mut extra_rng);
+                    let buckets = fleet.buckets.clone();
+                    if let Some(viz) = &viz {
+                        viz.emit(
+                            "step",
+                            serde_json::json!({ "n": step, "op": "yank", "node": node }),
+                        );
+                    }
+                    fleet.spawn_on(
+                        node,
+                        op_yank(state, ledger, buckets, pkg, file, yanked, home),
+                    );
+                } else {
+                    e -= extra_yank;
+                    if e < extra_status {
+                        let pkg =
+                            PACKAGE_NAMES[extra_rng.below(packages as u64) as usize].to_string();
+                        let doc = draw_status(&mut extra_rng);
+                        let is_mirror_relay = extra_rng.chance(25);
+                        let buckets = fleet.buckets.clone();
+                        if let Some(viz) = &viz {
+                            viz.emit(
+                                "step",
+                                serde_json::json!({ "n": step, "op": "status", "node": node }),
+                            );
+                        }
+                        fleet.spawn_on(
+                            node,
+                            op_status(state, ledger, buckets, pkg, doc, is_mirror_relay, home),
+                        );
+                    } else {
+                        let pkg =
+                            PACKAGE_NAMES[extra_rng.below(packages as u64) as usize].to_string();
+                        let sub = extra_rng.below(100);
+                        if sub < 65 {
+                            let file = extra_rng.below(u64::from(files)) as u8;
+                            let variant = extra_rng.below(2) as u8;
+                            let yanked = if extra_rng.chance(20) {
+                                pypiron::sidecar::Yanked::Flag(true)
+                            } else {
+                                pypiron::sidecar::Yanked::Flag(false)
+                            };
+                            let clock = fleet.clock.clone();
+                            let spawn_state = state.clone();
+                            if let Some(viz) = &viz {
+                                viz.emit(
+                                    "step",
+                                    serde_json::json!({ "n": step, "op": "proxy_fill", "node": node }),
+                                );
+                            }
+                            fleet.spawn_on(node, async move {
+                                if let Some((src_idx, pkg, fname)) = op_proxy_fill(
+                                    spawn_state.clone(),
+                                    ledger,
+                                    clock,
+                                    pkg,
+                                    file,
+                                    variant,
+                                    yanked,
+                                    home,
+                                )
+                                .await
+                                {
+                                    let _ = pypiron::replicate::note_proxy_fill(
+                                        &spawn_state,
+                                        src_idx,
+                                        &pkg,
+                                        &fname,
+                                    )
+                                    .await;
+                                }
+                            });
+                        } else if sub < 85 {
+                            let file = extra_rng.below(u64::from(files)) as u8;
+                            let yanked = draw_yank(&mut extra_rng);
+                            if let Some(viz) = &viz {
+                                viz.emit(
+                                    "step",
+                                    serde_json::json!({ "n": step, "op": "proxy_yank_relay", "node": node }),
+                                );
+                            }
+                            fleet.spawn_on(
+                                node,
+                                op_proxy_yank_relay(state, pkg, file, yanked, home),
+                            );
+                        } else {
+                            let doc = draw_proxy_status(&mut extra_rng);
+                            if let Some(viz) = &viz {
+                                viz.emit(
+                                    "step",
+                                    serde_json::json!({ "n": step, "op": "proxy_status_relay", "node": node }),
+                                );
+                            }
+                            fleet.spawn_on(node, op_proxy_status_relay(state, pkg, doc, home));
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                viz_world(&viz, &fleet.buckets, false);
+                continue;
+            }
+        }
         // Exactly one `pick_op` call, as before — the draw is the schedule.
         // A step the two `continue`s above skipped ran no op and emits nothing,
         // so `step.n` has gaps where the fleet was down. Only `i` is gapless.
@@ -4837,7 +5546,13 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
         if let Some(viz) = &viz {
             viz.world(&snapshot, false);
         }
-        if !markers_left && last_fingerprint.as_ref() == Some(&snapshot) {
+        // Wait past `tombstone::AGE_FLOOR` (300s) before declaring quiescence
+        // when an orphan sidecar is present, so the real `drop_orphan_companions`
+        // pass reaps it instead of exiting while the age gate still holds it back.
+        if !markers_left
+            && last_fingerprint.as_ref() == Some(&snapshot)
+            && !(elapsed_secs(&clock, storm_end) < 480 && has_orphan_debris(&snapshot))
+        {
             quiesced = true;
             break;
         }
@@ -5011,12 +5726,18 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
     // not: `EffectKind::TruthWrite` collapses put and delete into one kind, and
     // the warm-bucket audits build their state over the raw bucket, so every
     // body `tombstone::complete_interrupted_deletes` drops is invisible to it.
+    let ledger = fleet.ledger.lock().expect("ledger lock");
     for (idx, bucket) in fleet.buckets.iter().enumerate() {
         let (weighed, freed) = bucket.body_removals();
         // One execution per removal weighed, fenced or not: the question is
         // asked at every body delete, and these are the ones answered wrong.
         REACH.hits(R::UntypedDisappearance, weighed);
         for key in freed {
+            // Single-bucket mirror cache evictions are legally unfenced and
+            // re-fillable; multi-bucket stays 100% strict with zero exemptions.
+            if buckets == 1 && ledger.mirror_eviction_attempts.contains(&key) {
+                continue;
+            }
             violations.push(format!(
                 "UNTYPED_DISAPPEARANCE: bucket {idx} freed the immutable filename {key} — the \
                  body was removed with no .tombstone and no .frozen closing the name, and no \
@@ -5027,8 +5748,6 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
             ));
         }
     }
-
-    let ledger = fleet.ledger.lock().expect("ledger lock");
 
     // Convergence: identical truth + views across buckets.
     if buckets > 1 {
@@ -5454,6 +6173,214 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
         }
     }
 
+    // YANK_MONOTONICITY: an acknowledged yank_epoch may never regress on a live
+    // record carrying the same body and origin, and a yanked file rendered in
+    // the package index must carry a truthy "yanked" field.
+    for ((pkg, fname, sha256, origin), min_epoch) in &ledger.min_yank_epoch {
+        if buckets == 1
+            && origin.as_deref() == Some("mirror")
+            && ledger.authorized_delete(pkg, fname)
+        {
+            continue;
+        }
+        let akey = format!("packages/{pkg}/{fname}");
+        let skey = format!("{akey}.meta.json");
+        for (bucket_idx, dump) in dumps.iter().enumerate() {
+            if !dump.contains_key(&akey)
+                || dump.contains_key(&format!("{akey}.tombstone"))
+                || dump.contains_key(&format!("{akey}.frozen"))
+                || dump.contains_key(&format!("{akey}.mirror-quarantined"))
+            {
+                continue;
+            }
+            let Some(sc) = dump
+                .get(&skey)
+                .and_then(|b| serde_json::from_slice::<pypiron::sidecar::Sidecar>(b).ok())
+            else {
+                continue;
+            };
+            if sc.sha256 != *sha256 || sc.origin != *origin {
+                continue;
+            }
+            REACH.hit(R::YankMonotonicity);
+            if sc.yank_epoch < *min_epoch {
+                violations.push(format!(
+                    "YANK_MONOTONICITY: bucket {bucket_idx} {akey} regressed yank_epoch from >= \
+                     {min_epoch} to {} (yanked={:?})",
+                    sc.yank_epoch, sc.yanked
+                ));
+            }
+            if sc.yanked != pypiron::sidecar::Yanked::Flag(false)
+                && !renderer_omits(dump, pkg, fname, denylist.as_ref())
+            {
+                let view_yanked = dump
+                    .get(&format!("simple/{pkg}/index.json"))
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|doc| {
+                        doc.get("files")?
+                            .as_array()?
+                            .iter()
+                            .find(|f| f.get("filename").and_then(|n| n.as_str()) == Some(fname))
+                            .and_then(|f| f.get("yanked").cloned())
+                    });
+                let is_yanked = match view_yanked {
+                    Some(serde_json::Value::Bool(b)) => b,
+                    Some(serde_json::Value::String(_)) => true,
+                    _ => false,
+                };
+                if !is_yanked {
+                    violations.push(format!(
+                        "YANK_MONOTONICITY: bucket {bucket_idx} {akey} is yanked in sidecar \
+                         ({:?}) but simple/{pkg}/index.json omits or clears yanked",
+                        sc.yanked
+                    ));
+                }
+            }
+        }
+    }
+
+    // PROJECT_STATUS: each bucket's derived `_advisories/quarantined.json` must
+    // match its `.project-status.json` sidecars, quarantined packages must
+    // render no file links, and operator-authored statuses must never lose
+    // their private origin or regress in epoch.
+    for (bucket_idx, dump) in dumps.iter().enumerate() {
+        let mut expected_quarantined: BTreeSet<String> = BTreeSet::new();
+        let mut saw_status = false;
+        for (key, bytes) in dump {
+            let Some(rest) = key.strip_prefix("packages/") else {
+                continue;
+            };
+            let Some(pkg) = rest.strip_suffix("/.project-status.json") else {
+                continue;
+            };
+            saw_status = true;
+            if let Ok(doc) = serde_json::from_slice::<pypiron::status::ProjectStatusDoc>(bytes) {
+                if doc.status.blocks_downloads() {
+                    expected_quarantined.insert(pkg.to_string());
+                }
+            }
+        }
+        if saw_status || !ledger.operator_status_claimed.is_empty() {
+            REACH.hit(R::ProjectStatus);
+            let actual_quarantined: BTreeSet<String> = dump
+                .get(pypiron::advisories::QUARANTINED_KEY)
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                .and_then(|doc| {
+                    doc.get("quarantined")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                })
+                .unwrap_or_default();
+            if actual_quarantined != expected_quarantined {
+                violations.push(format!(
+                    "PROJECT_STATUS: bucket {bucket_idx} _advisories/quarantined.json \
+                     ({actual_quarantined:?}) disagrees with .project-status.json sidecars \
+                     ({expected_quarantined:?})"
+                ));
+            }
+            for pkg in &expected_quarantined {
+                if let Some(files) = dump
+                    .get(&format!("simple/{pkg}/index.json"))
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|doc| doc.get("files").and_then(|f| f.as_array()).cloned())
+                {
+                    if !files.is_empty() {
+                        violations.push(format!(
+                            "PROJECT_STATUS: bucket {bucket_idx} quarantined package {pkg} still \
+                             lists {} file(s) in simple/{pkg}/index.json",
+                            files.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for pkg in &ledger.operator_status_claimed {
+        let min_epoch = ledger
+            .min_operator_status_epoch
+            .get(pkg)
+            .copied()
+            .unwrap_or(0);
+        let skey = pypiron::status::status_key(pkg);
+        for (bucket_idx, dump) in dumps.iter().enumerate() {
+            REACH.hit(R::ProjectStatus);
+            match dump
+                .get(&skey)
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            {
+                None => violations.push(format!(
+                    "PROJECT_STATUS: bucket {bucket_idx} lost operator-authored status {skey}"
+                )),
+                Some(doc) => {
+                    let origin = doc.get("pypiron-origin").and_then(|v| v.as_str());
+                    let epoch = doc
+                        .get("pypiron-epoch")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if origin != Some("private") {
+                        violations.push(format!(
+                            "PROJECT_STATUS: bucket {bucket_idx} {skey} origin is {origin:?}, \
+                             expected private after operator status write"
+                        ));
+                    }
+                    if epoch < min_epoch {
+                        violations.push(format!(
+                            "PROJECT_STATUS: bucket {bucket_idx} {skey} epoch regressed from >= \
+                             {min_epoch} to {epoch}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // PROXY_FILL: an accepted proxy cache fill stays present and byte-identical
+    // with its sidecar on every bucket until superseded by a private claim,
+    // fenced, or (single-bucket only) evicted.
+    for ((pkg, fname), body) in &ledger.proxy_filled {
+        if ledger.private_claimed.contains(pkg)
+            || (buckets == 1 && ledger.authorized_delete(pkg, fname))
+        {
+            continue;
+        }
+        let akey = format!("packages/{pkg}/{fname}");
+        let fenced = dumps.iter().any(|d| {
+            d.contains_key(&format!("{akey}.tombstone"))
+                || d.contains_key(&format!("{akey}.frozen"))
+                || d.contains_key(&format!("{akey}.mirror-quarantined"))
+        });
+        if fenced {
+            continue;
+        }
+        let skey = format!("{akey}.meta.json");
+        for (bucket_idx, dump) in dumps.iter().enumerate() {
+            let superseded_by_private = dump
+                .get(&skey)
+                .and_then(|b| serde_json::from_slice::<pypiron::sidecar::Sidecar>(b).ok())
+                .is_some_and(|sc| sc.origin.as_deref() == Some("private"));
+            if superseded_by_private {
+                continue;
+            }
+            REACH.hit(R::ProxyFill);
+            match dump.get(&akey) {
+                None => violations.push(format!(
+                    "PROXY_FILL: proxy-filled {akey} missing on bucket {bucket_idx}"
+                )),
+                Some(stored) if stored != body => violations.push(format!(
+                    "PROXY_FILL: proxy-filled {akey} bytes changed on bucket {bucket_idx}"
+                )),
+                Some(_) if !dump.contains_key(&skey) => violations.push(format!(
+                    "PROXY_FILL: proxy-filled {akey} lost its sidecar on bucket {bucket_idx}"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+
     // Crash-only: the protocol must fan out or leave a note on every schedule,
     // so a totality miss is a hard violation. Under injected storage failures a
     // note write can itself fail, so there it is a reported statistic — the same
@@ -5512,6 +6439,27 @@ fn state_hash(dumps: &[BTreeMap<String, Vec<u8>>], ledger: &Ledger) -> u64 {
     for (pkg, fname) in &ledger.deleted {
         mix(&mut hash, pkg.as_bytes());
         mix(&mut hash, fname.as_bytes());
+    }
+    for ((pkg, fname), body) in &ledger.proxy_filled {
+        mix(&mut hash, pkg.as_bytes());
+        mix(&mut hash, fname.as_bytes());
+        mix(&mut hash, body);
+    }
+    for ((pkg, fname, sha, origin), epoch) in &ledger.min_yank_epoch {
+        mix(&mut hash, pkg.as_bytes());
+        mix(&mut hash, fname.as_bytes());
+        mix(&mut hash, sha.as_bytes());
+        if let Some(origin) = origin {
+            mix(&mut hash, origin.as_bytes());
+        }
+        mix(&mut hash, &epoch.to_le_bytes());
+    }
+    for pkg in &ledger.operator_status_claimed {
+        mix(&mut hash, pkg.as_bytes());
+    }
+    for (pkg, epoch) in &ledger.min_operator_status_epoch {
+        mix(&mut hash, pkg.as_bytes());
+        mix(&mut hash, &epoch.to_le_bytes());
     }
     hash
 }
@@ -6132,6 +7080,18 @@ struct Args {
     /// the `--break` kill proofs and the measured baselines were all mined
     /// without it. See `excludes_for`.
     excludes_percent: u64,
+    /// Chance (0-100) that an injected storage write failure or crash commits
+    /// to storage first and then fails/crashes ("ambiguous write"). Zero by
+    /// default so existing schedules draw no extra RNG.
+    ambiguous_percent: u64,
+    /// Share of seeds (0-100) that arm PEP 592 yank/unyank ops (`set_yank`).
+    yank_percent: u64,
+    /// Share of seeds (0-100) that arm PEP 792 project-status ops
+    /// (`set_project_status`).
+    status_percent: u64,
+    /// Share of seeds (0-100) that arm proxy cache fills and upstream
+    /// yank/status relays.
+    proxy_percent: u64,
     /// `--trace-jsonl <path>`: record ONE seed's timeline as JSONL for the run
     /// visualizer (dev/scripts/viz). Pure observation — see [`Trace`] — and off
     /// by default, so it is not part of any world: it stays out of
@@ -6179,6 +7139,8 @@ struct Profile {
     files: u8,
     ops: u64,
     fail_percent: u64,
+    /// Chance (0-100) that an injected storage write failure/crash commits first.
+    ambiguous_percent: u64,
     /// Op-class mix for the chaos loop — see `OP_WEIGHT_BOUNDS`.
     weights: [u16; OP_CLASSES],
     brk: Break,
@@ -6190,6 +7152,12 @@ struct Profile {
     /// Share of seeds that configure a denylist and boot the way `serve` does
     /// (`--excludes`). Zero unless asked for — see the `Args` field.
     excludes_percent: u64,
+    /// Share of seeds that arm yank ops (`--yank`). Zero by default.
+    yank_percent: u64,
+    /// Share of seeds that arm project-status ops (`--status`). Zero by default.
+    status_percent: u64,
+    /// Share of seeds that arm proxy fill/relay ops (`--proxy`). Zero by default.
+    proxy_percent: u64,
     /// Healthy-operation base of the STALENESS deadline (`--staleness-secs`).
     staleness_secs: u64,
     /// Depth-1 mode (`--sweep-faults`/`--force-fault`): the only fault in this
@@ -6215,13 +7183,25 @@ impl Profile {
             .collect();
         // Absent unless a fault is forced, so every existing line reads exactly
         // as it always did.
-        let forced = match self.forced {
-            Some((at, fate)) => format!(" forced={at}:{}", fate.spelling()),
-            None => String::new(),
-        };
+        let mut extras = String::new();
+        if self.ambiguous_percent > 0 {
+            extras.push_str(&format!(" ambiguous={}", self.ambiguous_percent));
+        }
+        if self.yank_percent > 0 {
+            extras.push_str(&format!(" yank={}", self.yank_percent));
+        }
+        if self.status_percent > 0 {
+            extras.push_str(&format!(" status={}", self.status_percent));
+        }
+        if self.proxy_percent > 0 {
+            extras.push_str(&format!(" proxy={}", self.proxy_percent));
+        }
+        if let Some((at, fate)) = self.forced {
+            extras.push_str(&format!(" forced={at}:{}", fate.spelling()));
+        }
         format!(
             "nodes={} buckets={} packages={} files={} ops={} fail-percent={} partition={} \
-             excludes={} weights=[{}]{forced}",
+             excludes={} weights=[{}]{extras}",
             self.nodes,
             self.buckets,
             self.packages,
@@ -6259,10 +7239,14 @@ fn workload_for(seed: u64, args: &Args) -> Profile {
             files: args.files,
             ops: args.ops,
             fail_percent: args.fail_percent,
+            ambiguous_percent: args.ambiguous_percent,
             weights: args.weights,
             brk: args.brk,
             partition_percent: args.partition_percent,
             excludes_percent: args.excludes_percent,
+            yank_percent: args.yank_percent,
+            status_percent: args.status_percent,
+            proxy_percent: args.proxy_percent,
             staleness_secs: args.staleness_secs,
             depth1: false,
             forced: None,
@@ -6286,6 +7270,7 @@ fn workload_for(seed: u64, args: &Args) -> Profile {
         // Half the schedules crash-only, where audit repairs are hard
         // violations; half with injected storage failures.
         fail_percent: if rng.chance(50) { 0 } else { 3 },
+        ambiguous_percent: args.ambiguous_percent,
         weights,
         brk: args.brk,
         // NOT drawn from the seed. Partitioning is a chaos dimension like
@@ -6297,6 +7282,9 @@ fn workload_for(seed: u64, args: &Args) -> Profile {
         // sequence the lane arms writes storage on every node start, so it
         // perturbs every schedule. `--rotate --excludes N` is the delist soak.
         excludes_percent: args.excludes_percent,
+        yank_percent: args.yank_percent,
+        status_percent: args.status_percent,
+        proxy_percent: args.proxy_percent,
         staleness_secs: args.staleness_secs,
         depth1: false,
         forced: None,
@@ -6328,6 +7316,22 @@ fn reproduce_command(seed: u64, rotate: bool, profile: &Profile) -> String {
         0 => String::new(),
         percent => format!(" --excludes {percent}"),
     };
+    let ambiguous = match profile.ambiguous_percent {
+        0 => String::new(),
+        percent => format!(" --ambiguous-writes {percent}"),
+    };
+    let yank = match profile.yank_percent {
+        0 => String::new(),
+        percent => format!(" --yank {percent}"),
+    };
+    let status = match profile.status_percent {
+        0 => String::new(),
+        percent => format!(" --status {percent}"),
+    };
+    let proxy = match profile.proxy_percent {
+        0 => String::new(),
+        percent => format!(" --proxy {percent}"),
+    };
     // A relaxed or tightened staleness base changes the VERDICT without
     // changing the world, which is the easier way to lose a repro: the run
     // comes back green under the default deadline and gets filed as flaky.
@@ -6358,7 +7362,7 @@ fn reproduce_command(seed: u64, rotate: bool, profile: &Profile) -> String {
     if rotate {
         return format!(
             "cargo run --release --example vopr -- --seed {seed} \
-             --rotate{partition}{excludes}{staleness}{depth1}{brk}"
+             --rotate{partition}{excludes}{ambiguous}{yank}{status}{proxy}{staleness}{depth1}{brk}"
         );
     }
     // The op mix is implicit at `DEFAULT_OP_WEIGHTS` and drawn from the seed
@@ -6376,7 +7380,7 @@ fn reproduce_command(seed: u64, rotate: bool, profile: &Profile) -> String {
     format!(
         "cargo run --release --example vopr -- --seed {seed} --nodes {} --buckets {} \
          --packages {} --files {} --ops {} \
-         --fail-percent {}{partition}{excludes}{staleness}{weights}{depth1}{brk}",
+         --fail-percent {}{partition}{excludes}{ambiguous}{yank}{status}{proxy}{staleness}{weights}{depth1}{brk}",
         profile.nodes,
         profile.buckets,
         profile.packages,
@@ -6465,6 +7469,10 @@ fn parse_args_from(argv: impl Iterator<Item = String>) -> Args {
         require_reach: false,
         partition_percent: 0,
         excludes_percent: 0,
+        ambiguous_percent: 0,
+        yank_percent: 0,
+        status_percent: 0,
+        proxy_percent: 0,
         trace_jsonl: None,
         weights: DEFAULT_OP_WEIGHTS,
         shrink: false,
@@ -6506,16 +7514,20 @@ fn parse_args_from(argv: impl Iterator<Item = String>) -> Args {
             let raw = it
                 .next()
                 .unwrap_or_else(|| panic!("missing value for --force-fault"));
-            let (at, fate) = raw
-                .split_once(':')
-                .unwrap_or_else(|| panic!("--force-fault takes <op>:<fail|crash>, got {raw}"));
+            let (at, fate) = raw.split_once(':').unwrap_or_else(|| {
+                panic!("--force-fault takes <op>:<fail|crash|fail-after|crash-after>, got {raw}")
+            });
             let at = at
                 .parse::<u64>()
                 .unwrap_or_else(|e| panic!("bad op sequence in --force-fault: {e}"));
             let fate = match fate {
                 "fail" => OpFate::Fail,
                 "crash" => OpFate::Crash,
-                other => panic!("--force-fault fate is fail or crash, got {other}"),
+                "fail-after" => OpFate::FailAfter,
+                "crash-after" => OpFate::CrashAfter,
+                other => panic!(
+                    "--force-fault fate is fail, crash, fail-after, or crash-after, got {other}"
+                ),
             };
             args.forced = Some((at, fate));
             continue;
@@ -6590,6 +7602,26 @@ fn parse_args_from(argv: impl Iterator<Item = String>) -> Args {
                 assert!(n <= 100, "--excludes is a percentage of seeds (0..=100)");
                 args.excludes_percent = n;
             }
+            "--ambiguous-writes" => {
+                let n = grab();
+                assert!(n <= 100, "--ambiguous-writes is a percentage (0..=100)");
+                args.ambiguous_percent = n;
+            }
+            "--yank" => {
+                let n = grab();
+                assert!(n <= 100, "--yank is a percentage of seeds (0..=100)");
+                args.yank_percent = n;
+            }
+            "--status" => {
+                let n = grab();
+                assert!(n <= 100, "--status is a percentage of seeds (0..=100)");
+                args.status_percent = n;
+            }
+            "--proxy" => {
+                let n = grab();
+                assert!(n <= 100, "--proxy is a percentage of seeds (0..=100)");
+                args.proxy_percent = n;
+            }
             "--forever" => args.forever = true,
             "--max-secs" => args.max_secs = Some(grab()),
             "--rotate" => args.rotate = true,
@@ -6643,6 +7675,18 @@ fn parse_args_from(argv: impl Iterator<Item = String>) -> Args {
         !(args.brk == Break::Relist && args.excludes_percent == 0),
         "--break relist needs a denylist to relist from: pass --excludes 100 (it is a share \
          of seeds, and a kill proof wants every one of them armed)."
+    );
+    assert!(
+        !(args.brk == Break::YankRegress && args.yank_percent == 0),
+        "--break yank-regress needs yank ops: pass --yank 100."
+    );
+    assert!(
+        !(args.brk == Break::Unquarantine && args.status_percent == 0),
+        "--break unquarantine needs project-status ops: pass --status 100."
+    );
+    assert!(
+        !(args.brk == Break::ProxyDrop && args.proxy_percent == 0),
+        "--break proxy-drop needs proxy ops: pass --proxy 100."
     );
     // One file is one seed's timeline. A multi-seed run would interleave worlds
     // into one stream, and an unbounded one would never write the file at all.
@@ -6746,8 +7790,13 @@ fn sweep_faults(args: &Args, started: std::time::Instant) -> i32 {
             return 2;
         }
         let ops = baseline.chaos_ops;
+        let fates: &[OpFate] = if args.ambiguous_percent > 0 {
+            &SWEPT_FATES_AMBIGUOUS
+        } else {
+            &SWEPT_FATES
+        };
         let mut fired: u64 = 0;
-        for fate in SWEPT_FATES {
+        for &fate in fates {
             for at in 0..ops {
                 profile.forced = Some((at, fate));
                 let outcome = run_once(seed, &profile, false, None);
@@ -6769,9 +7818,9 @@ fn sweep_faults(args: &Args, started: std::time::Instant) -> i32 {
         println!(
             "vopr: sweep seed {seed} — {ops} chaos ops x {} fates, {} runs, {fired}/{} forced \
              faults fired, no violations, {:?}",
-            SWEPT_FATES.len(),
-            ops * SWEPT_FATES.len() as u64 + 1,
-            ops * SWEPT_FATES.len() as u64,
+            fates.len(),
+            ops * fates.len() as u64 + 1,
+            ops * fates.len() as u64,
             seed_started.elapsed()
         );
     }
@@ -6980,6 +8029,42 @@ fn shrink_search(seed: u64, base: &Profile, target: &BTreeSet<String>) -> (Profi
         if best.partition_percent > 0 {
             let mut trial = best;
             trial.partition_percent = 0;
+            probes += 1;
+            if same_failure(seed, &trial, target) {
+                best = trial;
+                shrank = true;
+            }
+        }
+        if best.ambiguous_percent > 0 {
+            let mut trial = best;
+            trial.ambiguous_percent = 0;
+            probes += 1;
+            if same_failure(seed, &trial, target) {
+                best = trial;
+                shrank = true;
+            }
+        }
+        if best.yank_percent > 0 {
+            let mut trial = best;
+            trial.yank_percent = 0;
+            probes += 1;
+            if same_failure(seed, &trial, target) {
+                best = trial;
+                shrank = true;
+            }
+        }
+        if best.status_percent > 0 {
+            let mut trial = best;
+            trial.status_percent = 0;
+            probes += 1;
+            if same_failure(seed, &trial, target) {
+                best = trial;
+                shrank = true;
+            }
+        }
+        if best.proxy_percent > 0 {
+            let mut trial = best;
+            trial.proxy_percent = 0;
             probes += 1;
             if same_failure(seed, &trial, target) {
                 best = trial;
@@ -7399,7 +8484,16 @@ mod tests {
 
     #[test]
     fn the_floor_is_silent_wherever_a_standing_excuse_already_is() {
-        let excuse = expected_zero(R::Convergence as usize, false, false, false);
+        let excuse = expected_zero(
+            R::Convergence as usize,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
         assert!(
             excuse.is_some(),
             "single-bucket topology excuse went missing"
@@ -7562,10 +8656,14 @@ mod tests {
             files: 4,
             ops: 200,
             fail_percent: 3,
+            ambiguous_percent: 0,
             weights: DEFAULT_OP_WEIGHTS,
             brk,
             partition_percent: 0,
             excludes_percent: 0,
+            yank_percent: 0,
+            status_percent: 0,
+            proxy_percent: 0,
             staleness_secs: STALENESS_HEALTHY_SECS,
             depth1: false,
             forced: None,
@@ -7848,6 +8946,102 @@ mod tests {
         assert!(
             !availability_faults(0, Some((7, OpFate::Crash))),
             "a swept Crash is crash-only: the strict contract stands"
+        );
+        assert!(
+            availability_faults(0, Some((7, OpFate::FailAfter))),
+            "a swept FailAfter IS an injected storage failure"
+        );
+        assert!(
+            !availability_faults(0, Some((7, OpFate::CrashAfter))),
+            "a swept CrashAfter is crash-only: the strict contract stands"
+        );
+    }
+
+    #[test]
+    fn full_strength_flags_parse_and_round_trip_under_rotation() {
+        let args = parse_args_from(argv(&[
+            "--rotate",
+            "--partition",
+            "50",
+            "--excludes",
+            "25",
+            "--ambiguous-writes",
+            "50",
+            "--yank",
+            "60",
+            "--status",
+            "40",
+            "--proxy",
+            "70",
+        ]));
+        let profile = profile_for(42, &args);
+        assert_eq!(
+            reproduce_command(42, true, &profile),
+            "cargo run --release --example vopr -- --seed 42 --rotate --partition 50 \
+             --excludes 25 --ambiguous-writes 50 --yank 60 --status 40 --proxy 70"
+        );
+        let forced = parse_args_from(argv(&[
+            "--rotate",
+            "--seed",
+            "9",
+            "--force-fault",
+            "12:fail-after",
+        ]));
+        assert!(matches!(forced.forced, Some((12, OpFate::FailAfter))));
+        assert!(reproduce_command(9, true, &profile_for(9, &forced))
+            .ends_with("--force-fault 12:fail-after"));
+    }
+
+    #[test]
+    #[should_panic(expected = "--break yank-regress needs yank ops")]
+    fn yank_regress_refuses_without_yank() {
+        parse_args_from(argv(&["--break", "yank-regress"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "--break unquarantine needs project-status ops")]
+    fn unquarantine_refuses_without_status() {
+        parse_args_from(argv(&["--break", "unquarantine"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "--break proxy-drop needs proxy ops")]
+    fn proxy_drop_refuses_without_proxy() {
+        parse_args_from(argv(&["--break", "proxy-drop"]));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_write_commits_in_storage_then_errors() {
+        let start =
+            time::OffsetDateTime::parse(SIM_START, &time::format_description::well_known::Rfc3339)
+                .expect("valid sim start");
+        let inner = SimStorage::new(SimClock::new(start));
+        let view = FaultView {
+            inner: inner.clone(),
+            node: 0,
+            bucket: 0,
+            plan: FaultPlan::new(
+                0,
+                1,
+                0,
+                100,
+                Some((0, OpFate::FailAfter)),
+                Break::None,
+                None,
+            ),
+        };
+        let err = view
+            .put_bytes("packages/p/a.whl", b"hello".to_vec(), None)
+            .await
+            .expect_err("FailAfter returns an error");
+        assert!(
+            err.to_string().contains("post-write storage failure"),
+            "{err}"
+        );
+        assert_eq!(
+            inner.dump().get("packages/p/a.whl").map(Vec::as_slice),
+            Some(b"hello".as_slice()),
+            "bytes must already be committed in storage"
         );
     }
 
@@ -8153,7 +9347,7 @@ mod tests {
             inner: SimStorage::new(SimClock::new(start)),
             node: 0,
             bucket: 0,
-            plan: FaultPlan::new(0, 1, 0, None, Break::None, None),
+            plan: FaultPlan::new(0, 1, 0, 0, None, Break::None, None),
         };
         assert!(view.supports_leases(), "the claim under test");
 

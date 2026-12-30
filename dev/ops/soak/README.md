@@ -10,7 +10,7 @@ through its **IAM role**.
 ```
    ┌──────────────── EC2 Auto Scaling Group (100% spot, Graviton) ────────────────┐
    │  each box:  N× pypiron-soak@<core> ─journald─▶ report.py ─IAM─▶  s3://…/findings/<sighash>.json
-   │             (vopr --forever --rotate)          (dedup by            (one object per distinct bug;
+   │             (vopr --forever --rotate --partition 50 ...) (dedup by            (one object per distinct bug;
    │             refresh.timer ─fetch bundle◀──┐    seed-agnostic sig)    optional SNS email)
    └───────────────────────────────────────────┼─────────────────────────────────┘
                                                 │ bundle (vopr + ops) via IAM
@@ -177,7 +177,7 @@ Without a bucket the reporter still records findings to a local fallback file.
 | `fleet.cfn.yaml` | CloudFormation: IAM (S3 get bundle / put findings), SG, launch template (+ bootstrap), spot ASG, budget |
 | `fleet.sh` | `push-bundle` / `apply` / `status` / `bundle` / `findings` / `seeds` / `destroy` |
 | `build-vopr.sh` | the one build recipe, run inside the fleet's AMI image by both `push-bundle` and CI |
-| `pypiron-soak@.service` | one soak process per core (`vopr --forever --rotate`, random start-seed) |
+| `pypiron-soak@.service` | one soak process per core (`vopr --forever --rotate --partition 50 --excludes 25 --ambiguous-writes 50 --yank 50 --status 50 --proxy 50`, random start-seed) |
 | `report.py` | journal → deduped S3 findings (seed-agnostic signatures, rate-capped, fail-open) + per-segment status objects (seed totals, final-flush on shutdown) |
 | `pypiron-soak-reporter.service` | one reporter per box, follows the merged soak journal |
 | `fetch-bundle.sh` + `pypiron-soak-refresh.{service,timer}` | poll S3, reinstall + restart when the bundle changes |

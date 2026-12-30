@@ -519,6 +519,29 @@ The invariants:
   that crashed with its body still standing passed all of them. No allowance:
   ~100k seeds across the rotating, partitioned, fault-injected and denylist
   profiles left none standing. `--break torn-delete` is the kill;
+- **yank monotonicity** (`--yank <percent>`) — drives `publish::set_yank`
+  (yank with/without reason, unyank) on a dedicated RNG stream and records the
+  highest acknowledged `yank_epoch` per `(pkg, filename, sha256, origin)`. On
+  every live record carrying that exact body and origin at quiescence, the
+  epoch may never regress, and a yanked file rendered in `simple/<pkg>/index.json`
+  must stay marked yanked. `--break yank-regress` is the kill;
+- **project status** (`--status <percent>`) — drives `publish::set_project_status`
+  (operator and mirror-relay writes of `active`/`deprecated`/`archived`/`quarantined`).
+  On every bucket at quiescence, `_advisories/quarantined.json` must match the
+  `.project-status.json` sidecars, quarantined packages must render zero files
+  in `simple/<pkg>/index.json`, and an operator-authored status must never lose
+  its `private` origin or regress in epoch. `--break unquarantine` is the kill;
+- **proxy fill** (`--proxy <percent>`) — drives `proxy::proxy_fill_record`,
+  async `replicate::note_proxy_fill`, and upstream yank/status relays
+  (`persist_observed_yanks_on` / `persist_observed_status_on`). Every accepted
+  proxy fill stays present and byte-identical with its sidecar across all
+  buckets unless superseded by a private claim, fenced, or (single-bucket only)
+  evicted. `--break proxy-drop` is the kill;
+- **ambiguous writes** (`--ambiguous-writes <percent>`) — configures `FaultView`
+  so an injected write failure or crash can commit in `SimStorage` (and record
+  its observer effects) *before* returning an error (`fail-after`) or parking
+  the task (`crash-after`), exercising retry-after-unknown-outcome paths. Zero
+  by default (no extra RNG drawn);
 - **staleness** — bounded agreement, on a clock. See below.
 
 ### Bounded staleness: how long "converged" is allowed to take
@@ -1615,6 +1638,9 @@ storage and never the schedule.
 | `global-pair` | the two halves of the global index pulled apart at the pre-audit check-point: `simple/index.html` names a package `simple/index.json` does not, fleet-wide | `GLOBAL_PAIR: bucket … do not name the same packages` | 1 |
 | `relist` | a fully-denied package put back into both global halves and given a per-package view again, on every bucket that still stores its artifacts (needs `--excludes 100`, which is what configures a denylist at all) | `DELIST: bucket … still lists the excluded package` | 4 |
 | `torn-delete` | a body stood back up under an acked-deleted filename's tombstone on every bucket — a delete that crashed between its tombstone and its body drop, which nothing finished. Every byte oracle exempts a tombstoned name and the buckets still agree | `RECORD_STATE: bucket … torn at quiescence as Tombstoned { settled: false }` | 2 |
+| `yank-regress` | a yanked live record's sidecar rewritten back to `yank_epoch = 0, yanked = false` fleet-wide (needs `--yank 100`) | `YANK_MONOTONICITY: bucket … regressed yank_epoch` | 8 |
+| `unquarantine` | a quarantined project removed from `_advisories/quarantined.json` while `.project-status.json` stays `quarantined` (needs `--status 100`) | `PROJECT_STATUS: bucket … disagrees with .project-status.json sidecars` | 3 |
+| `proxy-drop` | a proxy-filled artifact and its sidecar deleted fleet-wide with no fence (needs `--proxy 100`) | `PROXY_FILL: proxy-filled … missing on bucket` | 4 |
 
 **`global-pair` and `relist` are the delist lane's legs** (see *The delist lane*
 above). They are two different claims and neither can stand in for the other:

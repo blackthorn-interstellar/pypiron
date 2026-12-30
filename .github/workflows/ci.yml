@@ -112,6 +112,24 @@ jobs:
           # this lane found showed up as `AUDIT_REPAIRED_VIEWS`, an exclude the
           # markers should have applied and only the daily audit did.
           cargo run --example vopr -- --seeds 20 --nodes 2 --buckets 1 --ops 80 --fail-percent 0 --excludes 100
+          # Ambiguous writes (commit-then-fail/crash) plus yank, project status,
+          # and proxy fill/relay ops, and one rotating full-strength smoke run.
+          cargo run --example vopr -- --seeds 20 --nodes 3 --buckets 2 --ops 80 --ambiguous-writes 50
+          cargo run --example vopr -- --seeds 20 --nodes 3 --buckets 2 --ops 80 --yank 100 --status 100 --proxy 100
+          cargo run --example vopr -- --seeds 30 --rotate --partition 50 --excludes 25 --ambiguous-writes 50 --yank 50 --status 50 --proxy 50
+          # `status_merge` treated an epoch-0 active `Private` marker written by
+          # `normalize_mirror_status_under_private_claim` as equal to `None`,
+          # stranding it on one bucket and forming a 3-way cycle against
+          # `Mirror@k`. Caught by the new `--proxy` mode on seed 1 and shrunk
+          # to 1 node / 2 buckets / 1 package / 1 file / 4 ops.
+          cargo run --example vopr -- --seed 1 --nodes 1 --buckets 2 --packages 1 --files 1 --ops 4 --fail-percent 0 --proxy 100 --weights 40,0,0,7,4,0,5,4
+          # A crashed sidecar-first proxy fill left an orphan `.meta.json`,
+          # `copy_live` wrote a different variant's body over it and failed
+          # before replacing the sidecar (unmarked crossed body), and
+          # `Verdict::Freeze` froze both buckets purely from sidecars without
+          # hashing the stored bytes. Caught by the rotating full-strength soak
+          # on seed 389 and shrunk to 2 nodes / 3 buckets / 1 package / 2 files.
+          cargo run --example vopr -- --seed 389 --nodes 2 --buckets 3 --packages 1 --files 2 --ops 74 --fail-percent 3 --partition 50 --excludes 50 --ambiguous-writes 50 --yank 50 --proxy 100 --weights 21,19,11,2,3,9,8,5
           # --- Regression seeds ------------------------------------------------
           # READ THIS BEFORE CHANGING ANY SEED OR PROFILE BELOW. A seed is a
           # RECIPE, not an ordering: it regenerates one schedule from (seed x
@@ -499,6 +517,9 @@ jobs:
           # kill rate for a live oracle. The same profile is green at
           # --excludes 100 without the break over seeds 1-500.
           check relist    "DELIST: bucket"             --nodes 2 --buckets 1 --ops 80 --excludes 100
+          check yank-regress "YANK_MONOTONICITY:"      --nodes 2 --buckets 1 --ops 80 --yank 100
+          check unquarantine "PROJECT_STATUS:"         --nodes 2 --buckets 1 --ops 80 --status 100
+          check proxy-drop   "PROXY_FILL:"             --nodes 2 --buckets 2 --ops 80 --proxy 100
           exit $fail
 
   integration:

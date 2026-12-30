@@ -1975,6 +1975,7 @@ struct PackageAudit {
     /// mid-removal, and filenames with a companion stranded beside no body.
     interrupted_deletes: Vec<String>,
     orphan_companions: Vec<String>,
+    has_superseding: bool,
 }
 
 /// What one package's audit pass established. `maintenance_failed` rides
@@ -2174,6 +2175,9 @@ async fn audit_shard(
                 },
             ));
         }
+        let has_superseding = members
+            .iter()
+            .any(|m| m.ends_with(crate::sidecar::SUPERSEDING_SUFFIX));
         let has_package_view = v.iter().any(|object| {
             object.key.ends_with("/index.json") || object.key.ends_with("/index.html")
         });
@@ -2185,6 +2189,7 @@ async fn audit_shard(
             has_package_view,
             interrupted_deletes,
             orphan_companions,
+            has_superseding,
         });
     }
 
@@ -2195,7 +2200,8 @@ async fn audit_shard(
             let fingerprint_unchanged = !force_deep
                 && stored.get(package.pkg.as_str()) == Some(&package.fp)
                 && package.interrupted_deletes.is_empty()
-                && package.orphan_companions.is_empty();
+                && package.orphan_companions.is_empty()
+                && !package.has_superseding;
             let PackageAudit {
                 pkg,
                 fp,
@@ -2204,6 +2210,7 @@ async fn audit_shard(
                 has_package_view,
                 interrupted_deletes,
                 orphan_companions,
+                has_superseding,
             } = package.clone();
             async move {
                 // Every failure below is `AuditOutcome::Failed` — no verdict.
@@ -2232,6 +2239,7 @@ async fn audit_shard(
                 if fingerprint_unchanged
                     && interrupted_deletes.is_empty()
                     && orphan_companions.is_empty()
+                    && !has_superseding
                 {
                     let genesis_shas = if collect_deltas && need_full_shas {
                         match current_package_shas(storage, &state.sidecar_cache, &pkg).await {
@@ -2310,6 +2318,43 @@ async fn audit_shard(
                         Err(e) => {
                             maintenance_failed = true;
                             error!(package=%pkg, error=?e, "audit: dropping orphaned companion failed");
+                        }
+                    }
+                }
+                if has_superseding {
+                    match storage
+                        .list_dir_entries(&format!("{PACKAGES_PREFIX}{pkg}/"))
+                        .await
+                    {
+                        Ok(entries) => {
+                            let marked: Vec<&crate::storage::FileEntry> = entries
+                                .iter()
+                                .filter(|e| e.key.ends_with(crate::sidecar::SUPERSEDING_SUFFIX))
+                                .collect();
+                            if !marked.is_empty() {
+                                match crate::replicate::finish_interrupted_supersedes(
+                                    storage,
+                                    &pkg,
+                                    &marked,
+                                    state.intent_grace,
+                                )
+                                .await
+                                {
+                                    Ok(0) => {}
+                                    Ok(count) => {
+                                        maintenance_changed = true;
+                                        error!(package=%pkg, count, "audit: finished interrupted supersede(s)");
+                                    }
+                                    Err(e) => {
+                                        maintenance_failed = true;
+                                        error!(package=%pkg, error=?e, "audit: finishing interrupted supersede failed");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            maintenance_failed = true;
+                            error!(package=%pkg, error=?e, "audit: listing package for .superseding cleanup failed");
                         }
                     }
                 }

@@ -278,54 +278,93 @@ pub async fn advance_status_if(
 /// symmetric while ensuring that reconciliation never blindly overwrites a
 /// newer local status event.
 pub(crate) async fn reconcile_status_pair(
+    state: Option<&crate::app::AppState>,
     left_storage: &dyn Storage,
     right_storage: &dyn Storage,
     pkg: &str,
 ) -> Result<StatusConvergence> {
-    for _ in 0..STATUS_CAS_ATTEMPTS {
-        let left = read_status_versioned(left_storage, pkg).await?;
-        let right = read_status_versioned(right_storage, pkg).await?;
-        match status_merge(left.as_ref(), right.as_ref()) {
-            MergeChoice::Equal => return Ok(StatusConvergence::InSync),
-            MergeChoice::A => {
-                let winner = left
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("status merge selected an absent left winner"))?;
-                if put_status_if_version(
-                    right_storage,
-                    pkg,
-                    right.as_ref().map(|status| status.etag.as_str()),
-                    &winner.doc,
-                    winner.epoch,
-                    winner.origin,
-                )
-                .await?
-                {
-                    return Ok(StatusConvergence::UpdatedRight);
+    let mut left_intent: Option<(String, crate::markers::PairIntentOnDrop)> = None;
+    let mut right_intent: Option<(String, crate::markers::PairIntentOnDrop)> = None;
+    let result = async {
+        for _ in 0..STATUS_CAS_ATTEMPTS {
+            let left = read_status_versioned(left_storage, pkg).await?;
+            let right = read_status_versioned(right_storage, pkg).await?;
+            match status_merge(left.as_ref(), right.as_ref()) {
+                MergeChoice::Equal => return Ok(StatusConvergence::InSync),
+                MergeChoice::A => {
+                    let winner = left
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("status merge selected an absent left winner"))?;
+                    if let Some(st) = state {
+                        if right_intent.is_none() {
+                            let nonce = crate::markers::mark_intent(right_storage, pkg).await?;
+                            let guard = crate::markers::PairIntentOnDrop::arm(
+                                st,
+                                right_storage,
+                                pkg,
+                                &nonce,
+                            );
+                            right_intent = Some((nonce, guard));
+                        }
+                    }
+                    if put_status_if_version(
+                        right_storage,
+                        pkg,
+                        right.as_ref().map(|status| status.etag.as_str()),
+                        &winner.doc,
+                        winner.epoch,
+                        winner.origin,
+                    )
+                    .await?
+                    {
+                        return Ok(StatusConvergence::UpdatedRight);
+                    }
                 }
-            }
-            MergeChoice::B => {
-                let winner = right
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("status merge selected an absent right winner"))?;
-                if put_status_if_version(
-                    left_storage,
-                    pkg,
-                    left.as_ref().map(|status| status.etag.as_str()),
-                    &winner.doc,
-                    winner.epoch,
-                    winner.origin,
-                )
-                .await?
-                {
-                    return Ok(StatusConvergence::UpdatedLeft);
+                MergeChoice::B => {
+                    let winner = right
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("status merge selected an absent right winner"))?;
+                    if let Some(st) = state {
+                        if left_intent.is_none() {
+                            let nonce = crate::markers::mark_intent(left_storage, pkg).await?;
+                            let guard = crate::markers::PairIntentOnDrop::arm(
+                                st,
+                                left_storage,
+                                pkg,
+                                &nonce,
+                            );
+                            left_intent = Some((nonce, guard));
+                        }
+                    }
+                    if put_status_if_version(
+                        left_storage,
+                        pkg,
+                        left.as_ref().map(|status| status.etag.as_str()),
+                        &winner.doc,
+                        winner.epoch,
+                        winner.origin,
+                    )
+                    .await?
+                    {
+                        return Ok(StatusConvergence::UpdatedLeft);
+                    }
                 }
             }
         }
+        Err(anyhow!(
+            "could not reconcile project status for '{pkg}' after {STATUS_CAS_ATTEMPTS} attempts"
+        ))
     }
-    Err(anyhow!(
-        "could not reconcile project status for '{pkg}' after {STATUS_CAS_ATTEMPTS} attempts"
-    ))
+    .await;
+    if let Some((nonce, mut guard)) = left_intent {
+        let _ = crate::markers::mark_commit(left_storage, pkg, &nonce).await;
+        guard.disarm();
+    }
+    if let Some((nonce, mut guard)) = right_intent {
+        let _ = crate::markers::mark_commit(right_storage, pkg, &nonce).await;
+        guard.disarm();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -466,7 +505,9 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            reconcile_status_pair(&left, &right, "pkg").await.unwrap(),
+            reconcile_status_pair(None, &left, &right, "pkg")
+                .await
+                .unwrap(),
             StatusConvergence::UpdatedRight
         ));
         assert_eq!(read_status(&right, "pkg").await.unwrap(), quarantined);
@@ -475,7 +516,9 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            reconcile_status_pair(&left, &right, "pkg").await.unwrap(),
+            reconcile_status_pair(None, &left, &right, "pkg")
+                .await
+                .unwrap(),
             StatusConvergence::UpdatedLeft
         ));
         let stored = read_status_versioned(&left, "pkg").await.unwrap().unwrap();
@@ -502,7 +545,9 @@ mod tests {
         );
 
         assert!(matches!(
-            reconcile_status_pair(&left, &right, "pkg").await.unwrap(),
+            reconcile_status_pair(None, &left, &right, "pkg")
+                .await
+                .unwrap(),
             StatusConvergence::UpdatedLeft
         ));
         assert_eq!(read_status(&left, "pkg").await.unwrap(), quarantined);

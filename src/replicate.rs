@@ -49,7 +49,7 @@ use crate::sidecar::{
     record_object_keys, sidecar_key, superseding_key, tombstone_key, Sidecar, SIDECAR_SUFFIX,
     SUPERSEDING_SUFFIX,
 };
-use crate::status::{self, StatusConvergence};
+use crate::status;
 use crate::storage::{
     bounded_artifact_write, check_copy_checksum, create_artifact_verified, is_not_found,
     store_artifact_verified, verify_stored_size, ArtifactBody, ChecksumCheck, CopyOrigin,
@@ -2222,55 +2222,38 @@ async fn settle_mirror_quarantine(
     if demotion_resolved_by_private_truth(storage, pkg, filename).await? {
         return Ok(false);
     }
-    let marker_created = write_mirror_quarantine_marker(storage, pkg, filename).await?;
-    let preserved = quarantine(storage, pkg, filename).await?;
     let akey = artifact_key(pkg, filename);
-    let sidecar_left = storage.head_exists(&sidecar_key(&akey)).await?;
-    // Drop only the body this settle personally preserved.
-    //
-    // `freeze_side` runs the same marker-then-preserve-then-drop order and is
-    // safe doing it blind, because its marker is an UPLOAD fence: `.frozen` and
-    // `.tombstone` both make `publish_record` refuse, so the body it copied to
-    // `_quarantine/` is still the body it deletes. This marker is the one fence
-    // in the system that deliberately does not bar an upload — handing the
-    // filename to private truth IS the demotion's intended resolution — so the
-    // canonical key stays writable for the whole settle. A blind
-    // `delete_keys` then destroys whatever a racing publish created there,
-    // bytes no `_quarantine/` copy holds and no other pass can recover.
-    // Measured twice, on the two arms below: a private upload acked on the same
-    // bucket whose body a sibling settle, holding a read from three ops earlier,
-    // had already deleted (vopr seed 40000042940).
-    //
-    // A re-read cannot make that safe, and this used to try: the key can be
-    // empty at the read above and occupied by the time the delete lands, and
-    // `delete_keys` is unconditional, so no reading of the key authorizes
-    // removing it. Only the `_quarantine/` copy does. So the body key is in the
-    // delete list only when this settle holds a verified copy of exactly the
-    // bytes standing there — the move completing — and is left out entirely
-    // otherwise. Measured: a private upload acked 200 on vopr seed 86001009016,
-    // created under a key a sibling settle had just read as empty and then
-    // deleted blind; the bytes were in no `_quarantine/` copy, under no
-    // tombstone and no `.frozen`, so nothing ever looked for them again.
-    //
-    // Different bytes standing there abandons the whole settle instead, which
-    // is safe and terminal: the private record reads `Live { Private }` under a
-    // spent fence, which `decide` resolves and `clear_spent_demotion_fence`
-    // finishes.
-    //
-    // So does a `.superseding` intent. A supersede is the other resolution of
-    // the same demotion, and it REPLACES the mirror body with `put_if_match`
-    // rather than creating over an empty key — so our bytes can be read here
-    // and private truth be standing by the time the delete lands. The intent
-    // is declared before the supersede touches the body, so checking it after
-    // the read shrinks that window from one write to three. It cannot close
-    // it: that needs a conditional delete, which no backend here offers.
-    // Measured: vopr seeds 5036212411 and 5036216135 (`--nodes 3 --buckets 3
-    // --packages 6 --files 2 --ops 160 --partition 100`), a peer's replicated
-    // private body deleted with nothing but the demotion fence standing.
+    let sidecar_bytes = match storage.get_bytes(&sidecar_key(&akey)).await {
+        Ok(bytes) => Some(bytes),
+        Err(e) if is_not_found(&e) => None,
+        Err(e) => return Err(e),
+    };
+    let sidecar_origin = sidecar_bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Sidecar>(bytes).ok())
+        .and_then(|sc| sc.origin);
+    if sidecar_origin.as_deref() == Some(PRIVATE) && storage.head_exists(&akey).await? {
+        return Ok(false);
+    }
+    let has_mirror_sidecar = sidecar_origin.as_deref() == Some(MIRROR);
+    let marker_created = write_mirror_quarantine_marker(storage, pkg, filename).await?;
+    let sidecar_left = sidecar_bytes.is_some();
+    if !has_mirror_sidecar {
+        let [_body, sidecar, metadata, provenance] = record_object_keys(&akey);
+        let keys = if sidecar_bytes.is_some() {
+            vec![sidecar, metadata, provenance]
+        } else {
+            vec![metadata, provenance]
+        };
+        storage.delete_keys(&keys).await?;
+        return Ok(marker_created || sidecar_left);
+    }
+    let preserved = quarantine(storage, pkg, filename).await?;
     let body_is_ours = match storage.get_bytes(&akey).await {
         Ok(standing) => {
             if preserved.as_deref() != Some(sha256_hex(&standing).as_str())
                 || storage.head_exists(&superseding_key(&akey)).await?
+                || demotion_resolved_by_private_truth(storage, pkg, filename).await?
             {
                 return Ok(marker_created || preserved.is_some());
             }
@@ -2279,6 +2262,9 @@ async fn settle_mirror_quarantine(
         Err(e) if is_not_found(&e) => false,
         Err(e) => return Err(e),
     };
+    if !body_is_ours && demotion_resolved_by_private_truth(storage, pkg, filename).await? {
+        return Ok(marker_created || preserved.is_some());
+    }
     // The sidecar and companions go either way. A mirror sidecar with no body
     // under it is a torn record, and settling it is the only thing that clears
     // the verdict — skipping the drop would leave `decide` re-issuing it
@@ -2629,31 +2615,36 @@ pub async fn finish_interrupted_supersedes(
             storage.head_exists(&frozen_key(akey)),
         )
         .await?;
-        let body_sha = if tombstoned || frozen {
-            None
+        let verdict = if tombstoned || frozen {
+            // A tombstone or freeze is terminal: no supersede can complete over
+            // it, so retire the marker immediately without waiting the gate.
+            MarkedRecord {
+                install: false,
+                retire: true,
+            }
         } else {
             // Streamed: the body can be a multi-GiB wheel, and a kept marker
             // has it re-hashed on every rebuild.
-            match crate::storage::stream_sha256(storage, akey).await {
+            let body_sha = match crate::storage::stream_sha256(storage, akey).await {
                 Ok((sha, _)) => Some(sha),
                 Err(e) if is_not_found(&e) => None,
                 Err(e) => return Err(e),
-            }
+            };
+            let age = entry.last_modified.as_deref().and_then(|raw| {
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .map(|written| now - written)
+            });
+            // A body still holding the *old* bytes, or bytes this intent knows
+            // nothing about, is left exactly as found: this finishes a torn write,
+            // it never adjudicates one.
+            classify_marked_record(
+                body_sha.as_deref(),
+                &intended.sha256,
+                age,
+                marker_retire_gate(intent_grace, intended.size),
+            )
         };
-        let age = entry.last_modified.as_deref().and_then(|raw| {
-            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                .ok()
-                .map(|written| now - written)
-        });
-        // A body still holding the *old* bytes, or bytes this intent knows
-        // nothing about, is left exactly as found: this finishes a torn write,
-        // it never adjudicates one.
-        let verdict = classify_marked_record(
-            body_sha.as_deref(),
-            &intended.sha256,
-            age,
-            marker_retire_gate(intent_grace, intended.size),
-        );
         if verdict.install
             && install_matching_sidecar(storage, &sidecar_key(akey), &intended).await?
         {
@@ -2898,7 +2889,26 @@ struct SplitOriginReconciled {
 /// and quarantine any mirror bodies stranded on it (marking that side dirty so
 /// its own leader rebuilds). A lone mirror claim is reserved on the peer. A
 /// pairing that already agrees is left untouched.
+async fn with_intent<T>(
+    state: &AppState,
+    storage: &dyn Storage,
+    pkg: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let nonce = markers::mark_intent(storage, pkg).await?;
+    let mut guard = markers::PairIntentOnDrop::arm(state, storage, pkg, &nonce);
+    let result = fut.await;
+    let committed = markers::mark_commit(storage, pkg, &nonce).await;
+    guard.disarm();
+    match (result, committed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 async fn reconcile_split_origin(
+    state: &AppState,
     a: &dyn Storage,
     b: &dyn Storage,
     pkg: &str,
@@ -2906,24 +2916,10 @@ async fn reconcile_split_origin(
     mut b_origin: Option<Origin>,
 ) -> Result<SplitOriginReconciled> {
     let (mut scanned_a, mut scanned_b) = (false, false);
-    // A claim is reserved fleet-wide ahead of its bytes — `publish::store_upload`
-    // fans `.origin` out to every bucket before the artifact lands — so a claim
-    // on one side and none on the other is a fan-out a partition cut short, not
-    // a steady state. Private is repaired by the arms below; mirror is repaired
-    // here, and nowhere else: an *empty* claim has no record for the copy path's
-    // own `ensure_mirror_origin` to ride along with, so without this the
-    // reservation stays bucket-local forever. `.origin` lives under `packages/`,
-    // which `src/layout.rs` classes truth-replicated, and truth that never
-    // converges is a bug, not a trade-off (dev/DESIGN.md, the totality
-    // principle). Until it converges the two nodes disagree about who owns the
-    // name: one answers a private upload with 403 mirror-owned while its peer
-    // accepts the same upload, and a bucket loss silently unclaims the name.
-    // The reserve never demotes private, so it returns `mirror` or a racer's
-    // `private`; the latter falls straight into the split arms below.
     if a_origin == Some(Origin::Mirror) && b_origin.is_none() {
-        b_origin = Some(ensure_mirror_origin(b, pkg).await?);
+        b_origin = Some(with_intent(state, b, pkg, ensure_mirror_origin(b, pkg)).await?);
     } else if b_origin == Some(Origin::Mirror) && a_origin.is_none() {
-        a_origin = Some(ensure_mirror_origin(a, pkg).await?);
+        a_origin = Some(with_intent(state, a, pkg, ensure_mirror_origin(a, pkg)).await?);
     }
     // Both claims join upward ([`claim_join`]). A side raised from mirror to
     // private is a demotion, so its mirror bodies are quarantined on the way.
@@ -2935,11 +2931,16 @@ async fn reconcile_split_origin(
             if *origin == Some(Origin::Private) {
                 continue;
             }
-            ensure_private_origin(storage, pkg).await?;
-            if *origin == Some(Origin::Mirror) {
-                if quarantine_mirror_artifacts(storage, pkg).await? > 0 {
-                    markers::mark_dirty(storage, pkg).await?;
+            let was_mirror = *origin == Some(Origin::Mirror);
+            with_intent(state, storage, pkg, async {
+                ensure_private_origin(storage, pkg).await?;
+                if was_mirror {
+                    quarantine_mirror_artifacts(storage, pkg).await?;
                 }
+                Ok(())
+            })
+            .await?;
+            if was_mirror {
                 *scanned = true;
             }
             *origin = Some(Origin::Private);
@@ -2971,7 +2972,7 @@ async fn replicate_record(
         a_origin: src_origin,
         b_origin: dst_origin,
         ..
-    } = reconcile_split_origin(src, dst, pkg, src_origin, dst_origin).await?;
+    } = reconcile_split_origin(state, src, dst, pkg, src_origin, dst_origin).await?;
 
     if filename == ORIGIN_MARKER {
         // The claim itself is the whole record, and `reconcile_split_origin`
@@ -3079,15 +3080,7 @@ async fn reconcile_project_status(
     // dirty event. Emitting another marker would only force a duplicate rebuild.
     normalize_mirror_status_under_private_claim(state, a, pkg).await?;
     normalize_mirror_status_under_private_claim(state, b, pkg).await?;
-    match status::reconcile_status_pair(a, b, pkg).await? {
-        StatusConvergence::InSync => {}
-        StatusConvergence::UpdatedLeft => {
-            markers::mark_dirty(a, pkg).await?;
-        }
-        StatusConvergence::UpdatedRight => {
-            markers::mark_dirty(b, pkg).await?;
-        }
-    }
+    let _ = status::reconcile_status_pair(Some(state), a, b, pkg).await?;
     Ok(())
 }
 
@@ -4017,7 +4010,7 @@ async fn converge_package(
         b_origin,
         scanned_a,
         scanned_b,
-    } = reconcile_split_origin(a, b, pkg, a_origin, b_origin).await?;
+    } = reconcile_split_origin(state, a, b, pkg, a_origin, b_origin).await?;
     if scanned_a {
         (a_names, a_etags) = package_member_names_and_etags(a, pkg).await?;
     }
@@ -7634,6 +7627,75 @@ mod tests {
                 .replication_freezes
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_interrupted_supersedes_retires_immediately_under_tombstone() {
+        let filename = "pkg-1.whl";
+        let key = artifact_key("pkg", filename);
+        let storage = Arc::new(InMemStorage::default());
+        storage.insert(
+            &tombstone_key(&key),
+            format!("{{\"filename\":\"{filename}\"}}").into_bytes(),
+        );
+        let intended = sc(&sha256_hex(b"body"), PRIVATE, Yanked::Flag(false), 0);
+        storage.insert(
+            &superseding_key(&key),
+            serde_json::to_vec(&intended).unwrap(),
+        );
+        let entries = storage.list_dir_entries("packages/pkg/").await.unwrap();
+        let markers: Vec<&FileEntry> = entries
+            .iter()
+            .filter(|e| e.key.ends_with(SUPERSEDING_SUFFIX))
+            .collect();
+        assert_eq!(markers.len(), 1);
+        let finished = finish_interrupted_supersedes(
+            storage.as_ref(),
+            "pkg",
+            &markers,
+            time::Duration::seconds(300),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, 0);
+        assert!(
+            !storage.head_exists(&superseding_key(&key)).await.unwrap(),
+            "a .superseding marker beside a tombstone must retire immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_mirror_quarantine_never_deletes_bare_body_without_mirror_sidecar() {
+        let filename = "pkg-1.whl";
+        let key = artifact_key("pkg", filename);
+        let body = b"in-flight private upload bytes";
+        let storage = Arc::new(InMemStorage::default());
+        storage.insert(
+            &crate::origin::origin_key("pkg"),
+            PRIVATE.as_bytes().to_vec(),
+        );
+        storage.insert(
+            &mirror_quarantined_key(&key),
+            format!("{{\"filename\":\"{filename}\"}}").into_bytes(),
+        );
+        storage.insert(&key, body.to_vec());
+
+        settle_mirror_quarantine(storage.as_ref(), "pkg", filename)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_bytes(&key).await.unwrap(),
+            body,
+            "bare body with no mirror sidecar must not be deleted by demotion settle"
+        );
+        assert!(
+            storage
+                .list_all(QUARANTINE_PREFIX)
+                .await
+                .unwrap()
+                .is_empty(),
+            "bare body must not be moved into _quarantine/"
         );
     }
 }

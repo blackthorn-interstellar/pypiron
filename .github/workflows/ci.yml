@@ -130,6 +130,18 @@ jobs:
           # hashing the stored bytes. Caught by the rotating full-strength soak
           # on seed 389 and shrunk to 2 nodes / 3 buckets / 1 package / 2 files.
           cargo run --example vopr -- --seed 389 --nodes 2 --buckets 3 --packages 1 --files 2 --ops 74 --fail-percent 3 --partition 50 --excludes 50 --ambiguous-writes 50 --yank 50 --proxy 100 --weights 21,19,11,2,3,9,8,5
+          # Overnight full-strength soak & nightly Simulation regressions:
+          # missing `_dirty/` intents on `.project-status.json` / `.origin` /
+          # single-bucket proxy fills, leftover `.superseding` markers (beside
+          # tombstones and unchanged live packages), `settle_mirror_quarantine`
+          # deleting an in-flight private upload's bare body, and warm-bucket
+          # audit `intent_grace` mismatch in VOPR.
+          cargo run --example vopr -- --seed 1040852472 --nodes 3 --buckets 2 --packages 6 --files 2 --ops 160 --fail-percent 3 --yank 100 --status 100 --proxy 100
+          cargo run --example vopr -- --seed 5518317355029537608 --nodes 3 --buckets 1 --packages 6 --files 2 --ops 57 --fail-percent 3 --excludes 25 --ambiguous-writes 50 --proxy 50 --weights 7,12,22,11,10,10,4,7
+          cargo run --example vopr -- --seed 25817060209 --nodes 3 --buckets 3 --packages 6 --files 2 --ops 139 --fail-percent 3 --partition 100
+          cargo run --example vopr -- --seed 5518317355028310202 --nodes 3 --buckets 3 --packages 5 --files 2 --ops 200 --fail-percent 3 --partition 50 --excludes 25 --ambiguous-writes 50 --yank 50 --proxy 50 --weights 40,4,14,4,4,10,10,5
+          cargo run --example vopr -- --seed 5518317355028505361 --nodes 3 --buckets 2 --packages 2 --files 2 --ops 40 --fail-percent 0 --partition 50 --excludes 25 --yank 50 --status 50 --proxy 50 --weights 23,11,31,10,2,7,9,1
+          cargo run --example vopr -- --seed 5518317355028124082 --nodes 2 --buckets 2 --packages 1 --files 1 --ops 6 --fail-percent 0 --partition 50 --excludes 25 --proxy 50 --weights 29,16,13,12,1,1,10,3
           # --- Regression seeds ------------------------------------------------
           # READ THIS BEFORE CHANGING ANY SEED OR PROFILE BELOW. A seed is a
           # RECIPE, not an ordering: it regenerates one schedule from (seed x

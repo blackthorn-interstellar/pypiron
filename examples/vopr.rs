@@ -5342,6 +5342,7 @@ async fn run_seed(seed: u64, profile: Profile, rerun: bool, viz: Option<Arc<Trac
             // with no excludes in force and relists what the leader delisted —
             // a harness-invented divergence, not a finding.
             audit_state.denylist = fleet.denylist.clone();
+            audit_state.intent_grace = leader.intent_grace;
             let audit_state = Arc::new(audit_state);
             let audit_pin = audit_state.pin();
             if let Err(e) = OP_ID

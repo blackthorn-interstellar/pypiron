@@ -1653,7 +1653,6 @@ impl Proxy {
             // checksum here is a later refinement.
             store_checksum: None,
         };
-        let tee = progress.map(|progress| (self, progress));
         commit_proxy_fill_inner(
             state,
             owned_storage,
@@ -1663,7 +1662,8 @@ impl Proxy {
             &claim_observation,
             sidecar,
             crate::publish::PublishBody::Spool(spool.path),
-            tee,
+            progress,
+            Some(self),
             file.provenance.as_deref(),
         )
         .await
@@ -2612,7 +2612,8 @@ async fn commit_proxy_fill_inner(
     claim_observation: &origin::OriginObservation,
     sidecar: Sidecar,
     body: crate::publish::PublishBody,
-    tee: Option<(&Proxy, &Progress)>,
+    progress: Option<&Progress>,
+    proxy: Option<&Proxy>,
     provenance_url: Option<&str>,
 ) -> Result<bool> {
     let storage = owned_storage.as_ref();
@@ -2680,13 +2681,15 @@ async fn commit_proxy_fill_inner(
     // is the teed path's copy, and it makes the teed path at least as strict.
     // Refusing here aborts the tee mid-body (the tail never exists) and
     // leaves nothing but the inert sidecar behind.
-    if let Some((proxy, progress)) = tee {
-        if proxy
-            .release_refused(state, storage, pkg, filename, key)
-            .await?
-        {
-            intent.commit().await?;
-            return Ok(false);
+    if let Some(progress) = progress {
+        if let Some(proxy) = proxy {
+            if proxy
+                .release_refused(state, storage, pkg, filename, key)
+                .await?
+            {
+                intent.commit().await?;
+                return Ok(false);
+            }
         }
         progress.verified(expected_size);
     }
@@ -2781,7 +2784,10 @@ async fn commit_proxy_fill_inner(
         }
     }
     drop(body);
-    if let (Some((proxy, _)), Some(prov_url)) = (tee, provenance_url) {
+    // Provenance is independent of tee: a small buffered fill must persist
+    // the companion the same way a streamed one does. `proxy` is None only
+    // on the simulator path, which never has an upstream URL to fetch.
+    if let (Some(proxy), Some(prov_url)) = (proxy, provenance_url) {
         // PEP 740 provenance, relayed verbatim alongside the artifact.
         // Best-effort like metadata: a missing companion only drops the
         // supply-chain signal, never the artifact.
@@ -2852,6 +2858,7 @@ pub async fn proxy_fill_record(
         &claim_observation,
         sidecar,
         crate::publish::PublishBody::Bytes(body),
+        None,
         None,
         None,
     )

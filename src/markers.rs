@@ -182,16 +182,6 @@ impl Intent {
         written.map(|()| intent)
     }
 
-    /// Declare the intent if the marker can be written; the commit lands
-    /// either way, and without its intent is a bare dirty marker.
-    pub(crate) async fn open_best_effort(
-        state: &AppState,
-        storage: &Arc<dyn Storage>,
-        pkg: &str,
-    ) -> Self {
-        Self::declare(state, storage, pkg).await.0
-    }
-
     /// The guard exists before the intent write is awaited: a request cancelled
     /// mid-PUT, or a PUT that fails after reaching the store, still gets paired.
     async fn declare(

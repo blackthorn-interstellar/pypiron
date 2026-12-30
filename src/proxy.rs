@@ -1609,7 +1609,7 @@ impl Proxy {
         // identity (etag) so the pre-commit re-check below can prove the name is
         // still ours after a slow download. Losing to a private claim means this
         // name is no longer ours to serve.
-        let Some(claim_observation) = claim_mirror_origin(storage, pkg).await? else {
+        let Some(claim_observation) = claim_mirror_origin(state, owned_storage, pkg).await? else {
             return Ok(false);
         };
 
@@ -1653,7 +1653,6 @@ impl Proxy {
             // checksum here is a later refinement.
             store_checksum: None,
         };
-        let tee = progress.map(|progress| (self, progress));
         commit_proxy_fill_inner(
             state,
             owned_storage,
@@ -1663,7 +1662,8 @@ impl Proxy {
             &claim_observation,
             sidecar,
             crate::publish::PublishBody::Spool(spool.path),
-            tee,
+            Some(self),
+            progress,
             file.provenance.as_deref(),
         )
         .await
@@ -2565,15 +2565,18 @@ impl Proxy {
 /// exact observation (etag) so the caller can fence the commit against a
 /// mid-download demotion. Returns `Ok(None)` when a private claim owns the name.
 pub async fn claim_mirror_origin(
-    storage: &dyn Storage,
+    state: &AppState,
+    owned_storage: &Arc<dyn Storage>,
     pkg: &str,
 ) -> Result<Option<origin::OriginObservation>> {
+    let storage = owned_storage.as_ref();
     match origin::read_origin_observation(storage, pkg).await? {
         Some(observed) if observed.state == origin::OriginState::Mirror => Ok(Some(observed)),
         Some(observed) if observed.state == origin::OriginState::Private => Ok(None),
         // A caller that already saw the sentinel passes it through so the
         // claim goes straight to CAS instead of a guaranteed-losing create.
         observed => {
+            let intent = crate::markers::Intent::open(state, owned_storage, pkg).await?;
             let request = origin::ClaimRequest::new(
                 origin::MIRROR,
                 observed
@@ -2582,19 +2585,21 @@ pub async fn claim_mirror_origin(
             );
             let claim = origin::claim_origin(storage, pkg, request).await?;
             if claim.owner != origin::MIRROR {
+                intent.commit().await?;
                 return Ok(None);
             }
-            match claim.etag {
-                Some(etag) => Ok(Some(origin::OriginObservation {
+            let observation = match claim.etag {
+                Some(etag) => origin::OriginObservation {
                     state: origin::OriginState::Mirror,
                     etag,
-                })),
+                },
                 None => origin::read_origin_observation(storage, pkg)
                     .await?
                     .filter(|value| value.state == origin::OriginState::Mirror)
-                    .map(Some)
-                    .ok_or_else(|| anyhow!("mirror claim for '{pkg}' vanished after claim")),
-            }
+                    .ok_or_else(|| anyhow!("mirror claim for '{pkg}' vanished after claim"))?,
+            };
+            intent.commit().await?;
+            Ok(Some(observation))
         }
     }
 }
@@ -2612,7 +2617,8 @@ async fn commit_proxy_fill_inner(
     claim_observation: &origin::OriginObservation,
     sidecar: Sidecar,
     body: crate::publish::PublishBody,
-    tee: Option<(&Proxy, &Progress)>,
+    proxy: Option<&Proxy>,
+    tee: Option<&Progress>,
     provenance_url: Option<&str>,
 ) -> Result<bool> {
     let storage = owned_storage.as_ref();
@@ -2620,11 +2626,7 @@ async fn commit_proxy_fill_inner(
 
     // Intent before truth, commit after (see worker.rs): a crash between
     // the artifact landing and the commit marker heals via stale intent.
-    let intent = if state.buckets.is_multi() {
-        crate::markers::Intent::open(state, owned_storage, pkg).await?
-    } else {
-        crate::markers::Intent::open_best_effort(state, owned_storage, pkg).await
-    };
+    let intent = crate::markers::Intent::open(state, owned_storage, pkg).await?;
 
     // Type the record before its artifact can exist. An orphan sidecar is
     // inert; an orphan artifact would be backfilled from a later private
@@ -2680,7 +2682,7 @@ async fn commit_proxy_fill_inner(
     // is the teed path's copy, and it makes the teed path at least as strict.
     // Refusing here aborts the tee mid-body (the tail never exists) and
     // leaves nothing but the inert sidecar behind.
-    if let Some((proxy, progress)) = tee {
+    if let (Some(proxy), Some(progress)) = (proxy, tee) {
         if proxy
             .release_refused(state, storage, pkg, filename, key)
             .await?
@@ -2781,7 +2783,7 @@ async fn commit_proxy_fill_inner(
         }
     }
     drop(body);
-    if let (Some((proxy, _)), Some(prov_url)) = (tee, provenance_url) {
+    if let (Some(proxy), Some(prov_url)) = (proxy, provenance_url) {
         // PEP 740 provenance, relayed verbatim alongside the artifact.
         // Best-effort like metadata: a missing companion only drops the
         // supply-chain signal, never the artifact.
@@ -2827,7 +2829,7 @@ pub async fn proxy_fill_record(
     if storage.head_exists(&key).await? {
         return Ok(false);
     }
-    let Some(claim_observation) = claim_mirror_origin(storage, pkg).await? else {
+    let Some(claim_observation) = claim_mirror_origin(state, &pinned.storage, pkg).await? else {
         return Ok(false);
     };
     let sidecar = Sidecar {
@@ -2854,6 +2856,7 @@ pub async fn proxy_fill_record(
         crate::publish::PublishBody::Bytes(body),
         None,
         None,
+        None,
     )
     .await
 }
@@ -2875,7 +2878,7 @@ pub async fn persist_observed_status_on(
         );
         return;
     }
-    match reconcile_observed_status(pinned.storage.as_ref(), pkg, observed).await {
+    match reconcile_observed_status(state, &pinned.storage, pkg, observed).await {
         // Only a real status change touches the shared quarantined set: a poll
         // that found upstream unchanged must not republish it on every listing
         // refresh. On a change, arm this node's byte gate and hand the
@@ -2974,10 +2977,17 @@ pub async fn persist_observed_yanks_on(
 /// leader rebuilds the (now file-less, if quarantined) index. Returns whether it
 /// wrote, so the caller only touches the fleet's quarantined set on a real change.
 async fn reconcile_observed_status(
-    storage: &dyn Storage,
+    state: &AppState,
+    owned_storage: &Arc<dyn Storage>,
     pkg: &str,
     observed: &crate::status::ProjectStatusDoc,
 ) -> Result<bool> {
+    let storage = owned_storage.as_ref();
+    let current = crate::status::read_status_versioned(storage, pkg).await?;
+    if !relay_replaces(current.as_ref(), observed) {
+        return Ok(false);
+    }
+    let intent = crate::markers::Intent::open(state, owned_storage, pkg).await?;
     let wrote = crate::status::advance_status_if(
         storage,
         pkg,
@@ -2986,11 +2996,8 @@ async fn reconcile_observed_status(
         |current| relay_replaces(current, observed),
     )
     .await?;
-    if wrote.is_none() {
-        return Ok(false);
-    }
-    crate::markers::mark_dirty(storage, pkg).await?;
-    Ok(true)
+    intent.commit().await?;
+    Ok(wrote.is_some())
 }
 
 /// May an observed upstream status replace `current`? Never over an
@@ -3553,10 +3560,17 @@ mod tests {
     async fn relay_never_clobbers_a_private_status_that_lands_mid_cas() {
         use crate::replicate::Origin::{Mirror, Private};
         use crate::status::{encode_status, read_status_versioned, status_key};
-        let storage = crate::storage::test_support::InMemStorage::default();
-        crate::status::advance_status(&storage, "pkg", &quarantined("upstream"), Some(Mirror))
-            .await
-            .unwrap();
+        let storage = Arc::new(crate::storage::test_support::InMemStorage::default());
+        let owned: Arc<dyn Storage> = storage.clone();
+        let state = AppState::headless(owned.clone());
+        crate::status::advance_status(
+            storage.as_ref(),
+            "pkg",
+            &quarantined("upstream"),
+            Some(Mirror),
+        )
+        .await
+        .unwrap();
         // The operator's private quarantine lands right after the relay's read.
         let operator = quarantined("operator");
         storage.write_after_read(
@@ -3564,16 +3578,21 @@ mod tests {
             encode_status(&operator, 2, Some(Private)).unwrap(),
         );
 
-        let wrote =
-            reconcile_observed_status(&storage, "pkg", &crate::status::ProjectStatusDoc::default())
-                .await
-                .unwrap();
+        let before = storage.write_log().len();
+        let wrote = reconcile_observed_status(
+            &state,
+            &owned,
+            "pkg",
+            &crate::status::ProjectStatusDoc::default(),
+        )
+        .await
+        .unwrap();
 
         assert!(
             !wrote,
             "a relay that lost to an operator event must not arm"
         );
-        let stored = read_status_versioned(&storage, "pkg")
+        let stored = read_status_versioned(storage.as_ref(), "pkg")
             .await
             .unwrap()
             .unwrap();
@@ -3581,12 +3600,26 @@ mod tests {
             (stored.doc, stored.epoch, stored.origin),
             (operator, 2, Some(Private))
         );
-        assert!(
-            !storage
-                .write_log()
+        // Opening an intent before `advance_status_if` is required so a
+        // crash or `fail-after` write never leaves `.project-status.json`
+        // without a breadcrumb. A declined CAS race must close that intent
+        // cleanly (intent + commit pair) and never overwrite the operator's
+        // status (the sole status write in `relay_log` is the injected
+        // operator write before `.intent`).
+        let log = storage.write_log();
+        let relay_log = &log[before..];
+        assert_eq!(
+            relay_log.iter().filter(|k| k.ends_with(".intent")).count(),
+            relay_log.iter().filter(|k| k.ends_with(".commit")).count(),
+            "declined relay left an unpaired intent: {relay_log:?}"
+        );
+        assert_eq!(
+            relay_log
                 .iter()
-                .any(|key| key.starts_with(crate::layout::DIRTY_PREFIX)),
-            "a declined relay marks nothing dirty"
+                .filter(|k| **k == status_key("pkg"))
+                .count(),
+            1,
+            "declined relay must not write beyond the injected operator event: {relay_log:?}"
         );
     }
 
@@ -3631,16 +3664,18 @@ mod tests {
 
     #[tokio::test]
     async fn relay_writes_a_real_change_once() {
-        let storage = crate::storage::test_support::InMemStorage::default();
+        let storage = Arc::new(crate::storage::test_support::InMemStorage::default());
+        let owned: Arc<dyn Storage> = storage.clone();
+        let state = AppState::headless(owned.clone());
         let frozen = quarantined("upstream");
-        assert!(reconcile_observed_status(&storage, "pkg", &frozen)
+        assert!(reconcile_observed_status(&state, &owned, "pkg", &frozen)
             .await
             .unwrap());
         // The same observation again is a no-op, not a second event.
-        assert!(!reconcile_observed_status(&storage, "pkg", &frozen)
+        assert!(!reconcile_observed_status(&state, &owned, "pkg", &frozen)
             .await
             .unwrap());
-        let stored = crate::status::read_status_versioned(&storage, "pkg")
+        let stored = crate::status::read_status_versioned(storage.as_ref(), "pkg")
             .await
             .unwrap()
             .unwrap();

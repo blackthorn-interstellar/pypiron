@@ -18,7 +18,7 @@ use crate::sidecar::{
     Sidecar, Yanked, FROZEN_SUFFIX, METADATA_SUFFIX, MIRROR_QUARANTINED_SUFFIX, PROVENANCE_SUFFIX,
     SIDECAR_SUFFIX, SUPERSEDING_SUFFIX, TOMBSTONE_SUFFIX,
 };
-use crate::status::{ProjectStatusDoc, VersionedProjectStatus};
+use crate::status::VersionedProjectStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -554,6 +554,12 @@ pub fn sidecar_merge(
 /// untagged (a claim absent at write time); then the greater epoch; then the
 /// more restrictive status (fail-closed); then private over untagged.
 ///
+/// Absence (`None`) is the unique minimum, strictly below every stored marker —
+/// including an epoch-0 active `Private` marker written by
+/// `normalize_mirror_status_under_private_claim`. Treating an epoch-0 default
+/// marker as equal to `None` ignored its origin, leaving buckets diverged and
+/// forming a 3-way cycle (`None == Private@0 > Mirror@1 > None`).
+///
 /// Untagged ranks *with* private, not with mirror, unlike an untyped sidecar:
 /// an untagged status is still an operator's write, and a peer's private event
 /// must not outrank a later one by provenance alone. It ranks above mirror
@@ -565,8 +571,6 @@ pub fn status_merge(
     a: Option<&VersionedProjectStatus>,
     b: Option<&VersionedProjectStatus>,
 ) -> MergeChoice {
-    let is_default =
-        |s: &VersionedProjectStatus| s.epoch == 0 && s.doc == ProjectStatusDoc::default();
     let key = |s: &VersionedProjectStatus| {
         (
             s.origin != Some(Origin::Mirror),
@@ -577,7 +581,6 @@ pub fn status_merge(
     };
     match (a, b) {
         (None, None) => MergeChoice::Equal,
-        (Some(s), None) | (None, Some(s)) if is_default(s) => MergeChoice::Equal,
         (Some(_), None) => MergeChoice::A,
         (None, Some(_)) => MergeChoice::B,
         (Some(a), Some(b)) => ranked_merge(key(a), &a.encode(), key(b), &b.encode()),
@@ -1167,7 +1170,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_merge_is_a_total_order() {
-        use crate::status::ProjectStatus;
+        use crate::status::{ProjectStatus, ProjectStatusDoc};
         let mut items = Vec::new();
         for origin in [None, Some(Origin::Private), Some(Origin::Mirror)] {
             for epoch in 0..3 {
@@ -1189,20 +1192,14 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_total_order(&items, |a, b| status_merge(Some(a), Some(b)));
-        // Absence is the epoch-zero active default: equal to it, below the rest.
+        let mut opts: Vec<Option<VersionedProjectStatus>> = vec![None];
+        opts.extend(items.iter().cloned().map(Some));
+        assert_total_order(&opts, |a, b| status_merge(a.as_ref(), b.as_ref()));
+        // Absence is strictly below every stored marker (including epoch-0
+        // normalized private clears), avoiding a 3-way cycle with Mirror@k.
         for item in &items {
-            let expected = if item.epoch == 0 && item.doc == ProjectStatusDoc::default() {
-                MergeChoice::Equal
-            } else {
-                MergeChoice::A
-            };
-            assert_eq!(status_merge(Some(item), None), expected, "{item:?}");
-            assert_eq!(
-                status_merge(None, Some(item)),
-                mirrored(expected),
-                "{item:?}"
-            );
+            assert_eq!(status_merge(Some(item), None), MergeChoice::A, "{item:?}");
+            assert_eq!(status_merge(None, Some(item)), MergeChoice::B, "{item:?}");
         }
     }
 

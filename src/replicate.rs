@@ -365,6 +365,7 @@ pub async fn execute(
             Side::B => (b, a, rb),
         }
     };
+    let mut deferred = verdict == Verdict::Defer;
     let result = async {
         // Independent of the verdict, on both sides: a demotion fence standing
         // beside a live PRIVATE record is spent, and it is the one key two
@@ -387,7 +388,27 @@ pub async fn execute(
         Verdict::Defer => {}
         Verdict::Copy(side) => {
             let (src, dst, rec) = pick(side);
-            if copy_live(state, src, dst, pkg, filename, rec, source).await? {
+            let dst_rec = match side {
+                Side::A => rb,
+                Side::B => ra,
+            };
+            let dst_mismatched_sidecar = rec
+                .sidecar
+                .as_ref()
+                .zip(dst_rec.sidecar.as_ref())
+                .is_some_and(|(s, d)| s.sha256 != d.sha256);
+            if copy_live(
+                state,
+                src,
+                dst,
+                pkg,
+                filename,
+                rec,
+                source,
+                dst_mismatched_sidecar,
+            )
+            .await?
+            {
                 markers::mark_dirty(dst, pkg).await?;
             }
         }
@@ -438,21 +459,64 @@ pub async fn execute(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Verdict::Freeze => {
-            error!(
-                package = %pkg,
-                filename = %filename,
-                sha_a = ra.sidecar.as_ref().map(|s| s.sha256.as_str()).unwrap_or("?"),
-                sha_b = rb.sidecar.as_ref().map(|s| s.sha256.as_str()).unwrap_or("?"),
-                "byte conflict: same filename, different bytes on two buckets — frozen on both, quarantined, suppressed from indexes; resolve by republishing a new version"
-            );
-            freeze_side(a, pkg, filename).await?;
-            freeze_side(b, pkg, filename).await?;
-            markers::mark_dirty(a, pkg).await?;
-            markers::mark_dirty(b, pkg).await?;
-            state
-                .metrics
-                .replication_freezes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let akey = artifact_key(pkg, filename);
+            let (sha_a, sha_b) = futures::future::try_join(
+                stream_sha256_opt(a, &akey),
+                stream_sha256_opt(b, &akey),
+            )
+            .await?;
+            match (sha_a, sha_b) {
+                (Some(sa), Some(sb)) if sa != sb => {
+                    error!(
+                        package = %pkg,
+                        filename = %filename,
+                        sha_a = %sa,
+                        sha_b = %sb,
+                        "byte conflict: same filename, different bytes on two buckets — frozen on both, quarantined, suppressed from indexes; resolve by republishing a new version"
+                    );
+                    freeze_side(a, pkg, filename).await?;
+                    freeze_side(b, pkg, filename).await?;
+                    markers::mark_dirty(a, pkg).await?;
+                    markers::mark_dirty(b, pkg).await?;
+                    state
+                        .metrics
+                        .replication_freezes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (Some(sa), Some(sb)) => {
+                    let skey = sidecar_key(&akey);
+                    let a_matches = ra.sidecar.as_ref().is_some_and(|s| s.sha256 == sa);
+                    let b_matches = rb.sidecar.as_ref().is_some_and(|s| s.sha256 == sb);
+                    if a_matches && !b_matches {
+                        if let Some(sc) = ra.sidecar.as_ref() {
+                            if install_matching_sidecar(b, &skey, sc).await? {
+                                markers::mark_dirty(b, pkg).await?;
+                            }
+                        }
+                    } else if b_matches && !a_matches {
+                        if let Some(sc) = rb.sidecar.as_ref() {
+                            if install_matching_sidecar(a, &skey, sc).await? {
+                                markers::mark_dirty(a, pkg).await?;
+                            }
+                        }
+                    }
+                    warn!(
+                        package = %pkg,
+                        filename = %filename,
+                        sha = %sa,
+                        "skipping freeze: both buckets hold identical bytes despite mismatched sidecars; repaired stale sidecar"
+                    );
+                    deferred = true;
+                }
+                _ => {
+                    warn!(
+                        package = %pkg,
+                        filename = %filename,
+                        "skipping freeze: artifact body absent on at least one bucket since listing"
+                    );
+                    deferred = true;
+                }
+            }
         }
         Verdict::PropagateFreeze(frozen_side) => {
             // Freeze the side that lacks the marker.
@@ -492,7 +556,7 @@ pub async fn execute(
             }
         }
         }
-        Ok(if verdict == Verdict::Defer {
+        Ok(if deferred {
             Convergence::Deferred
         } else {
             Convergence::Converged
@@ -1064,6 +1128,25 @@ async fn read_listed_companion(
         .with_context(|| format!("read source companion {key}"))
 }
 
+/// Dispatch sidecar installation by the sidecar's own origin so mirror
+/// `.superseding` repairs and identical-byte freeze recovery use the
+/// mirror-safe installer instead of failing with "is not private truth".
+async fn install_matching_sidecar(dst: &dyn Storage, key: &str, sidecar: &Sidecar) -> Result<bool> {
+    match sidecar.origin.as_deref() {
+        Some(MIRROR) => install_or_verify_mirror_sidecar(dst, key, sidecar).await,
+        _ => install_or_verify_sidecar(dst, key, sidecar).await,
+    }
+}
+
+/// Stream-hash an artifact if present, returning `Ok(None)` when absent.
+async fn stream_sha256_opt(storage: &dyn Storage, key: &str) -> Result<Option<String>> {
+    match crate::storage::stream_sha256(storage, key).await {
+        Ok((sha, _)) => Ok(Some(sha)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Install private sidecar truth under CAS. A body-less sidecar is inert and
 /// may be replaced; a mirror sidecar also yields to private truth. Once the
 /// destination body already matches the incoming sha, a different-sha sidecar
@@ -1182,6 +1265,7 @@ struct Contended(String);
 /// first destination mutation, so a bad source can never publish a sidecar.
 /// Returns whether destination truth changed and therefore needs an index
 /// rebuild.
+#[allow(clippy::too_many_arguments)]
 async fn copy_live(
     state: &AppState,
     src: &dyn Storage,
@@ -1190,6 +1274,7 @@ async fn copy_live(
     filename: &str,
     record: &Record,
     source: ArtifactSource<'_>,
+    dst_mismatched_sidecar: bool,
 ) -> Result<bool> {
     let sc = record
         .sidecar
@@ -1274,14 +1359,32 @@ async fn copy_live(
     // window the upload path has always had between its artifact and sidecar.
     if let Some(staged) = streamed.take() {
         let landed = staged.size();
+        let superseding = if dst_mismatched_sidecar {
+            let key = superseding_key(&akey);
+            dst.put_bytes(&key, serde_json::to_vec(sc)?, json())
+                .await
+                .with_context(|| format!("declare copy-over-orphan intent at {key}"))?;
+            Some(key)
+        } else {
+            None
+        };
         let changed =
             match artifact_leg(state, src, dst, pkg, filename, sc, &akey, staged, false).await? {
                 // The filename is fenced on both buckets and its bodies preserved.
                 // Publishing a sidecar over a frozen record would re-list it.
-                ArtifactLeg::Frozen => return Ok(false),
+                ArtifactLeg::Frozen => {
+                    if let Some(key) = superseding {
+                        dst.delete_keys(&[key]).await?;
+                    }
+                    return Ok(false);
+                }
                 ArtifactLeg::Landed { changed } => changed,
             };
-        return copy_truth(dst, &akey, sc, companions, changed, is_mirror, landed).await;
+        let changed = copy_truth(dst, &akey, sc, companions, changed, is_mirror, landed).await?;
+        if let Some(key) = superseding {
+            dst.delete_keys(&[key]).await?;
+        }
+        return Ok(changed);
     }
 
     // Sidecar first for the server-side copy transport, whose copy verb has no
@@ -2552,7 +2655,7 @@ pub async fn finish_interrupted_supersedes(
             marker_retire_gate(intent_grace, intended.size),
         );
         if verdict.install
-            && install_or_verify_sidecar(storage, &sidecar_key(akey), &intended).await?
+            && install_matching_sidecar(storage, &sidecar_key(akey), &intended).await?
         {
             finished += 1;
         }
@@ -2743,7 +2846,7 @@ pub fn spawn_proxy_fill_notes(
     });
 }
 
-async fn note_proxy_fill(
+pub async fn note_proxy_fill(
     state: &AppState,
     src_index: usize,
     pkg: &str,
@@ -4822,6 +4925,7 @@ mod tests {
             filename,
             &record,
             ArtifactSource::Bucket,
+            false,
         )
         .await
         .unwrap_err();
@@ -4939,6 +5043,7 @@ mod tests {
             filename,
             &record,
             ArtifactSource::Bucket,
+            false,
         )
         .await
         .unwrap());
@@ -4980,6 +5085,7 @@ mod tests {
             filename,
             &record,
             ArtifactSource::Bucket,
+            false,
         )
         .await
         .unwrap());
@@ -5188,6 +5294,7 @@ mod tests {
             filename,
             &live(&sha256_hex(bytes), PRIVATE),
             ArtifactSource::Bucket,
+            false,
         )
         .await
         .unwrap());
@@ -5235,6 +5342,7 @@ mod tests {
             filename,
             &record,
             ArtifactSource::Spool(&spool),
+            false,
         )
         .await
         .unwrap());
@@ -5271,6 +5379,7 @@ mod tests {
             filename,
             &record,
             ArtifactSource::Spool(&spool),
+            false,
         )
         .await
         .unwrap_err();
@@ -6135,10 +6244,17 @@ mod tests {
                 .count(),
             1
         );
-        assert!(status::read_status_versioned(&a, "pkg")
+        // `status_merge` ranks every stored marker above `None`, so the
+        // normalized `Private@0 active` marker replicates onto `a` too —
+        // keeping both buckets agreed and preventing a cycle against a stale
+        // `Mirror@k` marker on a third bucket.
+        let peer = status::read_status_versioned(&a, "pkg")
             .await
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(peer.doc, status::ProjectStatusDoc::default());
+        assert_eq!(peer.epoch, 0);
+        assert_eq!(peer.origin, Some(Origin::Private));
     }
 
     #[tokio::test]
@@ -7375,5 +7491,149 @@ mod tests {
         async fn delete_keys(&self, _keys: &[String]) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_copy_over_a_mismatched_orphan_sidecar_fences_with_superseding_and_heals() {
+        let filename = "pkg-1.whl";
+        let key = artifact_key("pkg", filename);
+        let variant_0 = b"variant-zero";
+        let variant_1 = b"variant-one";
+        let src = Arc::new(InMemStorage::default());
+        seed_live(src.as_ref(), "pkg", filename, variant_1, MIRROR);
+        let src_rec = read_record(src.as_ref(), "pkg", filename).await.unwrap();
+
+        let dst = Arc::new(InMemStorage::default());
+        let orphan_sc = sc(&sha256_hex(variant_0), MIRROR, Yanked::Flag(false), 0);
+        dst.insert(&sidecar_key(&key), serde_json::to_vec(&orphan_sc).unwrap());
+        dst.insert(
+            &crate::origin::origin_key("pkg"),
+            MIRROR.as_bytes().to_vec(),
+        );
+        let state = two_bucket_state(src.clone(), dst.clone());
+
+        assert!(copy_live(
+            &state,
+            src.as_ref(),
+            dst.as_ref(),
+            "pkg",
+            filename,
+            &src_rec,
+            ArtifactSource::Bucket,
+            true,
+        )
+        .await
+        .unwrap());
+        let log = dst.write_log();
+        let fence_at = log
+            .iter()
+            .position(|k| k == &superseding_key(&key))
+            .expect("copy over mismatched orphan sidecar must declare .superseding");
+        let artifact_at = log
+            .iter()
+            .position(|k| k == &key)
+            .expect("copy must land artifact");
+        assert!(
+            fence_at < artifact_at,
+            ".superseding must be written before the artifact: {log:?}"
+        );
+        assert!(
+            !dst.head_exists(&superseding_key(&key)).await.unwrap(),
+            ".superseding must be removed once copy_truth succeeds"
+        );
+        let updated: Sidecar =
+            serde_json::from_slice(&dst.get_bytes(&sidecar_key(&key)).await.unwrap()).unwrap();
+        assert_eq!(updated.sha256, sha256_hex(variant_1));
+        assert_eq!(updated.origin.as_deref(), Some(MIRROR));
+
+        // Interrupted mirror copy over a mismatched orphan sidecar: body 1 +
+        // orphan sidecar 0 + .superseding naming mirror variant 1 must heal.
+        let torn = Arc::new(InMemStorage::default());
+        let intended = sc(&sha256_hex(variant_1), MIRROR, Yanked::Flag(false), 0);
+        torn.insert(&key, variant_1.to_vec());
+        torn.insert(&sidecar_key(&key), serde_json::to_vec(&orphan_sc).unwrap());
+        torn.insert(
+            &superseding_key(&key),
+            serde_json::to_vec(&intended).unwrap(),
+        );
+        let entries = torn.list_dir_entries("packages/pkg/").await.unwrap();
+        let markers: Vec<&FileEntry> = entries
+            .iter()
+            .filter(|e| e.key.ends_with(SUPERSEDING_SUFFIX))
+            .collect();
+        assert_eq!(markers.len(), 1);
+        let finished = finish_interrupted_supersedes(
+            torn.as_ref(),
+            "pkg",
+            &markers,
+            time::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, 1);
+        assert!(!torn.head_exists(&superseding_key(&key)).await.unwrap());
+        let healed: Sidecar =
+            serde_json::from_slice(&torn.get_bytes(&sidecar_key(&key)).await.unwrap()).unwrap();
+        assert_eq!(healed.sha256, sha256_hex(variant_1));
+        assert_eq!(healed.origin.as_deref(), Some(MIRROR));
+    }
+
+    #[tokio::test]
+    async fn freeze_verdict_repairs_crossed_sidecar_instead_of_freezing_identical_bytes() {
+        let filename = "pkg-1.whl";
+        let key = artifact_key("pkg", filename);
+        let variant_0 = b"variant-zero";
+        let variant_1 = b"variant-one";
+
+        let bucket_a = Arc::new(InMemStorage::default());
+        seed_live(bucket_a.as_ref(), "pkg", filename, variant_1, MIRROR);
+
+        let bucket_b = Arc::new(InMemStorage::default());
+        bucket_b.insert(&key, variant_1.to_vec());
+        let stale_sc = sc(&sha256_hex(variant_0), MIRROR, Yanked::Flag(false), 0);
+        bucket_b.insert(&sidecar_key(&key), serde_json::to_vec(&stale_sc).unwrap());
+        bucket_b.insert(
+            &crate::origin::origin_key("pkg"),
+            MIRROR.as_bytes().to_vec(),
+        );
+
+        let state = two_bucket_state(bucket_a.clone(), bucket_b.clone());
+        let ra = read_record(bucket_a.as_ref(), "pkg", filename)
+            .await
+            .unwrap();
+        let rb = read_record(bucket_b.as_ref(), "pkg", filename)
+            .await
+            .unwrap();
+        let verdict = decide(&ra, &rb);
+        assert_eq!(verdict, Verdict::Freeze);
+
+        let outcome = execute(
+            &state,
+            (bucket_a.as_ref(), bucket_b.as_ref()),
+            "pkg",
+            filename,
+            (&ra, &rb),
+            verdict,
+            ArtifactSource::Bucket,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Convergence::Deferred);
+        assert!(!bucket_a.head_exists(&frozen_key(&key)).await.unwrap());
+        assert!(!bucket_b.head_exists(&frozen_key(&key)).await.unwrap());
+        assert!(!bucket_a.head_exists(&tombstone_key(&key)).await.unwrap());
+        assert!(!bucket_b.head_exists(&tombstone_key(&key)).await.unwrap());
+        assert_eq!(bucket_a.get_bytes(&key).await.unwrap(), variant_1);
+        assert_eq!(bucket_b.get_bytes(&key).await.unwrap(), variant_1);
+        let repaired: Sidecar =
+            serde_json::from_slice(&bucket_b.get_bytes(&sidecar_key(&key)).await.unwrap()).unwrap();
+        assert_eq!(repaired.sha256, sha256_hex(variant_1));
+        assert_eq!(
+            state
+                .metrics
+                .replication_freezes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

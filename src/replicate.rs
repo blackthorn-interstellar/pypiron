@@ -538,10 +538,10 @@ pub async fn execute(
         // empty canonical key, each holding in its own `_quarantine/` whatever
         // body it personally lost.
         Verdict::SettleMirrorQuarantine => {
-            if settle_mirror_quarantine(a, pkg, filename).await? {
+            if settle_mirror_quarantine(Some(state.intent_grace), a, pkg, filename).await? {
                 markers::mark_dirty(a, pkg).await?;
             }
-            if settle_mirror_quarantine(b, pkg, filename).await? {
+            if settle_mirror_quarantine(Some(state.intent_grace), b, pkg, filename).await? {
                 markers::mark_dirty(b, pkg).await?;
             }
         }
@@ -2213,7 +2213,15 @@ async fn write_mirror_quarantine_marker(
 ///
 /// Idempotent, and returns whether anything changed so a settled side is not
 /// re-marked dirty.
+///
+/// A body with no sidecar is a writer between its two writes, so it is left
+/// alone until it is older than `intent_grace`, past which the intent protocol
+/// presumes its writer dead. Then it is moved like any other body: left in
+/// place, it would re-fire the verdict forever. The age is the body's own, not
+/// a live intent's, because the merge running this settle holds an intent too.
+/// `None` never moves one.
 async fn settle_mirror_quarantine(
+    intent_grace: Option<time::Duration>,
     storage: &dyn Storage,
     pkg: &str,
     filename: &str,
@@ -2238,7 +2246,13 @@ async fn settle_mirror_quarantine(
     let has_mirror_sidecar = sidecar_origin.as_deref() == Some(MIRROR);
     let marker_created = write_mirror_quarantine_marker(storage, pkg, filename).await?;
     let sidecar_left = sidecar_bytes.is_some();
-    if !has_mirror_sidecar {
+    let stranded_body = match intent_grace {
+        Some(grace) if sidecar_bytes.is_none() => {
+            body_older_than(storage, pkg, &akey, grace).await?
+        }
+        _ => false,
+    };
+    if !has_mirror_sidecar && !stranded_body {
         let [_body, sidecar, metadata, provenance] = record_object_keys(&akey);
         let keys = if sidecar_bytes.is_some() {
             vec![sidecar, metadata, provenance]
@@ -2288,6 +2302,28 @@ async fn settle_mirror_quarantine(
     };
     storage.delete_keys(&keys).await?;
     Ok(marker_created || preserved.is_some() || sidecar_left)
+}
+
+/// Whether a body stands at `akey` and storage dates it at least `age` ago.
+/// A missing or unreadable timestamp reads as young.
+async fn body_older_than(
+    storage: &dyn Storage,
+    pkg: &str,
+    akey: &str,
+    age: time::Duration,
+) -> Result<bool> {
+    let now = crate::clock::now_utc();
+    let entries = storage
+        .list_dir_entries(&format!("{PACKAGES_PREFIX}{pkg}/"))
+        .await?;
+    Ok(entries
+        .iter()
+        .find(|entry| entry.key == akey)
+        .and_then(|entry| entry.last_modified.as_deref())
+        .and_then(|raw| {
+            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_some_and(|written| now - written >= age))
 }
 
 /// Is private truth standing under the canonical key *right now*?
@@ -2492,7 +2528,7 @@ pub async fn quarantine_mirror_artifacts(storage: &dyn Storage, pkg: &str) -> Re
                 bail!("sidecar for {pkg}/{filename} holds an unexpected origin '{raw}'")
             }
         }
-        if settle_mirror_quarantine(storage, pkg, filename).await? {
+        if settle_mirror_quarantine(None, storage, pkg, filename).await? {
             quarantined += 1;
         }
     }
@@ -4489,7 +4525,7 @@ mod tests {
         storage.insert(&crate::origin::origin_key("pkg"), b"private".to_vec());
         storage.insert(&superseding_key(&key), b"{}".to_vec());
 
-        settle_mirror_quarantine(&storage, "pkg", filename)
+        settle_mirror_quarantine(None, &storage, "pkg", filename)
             .await
             .unwrap();
 
@@ -4524,7 +4560,7 @@ mod tests {
             .inner
             .insert(&crate::origin::origin_key("pkg"), b"private".to_vec());
 
-        settle_mirror_quarantine(storage.as_ref(), "pkg", filename)
+        settle_mirror_quarantine(None, storage.as_ref(), "pkg", filename)
             .await
             .unwrap();
 
@@ -4585,7 +4621,7 @@ mod tests {
             .inner
             .insert(&crate::origin::origin_key("pkg"), b"private".to_vec());
 
-        settle_mirror_quarantine(storage.as_ref(), "pkg", filename)
+        settle_mirror_quarantine(None, storage.as_ref(), "pkg", filename)
             .await
             .unwrap();
 
@@ -7681,7 +7717,7 @@ mod tests {
         );
         storage.insert(&key, body.to_vec());
 
-        settle_mirror_quarantine(storage.as_ref(), "pkg", filename)
+        settle_mirror_quarantine(None, storage.as_ref(), "pkg", filename)
             .await
             .unwrap();
         assert_eq!(
@@ -7697,5 +7733,23 @@ mod tests {
                 .is_empty(),
             "bare body must not be moved into _quarantine/"
         );
+
+        // Still young: a writer may be between its body and its sidecar.
+        settle_mirror_quarantine(Some(time::Duration::MAX), storage.as_ref(), "pkg", filename)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_bytes(&key).await.unwrap(), body);
+
+        // Past the grace its writer is dead: preserved, then dropped.
+        settle_mirror_quarantine(
+            Some(time::Duration::ZERO),
+            storage.as_ref(),
+            "pkg",
+            filename,
+        )
+        .await
+        .unwrap();
+        assert!(!storage.head_exists(&key).await.unwrap());
+        assert_eq!(storage.list_all(QUARANTINE_PREFIX).await.unwrap().len(), 1);
     }
 }
